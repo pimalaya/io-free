@@ -1,0 +1,340 @@
+//! The core under Miri: misuse from safe code must end in a panic, never
+//! in undefined behaviour, and coroutines driven directly or through a
+//! layer, with reads split in pieces, must be free of it.
+//!
+//! ```sh
+//! cargo miri test --test soundness
+//! ```
+
+use std::{
+    any::Any,
+    future::{Future, poll_fn},
+    panic::{self, AssertUnwindSafe},
+    pin::pin,
+    task::{Context, Poll, Waker},
+    thread,
+};
+
+use pimalaya_coroutine::{
+    buffer::{ReadBuffer, ReadBufferFull},
+    io::Io,
+    net::*,
+    pump::Pump,
+    vocab,
+    vocab::Yields,
+};
+
+vocab! {
+    App, AppYield, AppReply {
+        Read(NetRead),
+        Write(NetWrite),
+        Connect(NetConnect),
+    }
+}
+
+vocab! {
+    Wire, WireYield, WireReply {
+        Read(NetRead),
+        Write(NetWrite),
+        Connect(NetConnect),
+    }
+}
+
+/// Polls one read request with `waker`, outside of any pump.
+fn poll_read_with(waker: &Waker) {
+    let mut cx = Context::from_waker(waker);
+    let mut read = pin!(Io::<App>::new().read(Handle(0), |_| ()));
+    let _ = read.as_mut().poll(&mut cx);
+}
+
+/// The message of a panic payload.
+fn message(payload: Box<dyn Any + Send>) -> String {
+    match payload.downcast::<&str>() {
+        Ok(message) => message.to_string(),
+        Err(payload) => *payload.downcast::<String>().unwrap(),
+    }
+}
+
+/// A coroutine keeps a clone of the pump's waker and hands it out; once
+/// the pump returned, its slot is gone, and polling a request with that
+/// clone must not reach it.
+#[test]
+#[should_panic(expected = "polled outside a Driver")]
+fn cloned_waker_outlives_the_pump() {
+    let coroutine = pin!(poll_fn(|cx| Poll::Ready(cx.waker().clone())));
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    assert!(pump.resume().is_none());
+
+    let waker = pump.output();
+    poll_read_with(&waker);
+}
+
+/// A coroutine builds another context over the pump's waker during the
+/// poll and polls a request with it: the slot only opens to the pump's
+/// own context.
+#[test]
+#[should_panic(expected = "polled outside a Driver")]
+fn borrowed_waker_in_another_context() {
+    let coroutine = pin!(poll_fn(|cx| {
+        poll_read_with(cx.waker());
+        Poll::Ready(())
+    }));
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    while pump.resume().is_some() {}
+}
+
+/// A coroutine lends the pump's waker to two scoped threads, each polling
+/// a request with it during the same poll: neither reaches the slot.
+#[test]
+fn borrowed_waker_shared_by_two_threads() {
+    let coroutine = pin!(poll_fn(|cx| {
+        let waker = cx.waker();
+
+        thread::scope(|scope| {
+            let threads: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| panic::catch_unwind(|| poll_read_with(waker))))
+                .collect();
+
+            for thread in threads {
+                let payload = thread.join().unwrap().unwrap_err();
+                assert_eq!(message(payload), "polled outside a Driver");
+            }
+        });
+
+        Poll::Ready(())
+    }));
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    while pump.resume().is_some() {}
+}
+
+/// A future pending without asking anything, such as a runtime's timer:
+/// the driver cannot tell when to poll it again.
+#[test]
+#[should_panic(expected = "pending without a request: a foreign future")]
+fn foreign_future() {
+    let coroutine = pin!(std::future::pending::<()>());
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    while pump.resume().is_some() {}
+}
+
+/// A request asked through another vocabulary than the pump's.
+#[test]
+#[should_panic(expected = "polled by another vocabulary")]
+fn another_vocabulary() {
+    let coroutine = pin!(Io::<Wire>::new().read(Handle(0), |_| ()));
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    while pump.resume().is_some() {}
+}
+
+/// Two requests polled within one poll: the slot holds one.
+#[test]
+#[should_panic(expected = "two requests in flight")]
+fn two_requests_in_flight() {
+    let io = Io::<App>::new();
+    let mut first = pin!(io.read(Handle(0), |_| ()));
+    let mut second = pin!(io.read(Handle(1), |_| ()));
+
+    let coroutine = pin!(poll_fn(|cx| {
+        let _ = first.as_mut().poll(cx);
+        let _ = second.as_mut().poll(cx);
+        Poll::<()>::Pending
+    }));
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    while pump.resume().is_some() {}
+}
+
+/// The host drops the pump and the coroutine while a write borrowing the
+/// coroutine's data is in flight: nothing dangles.
+#[test]
+fn dropped_pump_mid_request() {
+    let message = vec![b'x'; 64];
+    let coroutine = pin!(async {
+        let io = Io::<App>::new();
+        io.write(Handle(0), &[&message]).await;
+    });
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    let Some(AppYield::Write((_, pieces))) = pump.resume() else {
+        panic!("expected a write");
+    };
+
+    assert_eq!(pieces, [message.as_slice()]);
+    drop(pump);
+}
+
+/// The coroutine completes without polling the request it was answered.
+#[test]
+#[should_panic(expected = "a reply was never read")]
+fn reply_never_read() {
+    let mut read = pin!(Io::<App>::new().read(Handle(0), |_| ()));
+    let mut polls = 0;
+
+    let coroutine = pin!(poll_fn(|cx| {
+        polls += 1;
+        match polls {
+            1 => read.as_mut().poll(cx),
+            _ => Poll::Ready(()),
+        }
+    }));
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    assert!(pump.resume().is_some());
+    pump.filled(Handle(0), 0);
+    while pump.resume().is_some() {}
+}
+
+/// The host resumes without answering the request.
+#[test]
+#[should_panic(expected = "resumed without a reply")]
+fn resume_without_reply() {
+    let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    assert!(pump.resume().is_some());
+    pump.resume();
+}
+
+/// The host answers a read with the reply of a write.
+#[test]
+#[should_panic(expected = "reply of another kind")]
+fn reply_of_another_kind() {
+    let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    assert!(pump.resume().is_some());
+    pump.answer(AppReply::Write(()));
+    pump.resume();
+}
+
+/// A peer sending without end into a coroutine that never consumes: the
+/// host's buffer refuses to grow past its limit.
+#[test]
+fn endless_peer_fills_the_buffer() {
+    let coroutine = pin!(async {
+        let io = Io::<App>::new();
+        loop {
+            io.read(Handle(0), |_| ()).await;
+        }
+    });
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 64));
+    let mut total = 0;
+
+    let full = loop {
+        let Some(AppYield::Read(handle)) = pump.resume() else {
+            panic!("expected a read");
+        };
+
+        match pump.spare(handle) {
+            Ok(spare) => {
+                let n = spare.len();
+                spare.fill(b'x');
+                total += n;
+                pump.filled(handle, n);
+            }
+            Err(full) => break full,
+        }
+    };
+
+    assert_eq!(full, ReadBufferFull(64));
+    assert_eq!(total, 64);
+}
+
+/// Connects, writes `ping` as two borrowed pieces, reads up to the end of
+/// the line, and returns it.
+async fn ping<V>(io: Io<V>) -> String
+where
+    V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
+{
+    let handle = io.connect(NetEndpoint::Unix("echo")).await;
+    let line = String::from("ping\n");
+    let (first, second) = line.as_bytes().split_at(2);
+    io.write(handle, &[first, second]).await;
+
+    loop {
+        let line = io
+            .read(handle, |mut view| {
+                let data = view.data();
+                let end = data.iter().position(|b| *b == b'\n')?;
+                view.consume(end + 1);
+                Some(String::from_utf8_lossy(&data[..end]).into_owned())
+            })
+            .await;
+
+        if let Some(line) = line {
+            return line;
+        }
+    }
+}
+
+/// A layer passing every request down untouched.
+async fn relay<V, F>(io: Io<V>, inner: F) -> F::Output
+where
+    V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
+    F: Future,
+{
+    let inner = pin!(inner);
+    let mut pump = Pump::<App, _, _>::new(inner, ReadBuffer::new(2, 1024));
+
+    while let Some((ask, answer)) = pump.step() {
+        ask.forward(io, answer).await.unwrap();
+    }
+
+    pump.output()
+}
+
+/// An echo server, one byte per read.
+fn echo<F: Future>(coroutine: F) -> F::Output {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Wire, _, _>::new(coroutine, ReadBuffer::new(1, 1024));
+    let mut outbox = Vec::new();
+
+    while let Some((ask, answer)) = pump.step() {
+        match ask {
+            WireYield::Connect(_) => answer.reply(WireReply::Connect(Handle(0))),
+            WireYield::Write((_, pieces)) => {
+                pieces.iter().for_each(|p| outbox.extend_from_slice(p));
+                answer.reply(WireReply::Write(()));
+            }
+            WireYield::Read(handle) => {
+                let mut answer = answer;
+                let spare = answer.spare(handle).unwrap();
+                let n = 1.min(outbox.len()).min(spare.len());
+                spare[..n].copy_from_slice(&outbox[..n]);
+                outbox.drain(..n);
+                answer.filled(handle, n);
+            }
+        }
+    }
+
+    pump.output()
+}
+
+/// Borrowed writes and split reads, driven directly.
+#[test]
+fn coroutine_direct() {
+    assert_eq!(echo(ping(Io::<Wire>::new())), "ping");
+}
+
+/// The same coroutine through a layer forwarding everything.
+#[test]
+fn coroutine_through_a_layer() {
+    let inner = ping(Io::<App>::new());
+    assert_eq!(echo(relay(Io::<Wire>::new(), inner)), "ping");
+}
+
+/// A panic inside the poll leaves no slot behind: the next pump works.
+#[test]
+fn panic_inside_the_poll() {
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        echo(async {
+            let io = Io::<Wire>::new();
+            io.connect(NetEndpoint::Unix("x")).await;
+            panic!("inside the poll");
+        })
+    }));
+
+    assert_eq!(message(result.unwrap_err()), "inside the poll");
+    assert_eq!(echo(ping(Io::<Wire>::new())), "ping");
+}

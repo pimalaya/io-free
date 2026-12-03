@@ -1,0 +1,69 @@
+#![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+//! # pimalaya-coroutine
+//!
+//! The I/O-free coroutine core the Pimalaya protocol crates (io-smtp, io-imap
+//! and their siblings) are written on.
+//!
+//! A coroutine is a plain `async fn`: each request it awaits (read, write,
+//! connect, TLS upgrade, run a program) suspends it until its host answers.
+//!
+//! A host drives any coroutine with a [`Pump`](pump::Pump), with no async
+//! runtime: it receives each request, performs it with its own streams (std,
+//! tokio, anything else) and answers it.
+//!
+//! ## Requests and vocabularies
+//!
+//! A request kind ([`vocab::Request`]) names what is asked and what comes
+//! back. An application declares the requests its host answers in one
+//! vocabulary with [`vocab!`], so that coroutines of several protocols share
+//! one host, one match and one set of streams.
+//!
+//! A group of requests (such as [`net_group!`]) embeds in a vocabulary as one
+//! variant holding the group's own sum, which the host can hand to a host
+//! shared by every application.
+//!
+//! Coroutines bound their vocabulary by the requests they need
+//! ([`vocab::Yields`], or a capability trait such as [`net::NetIo`]), never by
+//! a concrete vocabulary. [`net`] holds the network requests, [`process`] the
+//! program runs.
+//!
+//! ## Borrowing, never copying
+//!
+//! Requests and replies borrow: a request borrows the coroutine's data (the
+//! host sees it until its next resume), a reply borrows the host's buffers
+//! (the coroutine sees it inside one closure). The host owns every buffer
+//! ([`buffer`]), growing up to a limit it sets.
+//!
+//! ## The driver
+//!
+//! The slot carrying one request out and one reply in lives on the stack of
+//! [`Driver::resume`](driver::Driver::resume), for that call only. Futures
+//! reach it through the waker's data pointer and hold no reference to it: no
+//! lock, no atomic, and they are `Send` whenever their own data is.
+//!
+//! Every `unsafe` of the crate lives in [`driver`]. Misuse from safe code (a
+//! foreign future, a cloned waker, another thread or context, a request off
+//! the vocabulary) panics.
+//!
+//! ## Layers
+//!
+//! A layer is a host written as a coroutine: it runs others in its own
+//! [`Pump`](pump::Pump), answering their requests with requests of its own.
+//! A request can thus be answered by a coroutine (HTTP spoken over network
+//! requests, a cipher over the wire) without its host knowing.
+//!
+//! The requests a layer leaves alone go down through the `forward` method
+//! [`vocab!`] generates ([`forward`]).
+
+extern crate alloc;
+
+pub mod buffer;
+pub mod driver;
+pub mod forward;
+pub mod io;
+pub mod net;
+pub mod process;
+pub mod pump;
+pub mod vocab;

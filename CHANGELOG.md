@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Added the `Request`, `Vocab` and `Yields` traits and the `vocab!` macro.
+
+  An application declares the requests its host answers in one vocabulary, shared by the coroutines of every protocol it speaks.
+
+- Added the `capability!` macro.
+- Added the network requests (`NetRead`, `NetWrite`, `NetConnect`, `NetTlsUpgrade`, `NetClose`) and the `net_group!` macro.
+- Added the `ProcessExec` request.
+- Added the `Io` vocabulary token.
+- Added the `Driver`.
+
+  It runs any future over a vocabulary as a classic coroutine, with no runtime and no allocation.
+
+- Added the `Pump` and its `Answer`.
+- Added the `ReadBuffer` and `ReadBuffers` host buffers.
+
+  Each grows up to a limit the host sets, then refuses with `ReadBufferFull`.
+
+- Added the `Forward` and `Forwards` traits and the generated `forward` method, for layers.
