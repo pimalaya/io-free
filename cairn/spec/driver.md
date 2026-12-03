@@ -44,3 +44,12 @@ Only the driver SHALL build a waker leading to a slot, valid for its own poll on
 - GIVEN a coroutine lending its waker to two threads during one poll
 - WHEN each polls a request with a context of its own
 - THEN both panic with "polled outside a Driver", and no data race occurs
+
+### Requirement: One answer per request
+
+`Pump::resume` SHALL return each request with the `Answer` answering it, the only means to answer. Answering SHALL consume the answer, so a request gets one answer at most. A request left unanswered SHALL make the next resume panic.
+
+#### Scenario: A request dropped unanswered
+- GIVEN a host dropping the answer of a read
+- WHEN it resumes the pump
+- THEN the resume panics with "resumed without a reply"

@@ -26,9 +26,9 @@ enum Pending<V: Vocab> {
 
 /// A [`Driver`] plus the host's read buffers and the reply in waiting.
 ///
-/// The host only reads into [`Pump::spare`] or answers. [`Pump::resume`]
-/// gives `None` once done, the output waiting in [`Pump::output`]. A yield
-/// owns its data: the host may keep it across calls.
+/// [`Pump::resume`] runs the coroutine to its next request, handed with the
+/// [`Answer`] that answers it, and gives `None` once done, the output waiting
+/// in [`Pump::output`]. A request owns its data: the host may keep it.
 pub struct Pump<'f, V: Vocab, F: Future, B: HostBuffers> {
     driver: Driver<'f, V, F>,
     buffers: B,
@@ -52,13 +52,9 @@ where
         }
     }
 
-    /// Hands the reply over, runs to the next request; `None` once completed.
-    pub fn resume(&mut self) -> Option<V::Yield> {
-        self.step().map(|(ask, _)| ask)
-    }
-
-    /// Like [`Self::resume`], plus the [`Answer`], so both go to one function.
-    pub fn step(&mut self) -> Option<(V::Yield, Answer<'_, V, B>)> {
+    /// Hands the last answer over and runs to the next request, returned
+    /// with its [`Answer`]; `None` once completed.
+    pub fn resume(&mut self) -> Option<(V::Yield, Answer<'_, V, B>)> {
         let Self {
             driver,
             buffers,
@@ -85,35 +81,6 @@ where
         }
     }
 
-    /// The free space to read `handle`'s bytes into.
-    ///
-    /// Fails once its unread bytes reach the buffer's limit.
-    pub fn spare(&mut self, handle: Handle) -> Result<&mut [u8], ReadBufferFull> {
-        self.buffers.spare(handle)
-    }
-
-    /// Records `n` bytes read, the answer to `handle`'s read.
-    pub fn filled(&mut self, handle: Handle, n: usize)
-    where
-        V: Yields<NetRead>,
-    {
-        self.buffers.filled(handle, n);
-        self.pending = Pending::Read(handle, read_reply::<V>);
-    }
-
-    /// Records the answer to the last request.
-    pub fn answer(&mut self, reply: V::Reply<'static>) {
-        self.pending = Pending::Reply(reply);
-    }
-
-    /// Records the failure of the last request, a network one.
-    pub fn fail<Q: NetFallible>(&mut self, err: NetError)
-    where
-        V: Yields<Q>,
-    {
-        self.pending = Pending::Reply(V::reply(Q::fail(err)));
-    }
-
     /// The output, once [`Self::resume`] returned `None`.
     pub fn output(&mut self) -> F::Output {
         self.output.take().expect("coroutine still running")
@@ -125,10 +92,13 @@ where
     }
 }
 
-/// The means to answer the request [`Pump::step`] returned with it.
+/// The means to answer the request [`Pump::resume`] returned with it, once.
 ///
-/// Read into [`Self::spare`] then call [`Self::filled`], [`Self::reply`], or
-/// [`Self::fail`] a network request.
+/// Read into [`Self::spare`] then call [`Self::filled`], or [`Self::reply`],
+/// or [`Self::fail`] a network request. Each consumes the answer, so a
+/// request gets one answer at most; dropping it unanswered makes the next
+/// resume panic.
+#[must_use = "an unanswered request makes the next resume panic"]
 pub struct Answer<'p, V: Vocab, B> {
     buffers: &'p mut B,
     pending: &'p mut Pending<V>,

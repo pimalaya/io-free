@@ -157,7 +157,7 @@ fn dropped_pump_mid_request() {
     });
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    let Some(AppYield::Write((_, pieces))) = pump.resume() else {
+    let Some((AppYield::Write((_, pieces)), _)) = pump.resume() else {
         panic!("expected a write");
     };
 
@@ -181,8 +181,8 @@ fn reply_never_read() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    assert!(pump.resume().is_some());
-    pump.filled(Handle(0), 0);
+    let (_, answer) = pump.resume().expect("a read");
+    answer.filled(Handle(0), 0);
     while pump.resume().is_some() {}
 }
 
@@ -192,7 +192,8 @@ fn reply_never_read() {
 fn resume_without_reply() {
     let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    assert!(pump.resume().is_some());
+    let (_, answer) = pump.resume().expect("a read");
+    drop(answer);
     pump.resume();
 }
 
@@ -202,8 +203,8 @@ fn resume_without_reply() {
 fn reply_of_another_kind() {
     let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    assert!(pump.resume().is_some());
-    pump.answer(AppReply::Write(Ok(())));
+    let (_, answer) = pump.resume().expect("a read");
+    answer.reply(AppReply::Write(Ok(())));
     pump.resume();
 }
 
@@ -222,16 +223,16 @@ fn endless_peer_fills_the_buffer() {
     let mut total = 0;
 
     let full = loop {
-        let Some(AppYield::Read((handle, _))) = pump.resume() else {
+        let Some((AppYield::Read((handle, _)), mut answer)) = pump.resume() else {
             panic!("expected a read");
         };
 
-        match pump.spare(handle) {
+        match answer.spare(handle) {
             Ok(spare) => {
                 let n = spare.len();
                 spare.fill(b'x');
                 total += n;
-                pump.filled(handle, n);
+                answer.filled(handle, n);
             }
             Err(full) => break full,
         }
@@ -278,7 +279,7 @@ where
     let inner = pin!(inner);
     let mut pump = Pump::<App, _, _>::new(inner, ReadBuffer::new(2, 1024));
 
-    while let Some((ask, answer)) = pump.step() {
+    while let Some((ask, answer)) = pump.resume() {
         ask.forward(io, answer).await;
     }
 
@@ -291,7 +292,7 @@ fn echo<F: Future>(coroutine: F) -> F::Output {
     let mut pump = Pump::<Wire, _, _>::new(coroutine, ReadBuffer::new(1, 1024));
     let mut outbox = Vec::new();
 
-    while let Some((ask, answer)) = pump.step() {
+    while let Some((ask, answer)) = pump.resume() {
         match ask {
             WireYield::Connect(_) => answer.reply(WireReply::Connect(Ok(Handle(0)))),
             WireYield::Write((_, pieces)) => {
@@ -363,7 +364,7 @@ fn request_abandoned_within_its_poll() {
     });
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    let Some(AppYield::Write((_, bytes))) = pump.resume() else {
+    let Some((AppYield::Write((_, bytes)), _)) = pump.resume() else {
         panic!("expected a write");
     };
 
@@ -395,7 +396,7 @@ fn request_leaked_within_its_poll() {
     });
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    let Some(AppYield::Write((_, bytes))) = pump.resume() else {
+    let Some((AppYield::Write((_, bytes)), _)) = pump.resume() else {
         panic!("expected a write");
     };
 

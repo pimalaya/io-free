@@ -67,7 +67,7 @@ fn a_group_travels_in_one_variant() {
     let mut pump = Pump::<Grouped, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut asked = Vec::new();
 
-    while let Some((ask, answer)) = pump.step() {
+    while let Some((ask, answer)) = pump.resume() {
         match ask {
             GroupedYield::Net(NetYield::Connect(_)) => {
                 asked.push("connect");
@@ -124,7 +124,7 @@ macro_rules! relay {
             let inner = pin!($inner);
             let mut pump = Pump::<$w, _, _>::new(inner, $buffer);
 
-            while let Some((ask, answer)) = pump.step() {
+            while let Some((ask, answer)) = pump.resume() {
                 ask.forward($io, answer).await;
             }
 
@@ -145,7 +145,7 @@ fn forward_skips_a_gated_out_entry() {
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut echo = Vec::new();
 
-    while let Some((ask, answer)) = pump.step() {
+    while let Some((ask, answer)) = pump.resume() {
         match ask {
             OuterYield::Connect(_) => answer.reply(OuterReply::Connect(Ok(Handle(2)))),
             OuterYield::Write((_, pieces)) => {
@@ -178,7 +178,7 @@ fn forward_answers_buffer_full_to_the_inner_read() {
     let coroutine = pin!(layer);
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
 
-    while let Some((ask, answer)) = pump.step() {
+    while let Some((ask, answer)) = pump.resume() {
         let OuterYield::Read((handle, _)) = ask else {
             panic!("expected a read");
         };
@@ -215,7 +215,7 @@ fn forward_closes_the_layer_buffer_and_passes_errors_up() {
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut reads = 0;
 
-    while let Some((ask, answer)) = pump.step() {
+    while let Some((ask, answer)) = pump.resume() {
         match ask {
             OuterYield::Read((handle, _)) if reads == 0 => {
                 reads += 1;
@@ -253,7 +253,7 @@ fn forward_passes_time_down() {
     let coroutine = pin!(layer);
     let mut pump = Pump::<Clock, _, _>::new(coroutine, ReadBuffer::new(4, 4));
 
-    while let Some((ask, answer)) = pump.step() {
+    while let Some((ask, answer)) = pump.resume() {
         match ask {
             ClockYield::Sleep(_) => answer.reply(ClockReply::Sleep(Ok(()))),
             ClockYield::Now(()) => answer.reply(ClockReply::Now(Duration::from_secs(5))),
@@ -269,7 +269,7 @@ fn forward_passes_time_down() {
 fn a_group_request_answered_with_another_variant() {
     let coroutine = pin!(Io::<Grouped>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<Grouped, _, _>::new(coroutine, ReadBuffer::new(4, 4));
-    assert!(pump.resume().is_some());
-    pump.answer(GroupedReply::Exec(ProcessOutput::default()));
+    let (_, answer) = pump.resume().expect("a read");
+    answer.reply(GroupedReply::Exec(ProcessOutput::default()));
     pump.resume();
 }

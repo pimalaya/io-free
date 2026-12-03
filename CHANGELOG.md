@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added `NetError`, the failure of a network request.
 
-  Every network reply is a `Result`: the host answers a failure, a timeout or an interruption to the coroutine with `Answer::fail` or `Pump::fail` instead of dropping it, and its own error travels whole as the error's source.
+  Every network reply is a `Result`: the host answers a failure, a timeout or an interruption to the coroutine with `Answer::fail` instead of dropping it, and its own error travels whole as the error's source.
 
 - Added `Io::read_timeout`, a read with a timeout, and `Io::read_until`, which reads until a closure completes and fails at the end of the stream.
 - Added the time requests (`TimeNow`, `TimeSleep`), so coroutines need no clock of their own.
@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   It runs any future over a vocabulary as a classic coroutine, with no runtime and no allocation.
 
-- Added the `Pump` and its `Answer`.
+- Added the `Pump`, whose `resume` returns each request with the `Answer` that answers it, once.
 - Added the `ReadBuffer` and `ReadBuffers` host buffers.
 
   Each grows up to a limit the host sets, then refuses with `ReadBufferFull`.

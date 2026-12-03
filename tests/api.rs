@@ -45,7 +45,7 @@ fn host<F: Future, B: HostBuffers>(
     let mut incoming = incoming.iter();
     let mut asked = Vec::new();
 
-    while let Some((ask, answer)) = pump.step() {
+    while let Some((ask, answer)) = pump.resume() {
         match ask {
             AppYield::Connect(endpoint) => {
                 asked.push(format!("connect {endpoint:?}"));
@@ -320,16 +320,16 @@ fn the_pump_lends_its_buffers_and_answers_directly() {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 64));
 
-    let Some(AppYield::Connect(_)) = pump.resume() else {
+    let Some((AppYield::Connect(_), answer)) = pump.resume() else {
         panic!("expected a connect");
     };
-    pump.answer(AppReply::Connect(Ok(Handle(3))));
+    answer.reply(AppReply::Connect(Ok(Handle(3))));
 
-    let Some(AppYield::Read((handle, None))) = pump.resume() else {
+    let Some((AppYield::Read((handle, None)), mut answer)) = pump.resume() else {
         panic!("expected a read");
     };
-    pump.spare(handle).unwrap()[..2].copy_from_slice(b"hi");
-    pump.filled(handle, 2);
+    answer.spare(handle).unwrap()[..2].copy_from_slice(b"hi");
+    answer.filled(handle, 2);
 
     assert!(pump.resume().is_none());
     assert_eq!(pump.buffers().view(Handle(3)).data(), b"hi");
@@ -343,12 +343,12 @@ fn a_failed_read_keeps_the_host_error_whole() {
     let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
 
-    let Some((AppYield::Read(_), answer)) = pump.step() else {
+    let Some((AppYield::Read(_), answer)) = pump.resume() else {
         panic!("expected a read");
     };
     let reset = io::Error::new(io::ErrorKind::ConnectionReset, "peer reset");
     answer.fail::<NetRead>(NetError::failed(reset));
-    assert!(pump.step().is_none());
+    assert!(pump.resume().is_none());
 
     let err = pump.output().unwrap_err();
     assert_eq!(err.to_string(), "network request failed");
@@ -377,16 +377,16 @@ fn an_interrupted_read_consumes_nothing() {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
 
-    pump.resume();
-    pump.spare(Handle(0)).unwrap()[..2].copy_from_slice(b"ab");
-    pump.filled(Handle(0), 2);
+    let (_, mut answer) = pump.resume().expect("a read");
+    answer.spare(Handle(0)).unwrap()[..2].copy_from_slice(b"ab");
+    answer.filled(Handle(0), 2);
 
-    pump.resume();
-    pump.fail::<NetRead>(NetError::Interrupted);
+    let (_, answer) = pump.resume().expect("a read");
+    answer.fail::<NetRead>(NetError::Interrupted);
 
-    pump.resume();
-    pump.spare(Handle(0)).unwrap()[..1].copy_from_slice(b"c");
-    pump.filled(Handle(0), 1);
+    let (_, mut answer) = pump.resume().expect("a read");
+    answer.spare(Handle(0)).unwrap()[..1].copy_from_slice(b"c");
+    answer.filled(Handle(0), 1);
     assert!(pump.resume().is_none());
 
     let (interrupted, data) = pump.output();
@@ -404,7 +404,7 @@ fn a_full_buffer_fails_the_read() {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(2, 2));
 
-    while let Some((AppYield::Read((handle, _)), mut answer)) = pump.step() {
+    while let Some((AppYield::Read((handle, _)), mut answer)) = pump.resume() {
         match answer.spare(handle) {
             Ok(spare) => {
                 spare[0] = b'x';
@@ -444,7 +444,7 @@ fn a_failed_write_stops_at_its_chunk() {
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut writes = 0;
 
-    while let Some((AppYield::Write(_), answer)) = pump.step() {
+    while let Some((AppYield::Write(_), answer)) = pump.resume() {
         writes += 1;
         answer.fail::<NetWrite>(NetError::Interrupted);
     }
@@ -467,7 +467,7 @@ fn a_refused_connect_and_an_interrupted_sleep_reach_the_coroutine() {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
 
-    while let Some((ask, answer)) = pump.step() {
+    while let Some((ask, answer)) = pump.resume() {
         match ask {
             AppYield::Connect(_) => answer.fail::<NetConnect>(NetError::TimedOut),
             AppYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(NetError::TimedOut),
@@ -506,7 +506,7 @@ fn completed_with_a_request_in_flight() {
 fn output_before_completion() {
     let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
-    pump.resume();
+    let _ = pump.resume();
     let _ = pump.output();
 }
 
@@ -540,7 +540,7 @@ fn a_large_write_is_split_in_chunks() {
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut chunks = Vec::new();
 
-    while let Some((ask, answer)) = pump.step() {
+    while let Some((ask, answer)) = pump.resume() {
         let AppYield::Write((_, bytes)) = ask else {
             panic!("expected a write");
         };
