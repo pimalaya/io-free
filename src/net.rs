@@ -27,10 +27,11 @@ pub struct Handle(
 pub enum NetError {
     /// The read's timeout passed before any byte came.
     TimedOut,
-    /// The host interrupted the request (a cancellation, a shutdown).
+    /// The host interrupted the request (a cancellation, a shutdown): the
+    /// coroutine stops at once.
     ///
-    /// An interrupted read consumed nothing, so the protocol may go on; an
-    /// interrupted write leaves its stream in an unknown state.
+    /// An interrupted read consumed nothing. Whether the stream is still
+    /// usable is the protocol's to say: mid-exchange, it is not.
     Interrupted,
     /// The stream's read buffer reached its limit.
     BufferFull(ReadBufferFull),

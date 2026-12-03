@@ -8,7 +8,8 @@ use thiserror::Error;
 
 use crate::vocab::{Request, Yields};
 
-/// The host interrupted a sleep (a cancellation, a shutdown).
+/// The host interrupted a sleep (a cancellation, a shutdown): the coroutine
+/// stops at once.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error("sleep interrupted by the host")]
 pub struct TimeInterrupted;
