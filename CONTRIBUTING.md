@@ -23,11 +23,11 @@ The crate has no cargo feature: it is no_std with alloc, and pulls no crate a fe
 
 ## Miri
 
-Every `unsafe` of the crate lives in src/driver.rs, and its invariants are checked by tests/soundness.rs, which reproduces each misuse reachable from safe code. Any change to the driver, the pump or the generated code runs the whole suite under Miri, with both aliasing models, from a nightly toolchain carrying the `miri` and `rust-src` components:
+Every `unsafe` of the crate lives in src/driver.rs, and its invariants are checked by tests/soundness.rs, which reproduces each misuse reachable from safe code. Any change to the driver, the pump or the generated code runs the whole suite under Miri, with both aliasing models, from the nightly `fuzz` devShell of the flake, which carries the `miri` and `rust-src` components:
 
 ```sh
-cargo +nightly miri test
-MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test
+nix develop .#fuzz --command cargo miri test
+nix develop .#fuzz --command env MIRIFLAGS=-Zmiri-tree-borrows cargo miri test
 ```
 
 ## Coverage
