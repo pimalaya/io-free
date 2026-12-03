@@ -161,7 +161,7 @@ fn dropped_pump_mid_request() {
         panic!("expected a write");
     };
 
-    assert_eq!(pieces, [message.as_slice()]);
+    assert_eq!(pieces, message);
     drop(pump);
 }
 
@@ -247,7 +247,7 @@ async fn ping<V>(io: Io<V>) -> String
 where
     V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
 {
-    let handle = io.connect(NetEndpoint::Unix("echo")).await;
+    let handle = io.connect(NetEndpoint::Unix("echo".into())).await;
     let line = String::from("ping\n");
     let (first, second) = line.as_bytes().split_at(2);
     io.write(handle, &[first, second]).await;
@@ -294,7 +294,7 @@ fn echo<F: Future>(coroutine: F) -> F::Output {
         match ask {
             WireYield::Connect(_) => answer.reply(WireReply::Connect(Handle(0))),
             WireYield::Write((_, pieces)) => {
-                pieces.iter().for_each(|p| outbox.extend_from_slice(p));
+                outbox.extend_from_slice(&pieces);
                 answer.reply(WireReply::Write(()));
             }
             WireYield::Read(handle) => {
@@ -330,11 +330,75 @@ fn panic_inside_the_poll() {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         echo(async {
             let io = Io::<Wire>::new();
-            io.connect(NetEndpoint::Unix("x")).await;
+            io.connect(NetEndpoint::Unix("x".into())).await;
             panic!("inside the poll");
         })
     }));
 
     assert_eq!(message(result.unwrap_err()), "inside the poll");
     assert_eq!(echo(ping(Io::<Wire>::new())), "ping");
+}
+
+/// A write polled once then dropped with its buffer within the same poll,
+/// the coroutine then pending on a foreign future: the host gets the bytes
+/// the coroutine wrote, owned by the request, never freed memory.
+#[test]
+fn request_abandoned_within_its_poll() {
+    let coroutine = pin!(async {
+        let io = Io::<App>::new();
+
+        {
+            let buffer = vec![b'A'; 64];
+            let pieces = [buffer.as_slice()];
+            let mut write = pin!(io.write(Handle(0), &pieces));
+            poll_fn(|cx| {
+                let _ = write.as_mut().poll(cx);
+                Poll::Ready(())
+            })
+            .await;
+        }
+
+        poll_fn(|_| Poll::<()>::Pending).await;
+    });
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    let Some(AppYield::Write((_, bytes))) = pump.resume() else {
+        panic!("expected a write");
+    };
+
+    let other = vec![b'Q'; 64];
+    assert_eq!(bytes, vec![b'A'; 64]);
+    drop(other);
+}
+
+/// A write polled once then leaked, skipping every destructor: its request
+/// still owns its bytes.
+#[test]
+fn request_leaked_within_its_poll() {
+    let coroutine = pin!(async {
+        let io = Io::<App>::new();
+
+        {
+            let buffer = vec![b'A'; 64];
+            let pieces = [buffer.as_slice()];
+            let mut write = Box::pin(io.write(Handle(0), &pieces));
+            poll_fn(|cx| {
+                let _ = write.as_mut().poll(cx);
+                Poll::Ready(())
+            })
+            .await;
+            std::mem::forget(write);
+        }
+
+        poll_fn(|_| Poll::<()>::Pending).await;
+    });
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    let Some(AppYield::Write((_, bytes))) = pump.resume() else {
+        panic!("expected a write");
+    };
+
+    let other = vec![b'Q'; 64];
+    assert_eq!(bytes, vec![b'A'; 64]);
+    drop(other);
 }

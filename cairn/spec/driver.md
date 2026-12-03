@@ -6,7 +6,7 @@ status: current
 
 # Driver
 
-How a coroutine, a plain future over a vocabulary, runs with no runtime: the driver polls it once per resume, and its requests and replies cross a slot the waker leads to. Every `unsafe` of the crate lives here.
+How a coroutine, a plain future over a vocabulary, runs with no runtime: the driver polls it once per resume, and its requests and replies cross a slot the waker leads to. Only replies borrow, so no lifetime of a request is ever erased. Every `unsafe` of the crate lives here.
 
 ### Requirement: One request in flight, one reply read
 
@@ -17,14 +17,19 @@ A resume SHALL poll the future once. A future pending SHALL have put exactly one
 - WHEN the host fills its buffer and resumes
 - THEN the read's closure sees the bytes during that resume, and the coroutine runs to its next request
 
-### Requirement: Borrowing without copying
+### Requirement: Requests own their data, replies borrow
 
-A request MAY borrow the coroutine's data and SHALL stay valid until the next resume. A reply MAY borrow the host's buffers and SHALL NOT outlive the closure seeing it.
+A request SHALL own its data and outlive nothing of the coroutine, so the host MAY keep it as long as it likes. A write SHALL carry at most `WRITE_CHUNK` bytes, larger writes being split into several requests. A reply MAY borrow the host's buffers and SHALL NOT outlive the closure seeing it.
 
-#### Scenario: A message written without a copy
-- GIVEN a coroutine writing pieces of a message it holds
-- WHEN the host receives the write request
-- THEN the pieces are the coroutine's own bytes, and the host cannot resume while it holds them
+#### Scenario: A large message written
+- GIVEN a coroutine writing a message larger than `WRITE_CHUNK`
+- WHEN the host answers each write
+- THEN it receives the message in chunks of at most `WRITE_CHUNK` bytes, and no more than one chunk is copied at a time
+
+#### Scenario: A request abandoned within its poll
+- GIVEN a coroutine polling a write once, then dropping or leaking it and its buffer within the same poll
+- WHEN the host receives the request
+- THEN it reads the bytes the coroutine wrote, never freed memory
 
 ### Requirement: Misuse panics, never corrupts
 

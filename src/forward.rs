@@ -19,7 +19,7 @@ pub trait Forward: Request + Sized {
     type Key: Send;
 
     /// Takes the key off the request.
-    fn key(ask: &Self::Ask<'_>) -> Self::Key;
+    fn key(ask: &Self::Ask) -> Self::Key;
 
     /// Hands `reply`, the answer from below, over to `answer`.
     ///
@@ -70,7 +70,7 @@ macro_rules! forward_owned {
             impl Forward for $q {
                 type Key = ();
 
-                fn key(_: &Self::Ask<'_>) {}
+                fn key(_: &Self::Ask) {}
 
                 fn pass<V, B>(
                     _: (),
@@ -100,7 +100,7 @@ pub trait Forwards<Q: Request>: Yields<Q> {
     type Key: Send;
 
     /// Takes the key off the request.
-    fn key(ask: &Q::Ask<'_>) -> Self::Key;
+    fn key(ask: &Q::Ask) -> Self::Key;
 
     /// Hands `reply`, the answer from below, over to `answer`.
     fn pass<W, B>(
@@ -116,7 +116,7 @@ pub trait Forwards<Q: Request>: Yields<Q> {
 impl<V: Yields<Q>, Q: Forward> Forwards<Q> for V {
     type Key = Q::Key;
 
-    fn key(ask: &Q::Ask<'_>) -> Q::Key {
+    fn key(ask: &Q::Ask) -> Q::Key {
         Q::key(ask)
     }
 

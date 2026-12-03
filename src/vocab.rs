@@ -5,8 +5,8 @@
 
 /// A request kind: what is asked, what comes back.
 pub trait Request: 'static {
-    /// What the coroutine asks, possibly borrowing its own data.
-    type Ask<'a>;
+    /// What the coroutine asks, owning its data: the host may keep it.
+    type Ask: 'static;
 
     /// What comes back, possibly borrowing the host's buffers.
     type Reply<'a>;
@@ -14,8 +14,8 @@ pub trait Request: 'static {
 
 /// An application's whole vocabulary: its sums of requests and of replies.
 pub trait Vocab: Sized + 'static {
-    /// The sum of every request yielded to the host.
-    type Yield<'a>;
+    /// The sum of every request yielded to the host, owning its data.
+    type Yield: 'static;
 
     /// The sum of every reply of the host.
     type Reply<'a>;
@@ -24,7 +24,7 @@ pub trait Vocab: Sized + 'static {
 /// The host answers `Q` itself: it travels in the vocabulary's sums.
 pub trait Yields<Q: Request>: Vocab {
     /// Puts a request in the sum.
-    fn wrap<'a>(ask: Q::Ask<'a>) -> Self::Yield<'a>;
+    fn wrap(ask: Q::Ask) -> Self::Yield;
 
     /// Takes a reply out of the sum.
     fn unwrap<'a>(reply: Self::Reply<'a>) -> Option<Q::Reply<'a>>;
@@ -79,11 +79,9 @@ macro_rules! vocab {
 
         /// Every request the host answers.
         #[allow(missing_docs)]
-        pub enum $y<'a> {
-            $($(#[$ym])* $yv(<$yq as $crate::vocab::Request>::Ask<'a>),)*
-            $($(#[$gm])* $gv($($g)::+!(@yield 'a)),)*
-            #[doc(hidden)]
-            __Never(::core::convert::Infallible, ::core::marker::PhantomData<&'a ()>),
+        pub enum $y {
+            $($(#[$ym])* $yv(<$yq as $crate::vocab::Request>::Ask),)*
+            $($(#[$gm])* $gv($($g)::+!(@yield)),)*
         }
 
         /// Every reply of the host.
@@ -96,16 +94,16 @@ macro_rules! vocab {
         }
 
         impl $crate::vocab::Vocab for $name {
-            type Yield<'a> = $y<'a>;
+            type Yield = $y;
             type Reply<'a> = $r<'a>;
         }
 
         $(
             $(#[$ym])*
             impl $crate::vocab::Yields<$yq> for $name {
-                fn wrap<'a>(
-                    ask: <$yq as $crate::vocab::Request>::Ask<'a>,
-                ) -> <$name as $crate::vocab::Vocab>::Yield<'a> {
+                fn wrap(
+                    ask: <$yq as $crate::vocab::Request>::Ask,
+                ) -> <$name as $crate::vocab::Vocab>::Yield {
                     $y::$yv(ask)
                 }
 
@@ -169,7 +167,7 @@ macro_rules! vocab {
             )*
 
             #[allow(private_bounds, unused_doc_comments)]
-            impl $y<'_> {
+            impl $y {
                 /// Asks this request one level down, the reply to `answer`.
                 ///
                 /// For the requests a layer leaves alone. Callable when they
@@ -196,7 +194,6 @@ macro_rules! vocab {
                                 $crate::driver::Ask::<V, $yv::Q, _>::new(ask, pass).await
                             }
                         )*
-                        $y::__Never(never, _) => match never {},
                     }
                 }
             }
@@ -211,9 +208,9 @@ macro_rules! vocab {
     (@embed_one $group:ty, $q:ty, [$(#[$m:meta])*] $name:ident, $y:ident, $r:ident, $v:ident) => {
         $(#[$m])*
         impl $crate::vocab::Yields<$q> for $name {
-            fn wrap<'a>(
-                ask: <$q as $crate::vocab::Request>::Ask<'a>,
-            ) -> <$name as $crate::vocab::Vocab>::Yield<'a> {
+            fn wrap(
+                ask: <$q as $crate::vocab::Request>::Ask,
+            ) -> <$name as $crate::vocab::Vocab>::Yield {
                 $y::$v(<$group as $crate::vocab::Yields<$q>>::wrap(ask))
             }
 

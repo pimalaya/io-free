@@ -29,11 +29,11 @@
 //! a concrete vocabulary. [`net`] holds the network requests, [`process`] the
 //! program runs.
 //!
-//! ## Borrowing, never copying
+//! ## Requests own, replies borrow
 //!
-//! Requests and replies borrow: a request borrows the coroutine's data (the
-//! host sees it until its next resume), a reply borrows the host's buffers
-//! (the coroutine sees it inside one closure). The host owns every buffer
+//! A request owns its data, so the host may keep it: a write carries its bytes
+//! in chunks of at most [`io::WRITE_CHUNK`]. A reply borrows the host's buffers,
+//! seen by the coroutine inside one closure, and the host owns every buffer
 //! ([`buffer`]), growing up to a limit it sets.
 //!
 //! ## The driver

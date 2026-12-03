@@ -28,7 +28,7 @@ enum Pending<V: Vocab> {
 ///
 /// The host only reads into [`Pump::spare`] or answers. [`Pump::resume`]
 /// gives `None` once done, the output waiting in [`Pump::output`]. A yield
-/// owns no data: the host may call again as soon as it stopped using it.
+/// owns its data: the host may keep it across calls.
 pub struct Pump<'f, V: Vocab, F: Future, B: HostBuffers> {
     driver: Driver<'f, V, F>,
     buffers: B,
@@ -53,12 +53,12 @@ where
     }
 
     /// Hands the reply over, runs to the next request; `None` once completed.
-    pub fn resume(&mut self) -> Option<V::Yield<'_>> {
+    pub fn resume(&mut self) -> Option<V::Yield> {
         self.step().map(|(ask, _)| ask)
     }
 
     /// Like [`Self::resume`], plus the [`Answer`], so both go to one function.
-    pub fn step(&mut self) -> Option<(V::Yield<'_>, Answer<'_, V, B>)> {
+    pub fn step(&mut self) -> Option<(V::Yield, Answer<'_, V, B>)> {
         let Self {
             driver,
             buffers,

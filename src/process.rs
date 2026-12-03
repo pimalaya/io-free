@@ -7,12 +7,12 @@ use alloc::{string::String, vec::Vec};
 use crate::vocab::Request;
 
 /// A program to run.
-#[derive(Clone, Copy, Debug)]
-pub struct ProcessCommand<'a> {
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProcessCommand {
     /// The program then its arguments.
-    pub argv: &'a [String],
-    /// What the program reads on its standard input, piece by piece.
-    pub stdin: &'a [&'a [u8]],
+    pub argv: Vec<String>,
+    /// What the program reads on its standard input.
+    pub stdin: Vec<u8>,
 }
 
 /// How a program ended.
@@ -30,6 +30,6 @@ pub struct ProcessOutput {
 pub enum ProcessExec {}
 
 impl Request for ProcessExec {
-    type Ask<'a> = ProcessCommand<'a>;
+    type Ask = ProcessCommand;
     type Reply<'a> = ProcessOutput;
 }

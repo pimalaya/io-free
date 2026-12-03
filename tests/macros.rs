@@ -43,12 +43,12 @@ async fn run<V>(io: Io<V>) -> Option<i32>
 where
     V: Yields<NetConnect> + Yields<NetClose> + ExecIo + NeverIo,
 {
-    let handle = io.connect(NetEndpoint::Unix("sock")).await;
+    let handle = io.connect(NetEndpoint::Unix("sock".into())).await;
     io.close(handle).await;
     let argv = [String::from("true")];
     let command = ProcessCommand {
-        argv: &argv,
-        stdin: &[],
+        argv: argv.to_vec(),
+        stdin: Vec::new(),
     };
     io.exec(command).await.status
 }
@@ -90,7 +90,7 @@ async fn exchange<V>(io: Io<V>) -> u8
 where
     V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
 {
-    let handle = io.connect(NetEndpoint::Unix("echo")).await;
+    let handle = io.connect(NetEndpoint::Unix("echo".into())).await;
     io.write(handle, &[b"!"]).await;
     io.read(handle, |mut view| {
         view.consume(1);
@@ -133,7 +133,7 @@ fn forward_skips_a_gated_out_entry() {
         match ask {
             OuterYield::Connect(_) => answer.reply(OuterReply::Connect(Handle(2))),
             OuterYield::Write((_, pieces)) => {
-                echo.extend(pieces.concat());
+                echo.extend(pieces);
                 answer.reply(OuterReply::Write(()));
             }
             OuterYield::Read(handle) => {

@@ -59,13 +59,13 @@ fn host<F: Future, B: HostBuffers>(
                 asked.push(format!("exec {}", command.argv.join(" ")));
                 let output = ProcessOutput {
                     status: Some(0),
-                    stdout: command.stdin.concat(),
+                    stdout: command.stdin.clone(),
                     stderr: Vec::new(),
                 };
                 answer.reply(AppReply::Exec(output));
             }
             AppYield::Write((handle, pieces)) => {
-                asked.push(format!("write {} {:?}", handle.0, pieces.concat()));
+                asked.push(format!("write {} {:?}", handle.0, pieces));
                 answer.reply(AppReply::Write(()));
             }
             AppYield::Read(handle) => {
@@ -119,7 +119,7 @@ fn every_request_reaches_the_host() {
         let io = Io::<App>::default();
         let handle = io
             .connect(NetEndpoint::Tcp {
-                host: "localhost",
+                host: "localhost".into(),
                 port: 25,
             })
             .await;
@@ -131,8 +131,8 @@ fn every_request_reaches_the_host() {
 
         let argv = [String::from("cat"), String::from("-")];
         let command = ProcessCommand {
-            argv: &argv,
-            stdin: &[b"in", b"put"],
+            argv: argv.to_vec(),
+            stdin: b"input".to_vec(),
         };
         let output = io.exec(command).await;
         (first, rest, output)
@@ -158,7 +158,7 @@ fn ask_takes_any_request_and_keeps_what_the_closure_returns() {
         let io = Io::<App>::new();
         let copy = io;
         let handle = copy
-            .ask::<NetConnect, _, _>(NetEndpoint::Unix("sock"), |h| h)
+            .ask::<NetConnect, _, _>(NetEndpoint::Unix("sock".into()), |h| h)
             .await;
         io.clone()
             .ask::<NetClose, _, _>(handle, |()| "closed")
@@ -252,7 +252,7 @@ fn a_removed_stream_starts_over() {
 fn the_pump_lends_its_buffers_and_answers_directly() {
     let coroutine = async {
         let io = Io::<App>::new();
-        let handle = io.connect(NetEndpoint::Unix("x")).await;
+        let handle = io.connect(NetEndpoint::Unix("x".into())).await;
         let data = io.read(handle, |view| view.data().to_vec()).await;
         (handle, data)
     };
@@ -312,4 +312,31 @@ fn closing_a_stream_through_a_lent_buffer_forgets_its_bytes() {
 
     host(coroutine, &mut buffer, b"x");
     assert!(buffer.is_empty());
+}
+
+#[test]
+fn a_large_write_is_split_in_chunks() {
+    use pimalaya_coroutine::io::WRITE_CHUNK;
+
+    let message = vec![b'x'; 2 * WRITE_CHUNK + 10];
+    let coroutine = async {
+        let io = Io::<App>::new();
+        let (head, tail) = message.split_at(10);
+        io.write(Handle(0), &[head, b"", tail]).await;
+        io.write(Handle(0), &[b"", b""]).await;
+    };
+
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+    let mut chunks = Vec::new();
+
+    while let Some((ask, answer)) = pump.step() {
+        let AppYield::Write((_, bytes)) = ask else {
+            panic!("expected a write");
+        };
+        chunks.push(bytes.len());
+        answer.reply(AppReply::Write(()));
+    }
+
+    assert_eq!(chunks, [WRITE_CHUNK, WRITE_CHUNK, 10]);
 }

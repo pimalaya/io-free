@@ -2,6 +2,8 @@
 //!
 //! Streams to open, read, write, upgrade to TLS and close.
 
+use alloc::{string::String, vec::Vec};
+
 use crate::{
     vocab,
     vocab::{Request, Yields},
@@ -56,39 +58,39 @@ impl<'a> ReadView<'a> {
 pub enum NetRead {}
 
 impl Request for NetRead {
-    type Ask<'a> = Handle;
+    type Ask = Handle;
     type Reply<'a> = ReadView<'a>;
 }
 
-/// Writes every piece, in order.
+/// Writes bytes, a chunk of at most [`WRITE_CHUNK`](crate::io::WRITE_CHUNK).
 pub enum NetWrite {}
 
 impl Request for NetWrite {
-    type Ask<'a> = (Handle, &'a [&'a [u8]]);
+    type Ask = (Handle, Vec<u8>);
     type Reply<'a> = ();
 }
 
 /// Where a stream connects.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NetEndpoint<'a> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NetEndpoint {
     /// Plain TCP.
     Tcp {
         /// The host name.
-        host: &'a str,
+        host: String,
         /// The port.
         port: u16,
     },
     /// TLS over TCP, `host` being the certificate name.
     Tls {
         /// The host name.
-        host: &'a str,
+        host: String,
         /// The port.
         port: u16,
     },
     /// A local unix socket.
     Unix(
         /// The socket path.
-        &'a str,
+        String,
     ),
 }
 
@@ -96,7 +98,7 @@ pub enum NetEndpoint<'a> {
 pub enum NetConnect {}
 
 impl Request for NetConnect {
-    type Ask<'a> = NetEndpoint<'a>;
+    type Ask = NetEndpoint;
     type Reply<'a> = Handle;
 }
 
@@ -104,7 +106,7 @@ impl Request for NetConnect {
 pub enum NetTlsUpgrade {}
 
 impl Request for NetTlsUpgrade {
-    type Ask<'a> = Handle;
+    type Ask = Handle;
     type Reply<'a> = ();
 }
 
@@ -112,7 +114,7 @@ impl Request for NetTlsUpgrade {
 pub enum NetClose {}
 
 impl Request for NetClose {
-    type Ask<'a> = Handle;
+    type Ask = Handle;
     type Reply<'a> = ();
 }
 
@@ -146,7 +148,7 @@ vocab! {
 /// Embedded by an entry written `Net(group pimalaya_coroutine::net_group)`.
 #[macro_export]
 macro_rules! net_group {
-    (@yield $a:lifetime) => { $crate::net::NetYield<$a> };
+    (@yield) => { $crate::net::NetYield };
     (@reply $a:lifetime) => { $crate::net::NetReply<$a> };
     (@embed $($args:tt)*) => {
         $crate::vocab!(@embed $crate::net::Net, [

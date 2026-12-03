@@ -26,7 +26,7 @@ pub enum CoroutineState<Y, R> {
 
 enum SlotState<V: Vocab> {
     Empty,
-    Asked(V::Yield<'static>),
+    Asked(V::Yield),
     Answered(V::Reply<'static>),
 }
 
@@ -86,6 +86,7 @@ fn slot_of<'c, V: Vocab>(cx: &'c mut Context<'_>) -> &'c mut SlotState<V> {
     let waker = cx.waker();
     assert!(ptr::eq(waker.vtable(), &VTABLE), "polled outside a Driver");
     let data = waker.data() as *mut Slot<V>;
+    assert!(!data.is_null(), "polled outside a Driver");
 
     // SAFETY: a live slot, its read-only fields read raw (see above).
     let (vocab, owner) = unsafe { ((*data).vocab, (*data).owner) };
@@ -99,16 +100,16 @@ fn slot_of<'c, V: Vocab>(cx: &'c mut Context<'_>) -> &'c mut SlotState<V> {
 /// The leaf future of a yielded request.
 ///
 /// Its first poll yields the request, its second hands the reply to `then`.
-pub struct Ask<'a, V: Vocab, Q: Request, F> {
-    ask: Option<Q::Ask<'a>>,
+pub struct Ask<V: Vocab, Q: Request, F> {
+    ask: Option<Q::Ask>,
     then: Option<F>,
     vocab: PhantomData<fn() -> V>,
 }
 
-impl<'a, V: Vocab, Q: Request, F> Ask<'a, V, Q, F> {
+impl<V: Vocab, Q: Request, F> Ask<V, Q, F> {
     /// Prepares the request, for `Io` and `vocab!`'s `forward` methods only.
     #[doc(hidden)]
-    pub fn new(ask: Q::Ask<'a>, then: F) -> Self {
+    pub fn new(ask: Q::Ask, then: F) -> Self {
         Self {
             ask: Some(ask),
             then: Some(then),
@@ -118,9 +119,9 @@ impl<'a, V: Vocab, Q: Request, F> Ask<'a, V, Q, F> {
 }
 
 /// Nothing is pinned: the request and closure move out, never polled in place.
-impl<V: Vocab, Q: Request, F> Unpin for Ask<'_, V, Q, F> {}
+impl<V: Vocab, Q: Request, F> Unpin for Ask<V, Q, F> {}
 
-impl<'a, V, Q, F, T> Future for Ask<'a, V, Q, F>
+impl<V, Q, F, T> Future for Ask<V, Q, F>
 where
     V: Yields<Q>,
     Q: Request,
@@ -134,9 +135,7 @@ where
 
         if let Some(ask) = this.ask.take() {
             assert!(matches!(state, SlotState::Empty), "two requests in flight");
-            let ask = <V as Yields<Q>>::wrap(ask);
-            // SAFETY: handed out by `resume` under its `&mut self` borrow.
-            *state = SlotState::Asked(unsafe { relife(ask) });
+            *state = SlotState::Asked(<V as Yields<Q>>::wrap(ask));
             return Poll::Pending;
         }
 
@@ -169,12 +168,12 @@ impl<'f, V: Vocab, F: Future> Driver<'f, V, F> {
 
     /// Runs the future to its next request.
     ///
-    /// The yield borrows the coroutine until the next call; the reply may
-    /// borrow the host for this call only.
-    pub fn resume<'d, 'r>(
-        &'d mut self,
+    /// The yield owns its data; the reply may borrow the host for this call
+    /// only.
+    pub fn resume<'r>(
+        &mut self,
         reply: Option<V::Reply<'r>>,
-    ) -> CoroutineState<V::Yield<'d>, F::Output> {
+    ) -> CoroutineState<V::Yield, F::Output> {
         let state = match reply {
             None => SlotState::Empty,
             // SAFETY: consumed during the poll below, or dropped after it.
@@ -197,10 +196,7 @@ impl<'f, V: Vocab, F: Future> Driver<'f, V, F> {
 
         match (poll, slot.state) {
             (Poll::Ready(output), SlotState::Empty) => CoroutineState::Complete(output),
-            (Poll::Pending, SlotState::Asked(ask)) => {
-                // SAFETY: it borrows the pinned future, frozen during 'd.
-                CoroutineState::Yielded(unsafe { relife(ask) })
-            }
+            (Poll::Pending, SlotState::Asked(ask)) => CoroutineState::Yielded(ask),
             (Poll::Pending, SlotState::Empty) => {
                 panic!("pending without a request: a foreign future")
             }

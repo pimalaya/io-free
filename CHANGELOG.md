@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added the `capability!` macro.
 - Added the network requests (`NetRead`, `NetWrite`, `NetConnect`, `NetTlsUpgrade`, `NetClose`) and the `net_group!` macro.
+
+  Requests own their data, so a host may keep them; replies borrow the host's buffers.
+
+- Added `WRITE_CHUNK`, the most bytes one write request carries.
 - Added the `ProcessExec` request.
 - Added the `Io` vocabulary token.
 - Added the `Driver`.
