@@ -374,6 +374,23 @@ fn request_abandoned_within_its_poll() {
     drop(other);
 }
 
+#[cfg(miri)]
+unsafe extern "Rust" {
+    fn miri_static_root(ptr: *const u8);
+}
+
+/// Tells Miri that the allocation at `ptr` is leaked on purpose: a pinned
+/// future may only be leaked, never freed, without its destructor.
+fn leak(ptr: *const u8) {
+    #[cfg(miri)]
+    // SAFETY: Miri's own hook, which only reads the address.
+    unsafe {
+        miri_static_root(ptr)
+    };
+
+    let _ = ptr;
+}
+
 /// A write polled once then leaked, skipping every destructor: its request
 /// still owns its bytes.
 #[test]
@@ -390,6 +407,7 @@ fn request_leaked_within_its_poll() {
                 Poll::Ready(())
             })
             .await;
+            leak(&*write as *const _ as *const u8);
             std::mem::forget(write);
         }
 
