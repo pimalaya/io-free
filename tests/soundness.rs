@@ -16,7 +16,8 @@ use std::{
 };
 
 use pimalaya_coroutine::{
-    buffer::{ReadBuffer, ReadBufferFull},
+    buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
+    driver::{CoroutineState, Driver},
     io::Io,
     net::*,
     pump::Pump,
@@ -403,4 +404,77 @@ fn request_leaked_within_its_poll() {
     let other = vec![b'Q'; 64];
     assert_eq!(bytes, vec![b'A'; 64]);
     drop(other);
+}
+
+/// A view lent where the coroutine awaits a reply.
+#[test]
+#[should_panic(expected = "reply of another kind")]
+fn view_lent_to_a_request() {
+    let mut buffer = ReadBuffer::new(4, 4);
+    let mut read = pin!(Io::<App>::new().read(Handle(0), |_| ()));
+    let mut driver = Driver::<App, _>::new(read.as_mut());
+
+    assert!(matches!(driver.resume(None), CoroutineState::Yielded(_)));
+    driver.lend(buffer.view(Handle(0)));
+}
+
+/// A reply handed where the coroutine peeks.
+#[test]
+#[should_panic(expected = "reply of another kind")]
+fn reply_handed_to_a_peek() {
+    let mut peek = pin!(Io::<App>::new().peek(Handle(0), |_| ()));
+    let mut driver = Driver::<App, _>::new(peek.as_mut());
+
+    assert!(matches!(
+        driver.resume(None),
+        CoroutineState::Peeking(Handle(0))
+    ));
+    driver.resume(Some(AppReply::Write(Ok(()))));
+}
+
+/// A peek resumed with nothing.
+#[test]
+#[should_panic(expected = "resumed without a reply")]
+fn peek_resumed_without_a_view() {
+    let mut peek = pin!(Io::<App>::new().peek(Handle(0), |_| ()));
+    let mut driver = Driver::<App, _>::new(peek.as_mut());
+
+    assert!(matches!(driver.resume(None), CoroutineState::Peeking(_)));
+    driver.resume(None);
+}
+
+/// A view lent to a coroutine that completes without reading it.
+#[test]
+#[should_panic(expected = "a reply was never read")]
+fn view_never_read() {
+    let mut buffer = ReadBuffer::new(4, 4);
+    let mut peek = pin!(Io::<App>::new().peek(Handle(0), |_| ()));
+    let mut polls = 0;
+
+    let mut coroutine = pin!(poll_fn(|cx| {
+        polls += 1;
+        match polls {
+            1 => peek.as_mut().poll(cx),
+            _ => Poll::Ready(()),
+        }
+    }));
+
+    let mut driver = Driver::<App, _>::new(coroutine.as_mut());
+    assert!(matches!(driver.resume(None), CoroutineState::Peeking(_)));
+    driver.lend(buffer.view(Handle(0)));
+}
+
+/// The coroutine completes while its peek is in flight.
+#[test]
+#[should_panic(expected = "completed with a request in flight")]
+fn completed_with_a_peek_in_flight() {
+    let mut peek = pin!(Io::<App>::new().peek(Handle(0), |_| ()));
+
+    let coroutine = pin!(poll_fn(|cx| {
+        let _ = peek.as_mut().poll(cx);
+        Poll::Ready(())
+    }));
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+    while pump.resume().is_some() {}
 }

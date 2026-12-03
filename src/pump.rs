@@ -22,6 +22,7 @@ enum Pending<V: Vocab> {
     Nothing,
     Reply(V::Reply<'static>),
     Read(Handle, ReadReply<V>),
+    Peek(Handle),
 }
 
 /// A [`Driver`] plus the host's read buffers and the reply in waiting.
@@ -54,6 +55,9 @@ where
 
     /// Hands the last answer over and runs to the next request, returned
     /// with its [`Answer`]; `None` once completed.
+    ///
+    /// Peeks never reach the host: the pump lends its own buffer and
+    /// resumes.
     pub fn resume(&mut self) -> Option<(V::Yield, Answer<'_, V, B>)> {
         let Self {
             driver,
@@ -62,21 +66,29 @@ where
             output,
         } = self;
 
-        let state = match mem::replace(pending, Pending::Nothing) {
-            Pending::Nothing => driver.resume(None),
-            Pending::Reply(reply) => driver.resume(Some(reply)),
-            Pending::Read(handle, reply) => {
-                let state = driver.resume(Some(reply(buffers.view(handle))));
-                buffers.consume(handle);
-                state
-            }
-        };
+        loop {
+            let state = match mem::replace(pending, Pending::Nothing) {
+                Pending::Nothing => driver.resume(None),
+                Pending::Reply(reply) => driver.resume(Some(reply)),
+                Pending::Read(handle, reply) => {
+                    let state = driver.resume(Some(reply(buffers.view(handle))));
+                    buffers.consume(handle);
+                    state
+                }
+                Pending::Peek(handle) => {
+                    let state = driver.lend(buffers.view(handle));
+                    buffers.consume(handle);
+                    state
+                }
+            };
 
-        match state {
-            CoroutineState::Yielded(ask) => Some((ask, Answer { buffers, pending })),
-            CoroutineState::Complete(done) => {
-                *output = Some(done);
-                None
+            match state {
+                CoroutineState::Peeking(handle) => *pending = Pending::Peek(handle),
+                CoroutineState::Yielded(ask) => return Some((ask, Answer { buffers, pending })),
+                CoroutineState::Complete(done) => {
+                    *output = Some(done);
+                    return None;
+                }
             }
         }
     }

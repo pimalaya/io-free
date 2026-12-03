@@ -13,13 +13,19 @@ use core::{
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
-use crate::vocab::{Request, Vocab, Yields};
+use crate::{
+    net::{Handle, ReadView},
+    vocab::{Request, Vocab, Yields},
+};
 
 /// What a driven coroutine yields at each resume.
 #[derive(Debug)]
 pub enum CoroutineState<Y, R> {
     /// Intermediate yield; the caller reacts and resumes.
     Yielded(Y),
+    /// The coroutine peeks at the unread bytes of a stream: the caller
+    /// lends them with [`Driver::lend`], reading none.
+    Peeking(Handle),
     /// Terminal yield; by convention `R = Result<Output, Error>`.
     Complete(R),
 }
@@ -28,6 +34,8 @@ enum SlotState<V: Vocab> {
     Empty,
     Asked(V::Yield),
     Answered(V::Reply<'static>),
+    Peeked(Handle),
+    Lent(ReadView<'static>),
 }
 
 /// The slot of one poll.
@@ -139,13 +147,68 @@ where
             return Poll::Pending;
         }
 
-        let SlotState::Answered(reply) = mem::replace(state, SlotState::Empty) else {
-            panic!("resumed without a reply");
+        let reply = match mem::replace(state, SlotState::Empty) {
+            SlotState::Answered(reply) => reply,
+            SlotState::Lent(_) => panic!("reply of another kind"),
+            _ => panic!("resumed without a reply"),
         };
 
         let reply = <V as Yields<Q>>::unwrap(reply).expect("reply of another kind");
         let then = this.then.take().expect("polled after completion");
         Poll::Ready(then(reply))
+    }
+}
+
+/// The leaf future of a peek at a stream's unread bytes.
+///
+/// Its first poll asks to peek, its second hands the view to `then`. No host
+/// sees it: the pump lends its own buffer.
+pub struct Peek<V: Vocab, F> {
+    handle: Option<Handle>,
+    then: Option<F>,
+    vocab: PhantomData<fn() -> V>,
+}
+
+impl<V: Vocab, F> Peek<V, F> {
+    /// Prepares the peek, for `Io` only.
+    #[doc(hidden)]
+    pub fn new(handle: Handle, then: F) -> Self {
+        Self {
+            handle: Some(handle),
+            then: Some(then),
+            vocab: PhantomData,
+        }
+    }
+}
+
+/// Nothing is pinned: the closure moves out, never polled in place.
+impl<V: Vocab, F> Unpin for Peek<V, F> {}
+
+impl<V, F, T> Future for Peek<V, F>
+where
+    V: Vocab,
+    F: for<'r> FnOnce(ReadView<'r>) -> T,
+{
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let this = Pin::get_mut(self);
+        let state = slot_of::<V>(cx);
+
+        if let Some(handle) = this.handle.take() {
+            assert!(matches!(state, SlotState::Empty), "two requests in flight");
+            *state = SlotState::Peeked(handle);
+            return Poll::Pending;
+        }
+
+        let view = match mem::replace(state, SlotState::Empty) {
+            SlotState::Lent(view) => view,
+            SlotState::Answered(_) => panic!("reply of another kind"),
+            _ => panic!("resumed without a reply"),
+        };
+
+        let then = this.then.take().expect("polled after completion");
+        Poll::Ready(then(view))
     }
 }
 
@@ -180,6 +243,19 @@ impl<'f, V: Vocab, F: Future> Driver<'f, V, F> {
             Some(reply) => SlotState::Answered(unsafe { relife(reply) }),
         };
 
+        self.poll(state)
+    }
+
+    /// Lends the unread bytes the coroutine peeks at, and runs it to its
+    /// next request.
+    ///
+    /// The view borrows the caller's buffer for this call only.
+    pub fn lend<'r>(&mut self, view: ReadView<'r>) -> CoroutineState<V::Yield, F::Output> {
+        // SAFETY: consumed during the poll below, or dropped after it.
+        self.poll(SlotState::Lent(unsafe { relife(view) }))
+    }
+
+    fn poll(&mut self, state: SlotState<V>) -> CoroutineState<V::Yield, F::Output> {
         let mut slot = Slot::<V> {
             vocab: TypeId::of::<V>(),
             owner: ptr::null(),
@@ -197,11 +273,14 @@ impl<'f, V: Vocab, F: Future> Driver<'f, V, F> {
         match (poll, slot.state) {
             (Poll::Ready(output), SlotState::Empty) => CoroutineState::Complete(output),
             (Poll::Pending, SlotState::Asked(ask)) => CoroutineState::Yielded(ask),
+            (Poll::Pending, SlotState::Peeked(handle)) => CoroutineState::Peeking(handle),
             (Poll::Pending, SlotState::Empty) => {
                 panic!("pending without a request: a foreign future")
             }
-            (_, SlotState::Answered(_)) => panic!("a reply was never read"),
-            (Poll::Ready(_), SlotState::Asked(_)) => panic!("completed with a request in flight"),
+            (_, SlotState::Answered(_) | SlotState::Lent(_)) => panic!("a reply was never read"),
+            (Poll::Ready(_), SlotState::Asked(_) | SlotState::Peeked(_)) => {
+                panic!("completed with a request in flight")
+            }
         }
     }
 }

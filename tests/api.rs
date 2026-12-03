@@ -550,3 +550,62 @@ fn a_large_write_is_split_in_chunks() {
 
     assert_eq!(chunks, [WRITE_CHUNK, WRITE_CHUNK, 10]);
 }
+
+/// A reply an earlier read brought completes without a read: the host
+/// receives no request.
+#[test]
+fn read_until_completes_on_buffered_bytes_without_a_read() {
+    let mut buffer = ReadBuffer::new(8, 64);
+    buffer.spare(Handle(0)).unwrap()[..6].copy_from_slice(b"a\nbc\nd");
+    buffer.filled(Handle(0), 6);
+
+    let coroutine = async {
+        let io = Io::<App>::new();
+        let first = line(io, Handle(0)).await;
+        let second = line(io, Handle(0)).await;
+        (first, second)
+    };
+
+    let ((first, second), asked) = host(coroutine, &mut buffer, b"");
+    assert_eq!(first, (b"a".to_vec(), false));
+    assert_eq!(second, (b"bc".to_vec(), false));
+    assert!(asked.is_empty(), "asked {asked:?}");
+    assert_eq!(buffer.view(Handle(0)).data(), b"d");
+}
+
+/// A peek lends what is unread, read or not, and asks the host nothing.
+#[test]
+fn peek_lends_without_reading() {
+    let mut buffer = ReadBuffer::new(8, 64);
+
+    let coroutine = async {
+        let io = Io::<App>::new();
+        let empty = io.peek(Handle(0), |view| view.data().is_empty()).await;
+        io.read(Handle(0), |_| ()).await.unwrap();
+        let unread = io.peek(Handle(0), |mut view| {
+            view.consume(1);
+            view.data().to_vec()
+        });
+        (empty, unread.await)
+    };
+
+    let ((empty, unread), asked) = host(coroutine, &mut buffer, b"x");
+    assert!(empty);
+    assert_eq!(unread, b"x");
+    assert_eq!(asked, ["read 0"]);
+    assert!(buffer.is_empty());
+}
+
+/// A stream that already ended fails `read_until` without a read.
+#[test]
+fn read_until_on_an_ended_stream_fails_without_a_read() {
+    let mut buffer = ReadBuffer::new(8, 64);
+    buffer.spare(Handle(0)).unwrap();
+    buffer.filled(Handle(0), 0);
+
+    let coroutine = Io::<App>::new().read_until(Handle(0), |_| None::<()>);
+    let (out, asked) = host(coroutine, &mut buffer, b"");
+
+    assert!(matches!(out, Err(NetError::Eof)));
+    assert!(asked.is_empty(), "asked {asked:?}");
+}

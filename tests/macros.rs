@@ -273,3 +273,40 @@ fn a_group_request_answered_with_another_variant() {
     answer.reply(GroupedReply::Exec(ProcessOutput::default()));
     pump.resume();
 }
+
+/// The layer's pump answers its inner peeks from its own buffer: the
+/// second line, brought by the first read, needs no read below.
+#[test]
+fn a_layer_answers_its_inner_peeks() {
+    let inner = async {
+        let io = Io::<Inner>::new();
+        let line = |view: pimalaya_coroutine::net::ReadView<'_>| {
+            let mut view = view;
+            let data = view.data();
+            let end = data.iter().position(|byte| *byte == b'\n')?;
+            view.consume(end + 1);
+            Some(data[..end].to_vec())
+        };
+        let first = io.read_until(Handle(0), line).await.unwrap();
+        let second = io.read_until(Handle(0), line).await.unwrap();
+        (first, second)
+    };
+
+    let layer = relay!(Inner, Io::<Outer>::new(), inner, ReadBuffer::new(8, 8));
+    let coroutine = pin!(layer);
+    let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
+    let mut reads = 0;
+
+    while let Some((ask, mut answer)) = pump.resume() {
+        let OuterYield::Read((handle, _)) = ask else {
+            panic!("expected a read");
+        };
+        reads += 1;
+        answer.spare(handle).unwrap()[..6].copy_from_slice(b"ab\ncd\n");
+        answer.filled(handle, 6);
+    }
+
+    let ((first, second), _) = pump.output();
+    assert_eq!((first, second), (b"ab".to_vec(), b"cd".to_vec()));
+    assert_eq!(reads, 1);
+}

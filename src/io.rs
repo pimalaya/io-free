@@ -7,7 +7,7 @@ use core::{future::Future, marker::PhantomData, mem, time::Duration};
 use alloc::vec::Vec;
 
 use crate::{
-    driver::Ask,
+    driver::{Ask, Peek},
     net::{
         Handle, NetClose, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite,
         ReadView,
@@ -87,27 +87,44 @@ impl<V: Vocab> Io<V> {
         self.read_ask(handle, Some(timeout), then)
     }
 
+    /// Lends the unread bytes of a stream without reading any.
+    ///
+    /// No host sees it: the pump answers from its own buffer. `then` sees
+    /// every unread byte and says how many it consumed, as for a read.
+    pub fn peek<F, T>(self, handle: Handle, then: F) -> Peek<V, F>
+    where
+        F: for<'r> FnOnce(ReadView<'r>) -> T,
+    {
+        Peek::new(handle, then)
+    }
+
     /// Reads until `then` returns something, seeing every unread byte each
     /// time.
     ///
-    /// Fails with [`NetError::Eof`] when the stream ends first.
+    /// The bytes an earlier read left unread come first, without a read:
+    /// a peer having nothing more to send is never waited on. Fails with
+    /// [`NetError::Eof`] when the stream ends first.
     pub async fn read_until<F, T>(self, handle: Handle, mut then: F) -> Result<T, NetError>
     where
         V: Yields<NetRead>,
         F: for<'r> FnMut(ReadView<'r>) -> Option<T>,
     {
+        let mut done = |view: ReadView<'_>| {
+            let eof = view.eof();
+
+            match then(view) {
+                Some(done) => Some(Ok(done)),
+                None if eof => Some(Err(NetError::Eof)),
+                None => None,
+            }
+        };
+
+        if let Some(done) = self.peek(handle, &mut done).await {
+            return done;
+        }
+
         loop {
-            let read = self.read(handle, |view| {
-                let eof = view.eof();
-
-                match then(view) {
-                    Some(done) => Some(Ok(done)),
-                    None if eof => Some(Err(NetError::Eof)),
-                    None => None,
-                }
-            });
-
-            if let Some(done) = read.await? {
+            if let Some(done) = self.read(handle, &mut done).await? {
                 return done;
             }
         }
