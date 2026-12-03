@@ -103,7 +103,7 @@ impl<'a> ReadView<'a> {
         }
     }
 
-    /// Every byte the host holds unread.
+    /// The unread bytes this view has not consumed yet.
     pub fn data(&self) -> &'a [u8] {
         self.data
     }
@@ -113,9 +113,12 @@ impl<'a> ReadView<'a> {
         self.eof
     }
 
-    /// Marks the first `n` bytes as read.
+    /// Marks the first `n` bytes of [`Self::data`] as read, which then starts
+    /// past them.
     pub fn consume(&mut self, n: usize) {
-        *self.consumed = self.consumed.saturating_add(n).min(self.data.len());
+        let n = n.min(self.data.len());
+        self.data = &self.data[n..];
+        *self.consumed += n;
     }
 }
 

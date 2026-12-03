@@ -101,8 +101,9 @@ where
     let handle = io.connect(NetEndpoint::Unix("echo".into())).await.unwrap();
     io.write(handle, &[b"!"]).await.unwrap();
     let byte = io.read(handle, |mut view| {
+        let byte = view.data()[0];
         view.consume(1);
-        view.data()[0]
+        byte
     });
 
     byte.await.unwrap()

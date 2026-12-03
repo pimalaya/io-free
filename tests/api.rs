@@ -296,6 +296,24 @@ fn consuming_past_the_end_saturates() {
     assert!(buffer.view(Handle(0)).data().is_empty());
 }
 
+/// A view shows what is left to consume, so one closure takes messages one
+/// after the other without an offset of its own.
+#[test]
+fn consuming_advances_the_view() {
+    let mut buffer = ReadBuffer::new(8, 8);
+    buffer.spare(Handle(0)).unwrap()[..6].copy_from_slice(b"a\nbc\nd");
+    buffer.filled(Handle(0), 6);
+
+    let mut view = buffer.view(Handle(0));
+    view.consume(2);
+    assert_eq!(view.data(), b"bc\nd");
+    view.consume(3);
+    assert_eq!(view.data(), b"d");
+    buffer.consume(Handle(0));
+
+    assert_eq!(buffer.view(Handle(0)).data(), b"d");
+}
+
 #[test]
 fn a_removed_stream_starts_over() {
     let mut buffer = ReadBuffer::new(4, 4);
@@ -583,8 +601,9 @@ fn peek_lends_without_reading() {
         let empty = io.peek(Handle(0), |view| view.data().is_empty()).await;
         io.read(Handle(0), |_| ()).await.unwrap();
         let unread = io.peek(Handle(0), |mut view| {
+            let data = view.data().to_vec();
             view.consume(1);
-            view.data().to_vec()
+            data
         });
         (empty, unread.await)
     };
