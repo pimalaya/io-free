@@ -3,10 +3,11 @@
 //! Passing a request one level down, for layers.
 
 use crate::{
-    buffer::{HostBuffers, ReadBufferFull},
-    net::{Handle, NetClose, NetConnect, NetRead, NetTlsUpgrade, NetWrite, ReadView},
+    buffer::HostBuffers,
+    net::{Handle, NetClose, NetConnect, NetError, NetRead, NetTlsUpgrade, NetWrite, ReadView},
     process::ProcessExec,
     pump::Answer,
+    time::{TimeNow, TimeSleep},
     vocab::{Request, Yields},
 };
 
@@ -22,13 +23,7 @@ pub trait Forward: Request + Sized {
     fn key(ask: &Self::Ask) -> Self::Key;
 
     /// Hands `reply`, the answer from below, over to `answer`.
-    ///
-    /// Fails when the layer's own buffer is full.
-    fn pass<V, B>(
-        key: Self::Key,
-        reply: Self::Reply<'_>,
-        answer: Answer<'_, V, B>,
-    ) -> Result<(), ReadBufferFull>
+    fn pass<V, B>(key: Self::Key, reply: Self::Reply<'_>, answer: Answer<'_, V, B>)
     where
         V: Yields<Self>,
         B: HostBuffers;
@@ -36,30 +31,57 @@ pub trait Forward: Request + Sized {
 
 /// Copies the bytes read below into the layer's own buffer.
 ///
-/// As many as it has room for: the rest waits below for the next read.
+/// As many as it has room for: the rest waits below for the next read. With
+/// the layer's buffer full, the inner read gets [`NetError::BufferFull`].
 impl Forward for NetRead {
+    type Key = Handle;
+
+    fn key((handle, _): &Self::Ask) -> Handle {
+        *handle
+    }
+
+    fn pass<V, B>(
+        handle: Handle,
+        reply: Result<ReadView<'_>, NetError>,
+        mut answer: Answer<'_, V, B>,
+    ) where
+        V: Yields<Self>,
+        B: HostBuffers,
+    {
+        let mut view = match reply {
+            Ok(view) => view,
+            Err(err) => return answer.fail::<NetRead>(err),
+        };
+
+        let data = view.data();
+
+        let spare = match answer.spare(handle) {
+            Ok(spare) => spare,
+            Err(err) => return answer.fail::<NetRead>(err.into()),
+        };
+
+        let n = data.len().min(spare.len());
+        spare[..n].copy_from_slice(&data[..n]);
+        view.consume(n);
+        answer.filled(handle, n);
+    }
+}
+
+/// Forgets the layer's own buffer of the closed stream.
+impl Forward for NetClose {
     type Key = Handle;
 
     fn key(handle: &Handle) -> Handle {
         *handle
     }
 
-    fn pass<V, B>(
-        handle: Handle,
-        mut reply: ReadView<'_>,
-        mut answer: Answer<'_, V, B>,
-    ) -> Result<(), ReadBufferFull>
+    fn pass<V, B>(handle: Handle, reply: Result<(), NetError>, mut answer: Answer<'_, V, B>)
     where
         V: Yields<Self>,
         B: HostBuffers,
     {
-        let data = reply.data();
-        let spare = answer.spare(handle)?;
-        let n = data.len().min(spare.len());
-        spare[..n].copy_from_slice(&data[..n]);
-        reply.consume(n);
-        answer.filled(handle, n);
-        Ok(())
+        answer.buffers().remove(handle);
+        answer.reply(V::reply(reply));
     }
 }
 
@@ -72,24 +94,26 @@ macro_rules! forward_owned {
 
                 fn key(_: &Self::Ask) {}
 
-                fn pass<V, B>(
-                    _: (),
-                    reply: Self::Reply<'_>,
-                    answer: Answer<'_, V, B>,
-                ) -> Result<(), ReadBufferFull>
+                fn pass<V, B>(_: (), reply: Self::Reply<'_>, answer: Answer<'_, V, B>)
                 where
                     V: Yields<Self>,
                     B: HostBuffers,
                 {
                     answer.reply(V::reply(reply));
-                    Ok(())
                 }
             }
         )*
     };
 }
 
-forward_owned!(NetWrite, NetConnect, NetTlsUpgrade, NetClose, ProcessExec);
+forward_owned!(
+    NetWrite,
+    NetConnect,
+    NetTlsUpgrade,
+    ProcessExec,
+    TimeNow,
+    TimeSleep
+);
 
 /// A vocabulary able to pass `Q` down: [`Forward`] seen from the vocabulary.
 ///
@@ -103,11 +127,7 @@ pub trait Forwards<Q: Request>: Yields<Q> {
     fn key(ask: &Q::Ask) -> Self::Key;
 
     /// Hands `reply`, the answer from below, over to `answer`.
-    fn pass<W, B>(
-        key: Self::Key,
-        reply: Q::Reply<'_>,
-        answer: Answer<'_, W, B>,
-    ) -> Result<(), ReadBufferFull>
+    fn pass<W, B>(key: Self::Key, reply: Q::Reply<'_>, answer: Answer<'_, W, B>)
     where
         W: Yields<Q>,
         B: HostBuffers;
@@ -120,11 +140,7 @@ impl<V: Yields<Q>, Q: Forward> Forwards<Q> for V {
         Q::key(ask)
     }
 
-    fn pass<W, B>(
-        key: Q::Key,
-        reply: Q::Reply<'_>,
-        answer: Answer<'_, W, B>,
-    ) -> Result<(), ReadBufferFull>
+    fn pass<W, B>(key: Q::Key, reply: Q::Reply<'_>, answer: Answer<'_, W, B>)
     where
         W: Yields<Q>,
         B: HostBuffers,

@@ -153,7 +153,7 @@ fn dropped_pump_mid_request() {
     let message = vec![b'x'; 64];
     let coroutine = pin!(async {
         let io = Io::<App>::new();
-        io.write(Handle(0), &[&message]).await;
+        let _ = io.write(Handle(0), &[&message]).await;
     });
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
@@ -176,7 +176,7 @@ fn reply_never_read() {
         polls += 1;
         match polls {
             1 => read.as_mut().poll(cx),
-            _ => Poll::Ready(()),
+            _ => Poll::Ready(Ok(())),
         }
     }));
 
@@ -203,7 +203,7 @@ fn reply_of_another_kind() {
     let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
     assert!(pump.resume().is_some());
-    pump.answer(AppReply::Write(()));
+    pump.answer(AppReply::Write(Ok(())));
     pump.resume();
 }
 
@@ -214,7 +214,7 @@ fn endless_peer_fills_the_buffer() {
     let coroutine = pin!(async {
         let io = Io::<App>::new();
         loop {
-            io.read(Handle(0), |_| ()).await;
+            let _ = io.read(Handle(0), |_| ()).await;
         }
     });
 
@@ -222,7 +222,7 @@ fn endless_peer_fills_the_buffer() {
     let mut total = 0;
 
     let full = loop {
-        let Some(AppYield::Read(handle)) = pump.resume() else {
+        let Some(AppYield::Read((handle, _))) = pump.resume() else {
             panic!("expected a read");
         };
 
@@ -247,10 +247,10 @@ async fn ping<V>(io: Io<V>) -> String
 where
     V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
 {
-    let handle = io.connect(NetEndpoint::Unix("echo".into())).await;
+    let handle = io.connect(NetEndpoint::Unix("echo".into())).await.unwrap();
     let line = String::from("ping\n");
     let (first, second) = line.as_bytes().split_at(2);
-    io.write(handle, &[first, second]).await;
+    io.write(handle, &[first, second]).await.unwrap();
 
     loop {
         let line = io
@@ -260,7 +260,8 @@ where
                 view.consume(end + 1);
                 Some(String::from_utf8_lossy(&data[..end]).into_owned())
             })
-            .await;
+            .await
+            .unwrap();
 
         if let Some(line) = line {
             return line;
@@ -278,7 +279,7 @@ where
     let mut pump = Pump::<App, _, _>::new(inner, ReadBuffer::new(2, 1024));
 
     while let Some((ask, answer)) = pump.step() {
-        ask.forward(io, answer).await.unwrap();
+        ask.forward(io, answer).await;
     }
 
     pump.output()
@@ -292,12 +293,12 @@ fn echo<F: Future>(coroutine: F) -> F::Output {
 
     while let Some((ask, answer)) = pump.step() {
         match ask {
-            WireYield::Connect(_) => answer.reply(WireReply::Connect(Handle(0))),
+            WireYield::Connect(_) => answer.reply(WireReply::Connect(Ok(Handle(0)))),
             WireYield::Write((_, pieces)) => {
                 outbox.extend_from_slice(&pieces);
-                answer.reply(WireReply::Write(()));
+                answer.reply(WireReply::Write(Ok(())));
             }
-            WireYield::Read(handle) => {
+            WireYield::Read((handle, _)) => {
                 let mut answer = answer;
                 let spare = answer.spare(handle).unwrap();
                 let n = 1.min(outbox.len()).min(spare.len());
@@ -330,7 +331,7 @@ fn panic_inside_the_poll() {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         echo(async {
             let io = Io::<Wire>::new();
-            io.connect(NetEndpoint::Unix("x".into())).await;
+            let _ = io.connect(NetEndpoint::Unix("x".into())).await;
             panic!("inside the poll");
         })
     }));

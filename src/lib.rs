@@ -36,6 +36,13 @@
 //! seen by the coroutine inside one closure, and the host owns every buffer
 //! ([`buffer`]), growing up to a limit it sets.
 //!
+//! ## Failures and time
+//!
+//! A network reply is a `Result` over [`NetError`](net::NetError): the host
+//! answers an I/O failure, a timeout or an interruption to the coroutine that
+//! asked, instead of dropping it, and the host's own error travels whole as the
+//! error's source. The coroutine has no clock: it asks the host's ([`time`]).
+//!
 //! ## The driver
 //!
 //! The slot carrying one request out and one reply in lives on the stack of
@@ -66,4 +73,5 @@ pub mod io;
 pub mod net;
 pub mod process;
 pub mod pump;
+pub mod time;
 pub mod vocab;

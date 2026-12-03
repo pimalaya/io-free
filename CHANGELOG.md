@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Requests own their data, so a host may keep them; replies borrow the host's buffers.
 
+- Added `NetError`, the failure of a network request.
+
+  Every network reply is a `Result`: the host answers a failure, a timeout or an interruption to the coroutine with `Answer::fail` or `Pump::fail` instead of dropping it, and its own error travels whole as the error's source.
+
+- Added `Io::read_timeout`, a read with a timeout, and `Io::read_until`, which reads until a closure completes and fails at the end of the stream.
+- Added the time requests (`TimeNow`, `TimeSleep`), so coroutines need no clock of their own.
 - Added `WRITE_CHUNK`, the most bytes one write request carries.
 - Added the `ProcessExec` request.
 - Added the `Io` vocabulary token.
@@ -31,3 +37,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Each grows up to a limit the host sets, then refuses with `ReadBufferFull`.
 
 - Added the `Forward` and `Forwards` traits and the generated `forward` method, for layers.
+
+  `forward` cannot fail: errors from below go up as they are, and a full layer buffer fails the inner read.

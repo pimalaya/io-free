@@ -2,9 +2,12 @@
 //! of host buffers, lent or owned, and the pump's answering paths.
 
 use std::{
+    error::Error,
     future::{Future, poll_fn},
+    io,
     pin::pin,
     task::Poll,
+    time::Duration,
 };
 
 use pimalaya_coroutine::{
@@ -13,6 +16,7 @@ use pimalaya_coroutine::{
     net::*,
     process::*,
     pump::Pump,
+    time::*,
     vocab,
 };
 
@@ -24,6 +28,8 @@ vocab! {
         TlsUpgrade(NetTlsUpgrade),
         Close(NetClose),
         Exec(ProcessExec),
+        Now(TimeNow),
+        Sleep(TimeSleep),
     }
 }
 
@@ -43,17 +49,17 @@ fn host<F: Future, B: HostBuffers>(
         match ask {
             AppYield::Connect(endpoint) => {
                 asked.push(format!("connect {endpoint:?}"));
-                answer.reply(AppReply::Connect(Handle(7)));
+                answer.reply(AppReply::Connect(Ok(Handle(7))));
             }
             AppYield::TlsUpgrade(handle) => {
                 asked.push(format!("upgrade {}", handle.0));
-                answer.reply(AppReply::TlsUpgrade(()));
+                answer.reply(AppReply::TlsUpgrade(Ok(())));
             }
             AppYield::Close(handle) => {
                 let mut answer = answer;
                 answer.buffers().remove(handle);
                 asked.push(format!("close {}", handle.0));
-                answer.reply(AppReply::Close(()));
+                answer.reply(AppReply::Close(Ok(())));
             }
             AppYield::Exec(command) => {
                 asked.push(format!("exec {}", command.argv.join(" ")));
@@ -64,12 +70,24 @@ fn host<F: Future, B: HostBuffers>(
                 };
                 answer.reply(AppReply::Exec(output));
             }
+            AppYield::Now(()) => {
+                asked.push(String::from("now"));
+                answer.reply(AppReply::Now(Duration::from_secs(asked.len() as u64)));
+            }
+            AppYield::Sleep(duration) => {
+                asked.push(format!("sleep {}", duration.as_secs()));
+                answer.reply(AppReply::Sleep(Ok(())));
+            }
             AppYield::Write((handle, pieces)) => {
                 asked.push(format!("write {} {:?}", handle.0, pieces));
-                answer.reply(AppReply::Write(()));
+                answer.reply(AppReply::Write(Ok(())));
             }
-            AppYield::Read(handle) => {
-                asked.push(format!("read {}", handle.0));
+            AppYield::Read((handle, timeout)) => {
+                match timeout {
+                    Some(timeout) => asked.push(format!("read {} {timeout:?}", handle.0)),
+                    None => asked.push(format!("read {}", handle.0)),
+                }
+
                 let mut answer = answer;
                 let spare = answer.spare(handle).unwrap();
                 let n = match incoming.next() {
@@ -89,45 +107,38 @@ fn host<F: Future, B: HostBuffers>(
 
 /// Reads one line, EOF ending it early.
 async fn line(io: Io<App>, handle: Handle) -> (Vec<u8>, bool) {
-    loop {
-        let line = io
-            .read(handle, |mut view| {
-                let data = view.data();
-                match data.iter().position(|b| *b == b'\n') {
-                    Some(end) => {
-                        view.consume(end + 1);
-                        Some((data[..end].to_vec(), false))
-                    }
-                    None if view.eof() => {
-                        view.consume(data.len());
-                        Some((data.to_vec(), true))
-                    }
-                    None => None,
-                }
-            })
-            .await;
-
-        if let Some(line) = line {
-            return line;
+    let line = io.read_until(handle, |mut view| {
+        let data = view.data();
+        match data.iter().position(|b| *b == b'\n') {
+            Some(end) => {
+                view.consume(end + 1);
+                Some((data[..end].to_vec(), false))
+            }
+            None if view.eof() => {
+                view.consume(data.len());
+                Some((data.to_vec(), true))
+            }
+            None => None,
         }
-    }
+    });
+
+    line.await.unwrap()
 }
 
 #[test]
 fn every_request_reaches_the_host() {
     let coroutine = async {
         let io = Io::<App>::default();
-        let handle = io
-            .connect(NetEndpoint::Tcp {
-                host: "localhost".into(),
-                port: 25,
-            })
-            .await;
-        io.tls_upgrade(handle).await;
-        io.write(handle, &[b"he", b"llo"]).await;
+        let endpoint = NetEndpoint::Tcp {
+            host: "localhost".into(),
+            port: 25,
+        };
+        let handle = io.connect(endpoint).await.unwrap();
+        io.tls_upgrade(handle).await.unwrap();
+        io.write(handle, &[b"he", b"llo"]).await.unwrap();
         let first = line(io, handle).await;
         let rest = line(io, handle).await;
-        io.close(handle).await;
+        io.close(handle).await.unwrap();
 
         let argv = [String::from("cat"), String::from("-")];
         let command = ProcessCommand {
@@ -135,20 +146,26 @@ fn every_request_reaches_the_host() {
             stdin: b"input".to_vec(),
         };
         let output = io.exec(command).await;
-        (first, rest, output)
+        let start = io.now().await;
+        io.sleep(Duration::from_secs(29)).await.unwrap();
+        let end = io.now().await;
+        (first, rest, output, end - start)
     };
 
-    let ((first, rest, output), asked) = host(coroutine, ReadBuffer::new(4, 64), b"ok\nbye");
+    let ((first, rest, output, elapsed), asked) =
+        host(coroutine, ReadBuffer::new(4, 64), b"ok\nbye");
 
     assert_eq!(first, (b"ok".to_vec(), false));
     assert_eq!(rest, (b"bye".to_vec(), true));
     assert_eq!(output.status, Some(0));
     assert_eq!(output.stdout, b"input");
+    assert_eq!(elapsed, Duration::from_secs(2));
     assert_eq!(asked[0], "connect Tcp { host: \"localhost\", port: 25 }");
     assert_eq!(asked[1], "upgrade 7");
     assert_eq!(asked[2], "write 7 [104, 101, 108, 108, 111]");
-    assert_eq!(asked[asked.len() - 2], "close 7");
-    assert_eq!(asked[asked.len() - 1], "exec cat -");
+    assert_eq!(asked[asked.len() - 5], "close 7");
+    assert_eq!(asked[asked.len() - 4], "exec cat -");
+    assert_eq!(asked[asked.len() - 2], "sleep 29");
 }
 
 #[test]
@@ -158,16 +175,43 @@ fn ask_takes_any_request_and_keeps_what_the_closure_returns() {
         let io = Io::<App>::new();
         let copy = io;
         let handle = copy
-            .ask::<NetConnect, _, _>(NetEndpoint::Unix("sock".into()), |h| h)
+            .ask::<NetConnect, _, _>(NetEndpoint::Unix("sock".into()), |h| h.unwrap())
             .await;
         io.clone()
-            .ask::<NetClose, _, _>(handle, |()| "closed")
+            .ask::<NetClose, _, _>(handle, |r| r.map(|()| "closed"))
             .await
     };
 
     let (out, asked) = host(coroutine, ReadBuffer::new(4, 64), b"");
-    assert_eq!(out, "closed");
+    assert_eq!(out.unwrap(), "closed");
     assert_eq!(asked, ["connect Unix(\"sock\")", "close 7"]);
+}
+
+#[test]
+fn a_read_timeout_reaches_the_host() {
+    let coroutine = async {
+        let io = Io::<App>::new();
+        let timeout = Duration::from_millis(5);
+        io.read_timeout(Handle(0), timeout, |view| view.data().to_vec())
+            .await
+    };
+
+    let (data, asked) = host(coroutine, ReadBuffer::new(4, 64), b"x");
+    assert_eq!(data.unwrap(), b"x");
+    assert_eq!(asked, ["read 0 5ms"]);
+}
+
+#[test]
+fn read_until_fails_at_eof() {
+    let coroutine = async {
+        let io = Io::<App>::new();
+        io.read_until(Handle(0), |view| view.data().ends_with(b"\n").then_some(()))
+            .await
+    };
+
+    let (out, asked) = host(coroutine, ReadBuffer::new(4, 64), b"ab");
+    assert!(matches!(out, Err(NetError::Eof)));
+    assert_eq!(asked.len(), 3);
 }
 
 #[test]
@@ -176,7 +220,9 @@ fn lent_buffer_outlives_the_pump() {
 
     let coroutine = async {
         let io = Io::<App>::new();
-        io.read(Handle(0), |mut view| view.consume(1)).await;
+        io.read(Handle(0), |mut view| view.consume(1))
+            .await
+            .unwrap();
     };
 
     host(coroutine, &mut buffer, b"x");
@@ -189,7 +235,7 @@ fn lent_buffer_keeps_unconsumed_bytes_for_the_next_pump() {
 
     let first = async {
         let io = Io::<App>::new();
-        io.read(Handle(0), |_| ()).await;
+        io.read(Handle(0), |_| ()).await.unwrap();
     };
     host(first, &mut buffer, b"x");
     assert!(!buffer.is_empty());
@@ -199,7 +245,7 @@ fn lent_buffer_keeps_unconsumed_bytes_for_the_next_pump() {
         io.read(Handle(0), |view| view.data().to_vec()).await
     };
     let (data, _) = host(second, &mut buffer, b"y");
-    assert_eq!(data, b"xy");
+    assert_eq!(data.unwrap(), b"xy");
 }
 
 #[test]
@@ -207,7 +253,7 @@ fn buffers_per_stream_are_lent_and_removed_by_handle() {
     let coroutine = async {
         let io = Io::<App>::new();
         let a = line(io, Handle(1)).await;
-        io.close(Handle(1)).await;
+        io.close(Handle(1)).await.unwrap();
         let b = line(io, Handle(1)).await;
         (a, b)
     };
@@ -237,6 +283,20 @@ fn consumed_bytes_are_compacted_before_growing() {
 }
 
 #[test]
+fn consuming_past_the_end_saturates() {
+    let mut buffer = ReadBuffer::new(4, 4);
+    buffer.spare(Handle(0)).unwrap()[..2].copy_from_slice(b"ab");
+    buffer.filled(Handle(0), 2);
+
+    let mut view = buffer.view(Handle(0));
+    view.consume(1);
+    view.consume(usize::MAX);
+    buffer.consume(Handle(0));
+
+    assert!(buffer.view(Handle(0)).data().is_empty());
+}
+
+#[test]
 fn a_removed_stream_starts_over() {
     let mut buffer = ReadBuffer::new(4, 4);
     buffer.spare(Handle(0)).unwrap().copy_from_slice(b"abcd");
@@ -252,9 +312,9 @@ fn a_removed_stream_starts_over() {
 fn the_pump_lends_its_buffers_and_answers_directly() {
     let coroutine = async {
         let io = Io::<App>::new();
-        let handle = io.connect(NetEndpoint::Unix("x".into())).await;
+        let handle = io.connect(NetEndpoint::Unix("x".into())).await.unwrap();
         let data = io.read(handle, |view| view.data().to_vec()).await;
-        (handle, data)
+        (handle, data.unwrap())
     };
 
     let coroutine = pin!(coroutine);
@@ -263,9 +323,9 @@ fn the_pump_lends_its_buffers_and_answers_directly() {
     let Some(AppYield::Connect(_)) = pump.resume() else {
         panic!("expected a connect");
     };
-    pump.answer(AppReply::Connect(Handle(3)));
+    pump.answer(AppReply::Connect(Ok(Handle(3))));
 
-    let Some(AppYield::Read(handle)) = pump.resume() else {
+    let Some(AppYield::Read((handle, None))) = pump.resume() else {
         panic!("expected a read");
     };
     pump.spare(handle).unwrap()[..2].copy_from_slice(b"hi");
@@ -274,6 +334,156 @@ fn the_pump_lends_its_buffers_and_answers_directly() {
     assert!(pump.resume().is_none());
     assert_eq!(pump.buffers().view(Handle(3)).data(), b"hi");
     assert_eq!(pump.output(), (Handle(3), b"hi".to_vec()));
+}
+
+/// The host's own error survives whole: its message through the chain,
+/// its type by downcast.
+#[test]
+fn a_failed_read_keeps_the_host_error_whole() {
+    let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+
+    let Some((AppYield::Read(_), answer)) = pump.step() else {
+        panic!("expected a read");
+    };
+    let reset = io::Error::new(io::ErrorKind::ConnectionReset, "peer reset");
+    answer.fail::<NetRead>(NetError::failed(reset));
+    assert!(pump.step().is_none());
+
+    let err = pump.output().unwrap_err();
+    assert_eq!(err.to_string(), "network request failed");
+
+    let source = err.clone().source().map(ToString::to_string);
+    assert_eq!(source.as_deref(), Some("peer reset"));
+
+    let host = err.source().and_then(|err| err.downcast_ref::<io::Error>());
+    assert_eq!(
+        host.map(io::Error::kind),
+        Some(io::ErrorKind::ConnectionReset)
+    );
+}
+
+/// An interrupted read consumed nothing: the protocol goes on.
+#[test]
+fn an_interrupted_read_consumes_nothing() {
+    let coroutine = async {
+        let io = Io::<App>::new();
+        io.read(Handle(0), |_| ()).await.unwrap();
+        let interrupted = io.read(Handle(0), |mut view| view.consume(2)).await;
+        let data = io.read(Handle(0), |view| view.data().to_vec()).await;
+        (interrupted, data.unwrap())
+    };
+
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+
+    pump.resume();
+    pump.spare(Handle(0)).unwrap()[..2].copy_from_slice(b"ab");
+    pump.filled(Handle(0), 2);
+
+    pump.resume();
+    pump.fail::<NetRead>(NetError::Interrupted);
+
+    pump.resume();
+    pump.spare(Handle(0)).unwrap()[..1].copy_from_slice(b"c");
+    pump.filled(Handle(0), 1);
+    assert!(pump.resume().is_none());
+
+    let (interrupted, data) = pump.output();
+    let err = interrupted.unwrap_err();
+    assert!(matches!(err, NetError::Interrupted));
+    assert_eq!(err.to_string(), "network request interrupted by the host");
+    assert!(err.source().is_none());
+    assert_eq!(data, b"abc");
+}
+
+/// A full buffer fails the read, not the host.
+#[test]
+fn a_full_buffer_fails_the_read() {
+    let coroutine = Io::<App>::new().read_until(Handle(0), |_| None::<()>);
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(2, 2));
+
+    while let Some((AppYield::Read((handle, _)), mut answer)) = pump.step() {
+        match answer.spare(handle) {
+            Ok(spare) => {
+                spare[0] = b'x';
+                answer.filled(handle, 1);
+            }
+            Err(err) => answer.fail::<NetRead>(err.into()),
+        }
+    }
+
+    let err = pump.output().unwrap_err();
+    assert!(matches!(err, NetError::BufferFull(ReadBufferFull(2))));
+    assert_eq!(err.to_string(), "network read buffer full");
+
+    let source = err.source().map(ToString::to_string);
+    assert_eq!(source.as_deref(), Some("read buffer full at 2 bytes"));
+}
+
+#[test]
+fn other_errors_display_without_source() {
+    let timed_out = NetError::TimedOut;
+    assert_eq!(timed_out.to_string(), "network request timed out");
+    assert!(timed_out.source().is_none());
+
+    let eof = NetError::Eof;
+    assert_eq!(eof.to_string(), "stream ended before the read completed");
+    assert!(eof.source().is_none());
+}
+
+/// A failed chunk stops the write: the next is never asked.
+#[test]
+fn a_failed_write_stops_at_its_chunk() {
+    use pimalaya_coroutine::io::WRITE_CHUNK;
+
+    let message = vec![b'x'; 2 * WRITE_CHUNK];
+    let pieces: [&[u8]; 1] = [&message];
+    let coroutine = pin!(Io::<App>::new().write(Handle(0), &pieces));
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+    let mut writes = 0;
+
+    while let Some((AppYield::Write(_), answer)) = pump.step() {
+        writes += 1;
+        answer.fail::<NetWrite>(NetError::Interrupted);
+    }
+
+    assert_eq!(writes, 1);
+    assert!(matches!(pump.output(), Err(NetError::Interrupted)));
+}
+
+#[test]
+fn a_refused_connect_and_an_interrupted_sleep_reach_the_coroutine() {
+    let coroutine = async {
+        let io = Io::<App>::new();
+        let connect = io.connect(NetEndpoint::Unix("x".into())).await;
+        let upgrade = io.tls_upgrade(Handle(0)).await;
+        let close = io.close(Handle(0)).await;
+        let sleep = io.sleep(Duration::from_secs(1)).await;
+        (connect, upgrade, close, sleep)
+    };
+
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+
+    while let Some((ask, answer)) = pump.step() {
+        match ask {
+            AppYield::Connect(_) => answer.fail::<NetConnect>(NetError::TimedOut),
+            AppYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(NetError::TimedOut),
+            AppYield::Close(_) => answer.fail::<NetClose>(NetError::TimedOut),
+            AppYield::Sleep(_) => answer.reply(AppReply::Sleep(Err(TimeInterrupted))),
+            _ => panic!("unexpected request"),
+        }
+    }
+
+    let (connect, upgrade, close, sleep) = pump.output();
+    assert!(matches!(connect, Err(NetError::TimedOut)));
+    assert!(matches!(upgrade, Err(NetError::TimedOut)));
+    assert!(matches!(close, Err(NetError::TimedOut)));
+
+    let err = sleep.unwrap_err();
+    assert_eq!(err.to_string(), "sleep interrupted by the host");
 }
 
 /// The coroutine completes while its request is still in flight.
@@ -297,7 +507,7 @@ fn output_before_completion() {
     let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     pump.resume();
-    pump.output();
+    let _ = pump.output();
 }
 
 #[test]
@@ -306,8 +516,8 @@ fn closing_a_stream_through_a_lent_buffer_forgets_its_bytes() {
 
     let coroutine = async {
         let io = Io::<App>::new();
-        io.read(Handle(0), |_| ()).await;
-        io.close(Handle(0)).await;
+        io.read(Handle(0), |_| ()).await.unwrap();
+        io.close(Handle(0)).await.unwrap();
     };
 
     host(coroutine, &mut buffer, b"x");
@@ -322,8 +532,8 @@ fn a_large_write_is_split_in_chunks() {
     let coroutine = async {
         let io = Io::<App>::new();
         let (head, tail) = message.split_at(10);
-        io.write(Handle(0), &[head, b"", tail]).await;
-        io.write(Handle(0), &[b"", b""]).await;
+        io.write(Handle(0), &[head, b"", tail]).await.unwrap();
+        io.write(Handle(0), &[b"", b""]).await.unwrap();
     };
 
     let coroutine = pin!(coroutine);
@@ -335,7 +545,7 @@ fn a_large_write_is_split_in_chunks() {
             panic!("expected a write");
         };
         chunks.push(bytes.len());
-        answer.reply(AppReply::Write(()));
+        answer.reply(AppReply::Write(Ok(())));
     }
 
     assert_eq!(chunks, [WRITE_CHUNK, WRITE_CHUNK, 10]);

@@ -2,9 +2,12 @@
 //!
 //! Streams to open, read, write, upgrade to TLS and close.
 
-use alloc::{string::String, vec::Vec};
+use core::{error::Error, fmt, time::Duration};
+
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 use crate::{
+    buffer::ReadBufferFull,
     vocab,
     vocab::{Request, Yields},
 };
@@ -15,6 +18,68 @@ pub struct Handle(
     /// The host's own number for the stream.
     pub u32,
 );
+
+/// Why a network request failed.
+///
+/// The host answers every variant but [`NetError::Eof`], which
+/// [`Io::read_until`](crate::io::Io::read_until) raises.
+#[derive(Clone, Debug)]
+pub enum NetError {
+    /// The read's timeout passed before any byte came.
+    TimedOut,
+    /// The host interrupted the request (a cancellation, a shutdown).
+    ///
+    /// An interrupted read consumed nothing, so the protocol may go on; an
+    /// interrupted write leaves its stream in an unknown state.
+    Interrupted,
+    /// The stream's read buffer reached its limit.
+    BufferFull(ReadBufferFull),
+    /// The stream ended before the read completed.
+    Eof,
+    /// The host's own error, whole: it is this error's source.
+    Failed(Arc<dyn Error + Send + Sync>),
+}
+
+impl NetError {
+    /// Wraps the host's own error, keeping its source chain.
+    pub fn failed(err: impl Error + Send + Sync + 'static) -> Self {
+        Self::Failed(Arc::new(err))
+    }
+}
+
+impl fmt::Display for NetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str("network request timed out"),
+            Self::Interrupted => f.write_str("network request interrupted by the host"),
+            Self::BufferFull(_) => f.write_str("network read buffer full"),
+            Self::Eof => f.write_str("stream ended before the read completed"),
+            Self::Failed(_) => f.write_str("network request failed"),
+        }
+    }
+}
+
+impl Error for NetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::BufferFull(err) => Some(err),
+            Self::Failed(err) => Some(&**err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ReadBufferFull> for NetError {
+    fn from(err: ReadBufferFull) -> Self {
+        Self::BufferFull(err)
+    }
+}
+
+/// A network request, whose reply may be a [`NetError`].
+pub trait NetFallible: Request {
+    /// The reply carrying `err`.
+    fn fail<'a>(err: NetError) -> Self::Reply<'a>;
+}
 
 /// The host's unread bytes for a stream, lent for one closure.
 pub struct ReadView<'a> {
@@ -50,16 +115,19 @@ impl<'a> ReadView<'a> {
 
     /// Marks the first `n` bytes as read.
     pub fn consume(&mut self, n: usize) {
-        *self.consumed = (*self.consumed + n).min(self.data.len());
+        *self.consumed = self.consumed.saturating_add(n).min(self.data.len());
     }
 }
 
 /// Reads more bytes into the host's buffer; replies with all unread bytes.
+///
+/// Asks the stream and a timeout: past it with no byte read, the host
+/// answers [`NetError::TimedOut`].
 pub enum NetRead {}
 
 impl Request for NetRead {
-    type Ask = Handle;
-    type Reply<'a> = ReadView<'a>;
+    type Ask = (Handle, Option<Duration>);
+    type Reply<'a> = Result<ReadView<'a>, NetError>;
 }
 
 /// Writes bytes, a chunk of at most [`WRITE_CHUNK`](crate::io::WRITE_CHUNK).
@@ -67,7 +135,7 @@ pub enum NetWrite {}
 
 impl Request for NetWrite {
     type Ask = (Handle, Vec<u8>);
-    type Reply<'a> = ();
+    type Reply<'a> = Result<(), NetError>;
 }
 
 /// Where a stream connects.
@@ -99,7 +167,7 @@ pub enum NetConnect {}
 
 impl Request for NetConnect {
     type Ask = NetEndpoint;
-    type Reply<'a> = Handle;
+    type Reply<'a> = Result<Handle, NetError>;
 }
 
 /// Upgrades an open stream to TLS, its connect host being the certificate name.
@@ -107,7 +175,7 @@ pub enum NetTlsUpgrade {}
 
 impl Request for NetTlsUpgrade {
     type Ask = Handle;
-    type Reply<'a> = ();
+    type Reply<'a> = Result<(), NetError>;
 }
 
 /// Closes a stream; its unread bytes go with it.
@@ -115,7 +183,7 @@ pub enum NetClose {}
 
 impl Request for NetClose {
     type Ask = Handle;
-    type Reply<'a> = ();
+    type Reply<'a> = Result<(), NetError>;
 }
 
 /// Every network request: what a host moving bytes answers.
@@ -160,3 +228,17 @@ macro_rules! net_group {
         ], $($args)*);
     };
 }
+
+macro_rules! net_fallible {
+    ($($q:ty),* $(,)?) => {
+        $(
+            impl NetFallible for $q {
+                fn fail<'a>(err: NetError) -> Self::Reply<'a> {
+                    Err(err)
+                }
+            }
+        )*
+    };
+}
+
+net_fallible!(NetRead, NetWrite, NetConnect, NetTlsUpgrade, NetClose);

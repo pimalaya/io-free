@@ -20,7 +20,8 @@ It is the ground the Pimalaya protocol libraries are written on: io-smtp today, 
 - **Plain coroutines**: protocol logic written as `async fn` that never performs I/O itself.
 - **No runtime**: a pump drives any coroutine on the current thread, under std, tokio or anything else.
 - **One vocabulary per application**: several protocols share one host, one match and one set of streams.
-- **Zero copy**: requests borrow the coroutine's data and replies the host's buffers, with no allocation per request.
+- **Bounded copies**: requests own their data, a write copied in chunks of bounded size; replies borrow the host's buffers.
+- **Failures answered**: the host answers I/O errors, timeouts and interruptions to the coroutine, its own error kept whole; time is asked of the host too.
 - **Layers**: answer a request with other requests (HTTP over bytes, a cipher over the wire) unseen by the host.
 - **Bounded and checked**: buffers grow up to a host limit, and misuse panics instead of corrupting memory.
 

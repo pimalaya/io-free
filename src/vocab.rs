@@ -172,12 +172,12 @@ macro_rules! vocab {
                 ///
                 /// For the requests a layer leaves alone. Callable when they
                 /// all implement [`Forward`](crate::forward::Forward) and `V`
-                /// yields them all; fails when this layer's buffer is full.
+                /// yields them all. Errors from below go up as they are.
                 pub async fn forward<V, B>(
                     self,
                     _: $crate::io::Io<V>,
                     answer: $crate::pump::Answer<'_, $name, B>,
-                ) -> ::core::result::Result<(), $crate::buffer::ReadBufferFull>
+                )
                 where
                     B: $crate::buffer::HostBuffers,
                     $(V: $yv::Bound,)*

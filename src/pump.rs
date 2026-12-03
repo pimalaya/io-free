@@ -7,7 +7,7 @@ use core::{future::Future, mem, pin::Pin};
 use crate::{
     buffer::{HostBuffers, ReadBufferFull},
     driver::{CoroutineState, Driver},
-    net::{Handle, NetRead, ReadView},
+    net::{Handle, NetError, NetFallible, NetRead, ReadView},
     vocab::{Vocab, Yields},
 };
 
@@ -15,7 +15,7 @@ use crate::{
 type ReadReply<V> = for<'b> fn(ReadView<'b>) -> <V as Vocab>::Reply<'b>;
 
 fn read_reply<'b, V: Yields<NetRead>>(view: ReadView<'b>) -> V::Reply<'b> {
-    V::reply(view)
+    V::reply(Ok(view))
 }
 
 enum Pending<V: Vocab> {
@@ -106,6 +106,14 @@ where
         self.pending = Pending::Reply(reply);
     }
 
+    /// Records the failure of the last request, a network one.
+    pub fn fail<Q: NetFallible>(&mut self, err: NetError)
+    where
+        V: Yields<Q>,
+    {
+        self.pending = Pending::Reply(V::reply(Q::fail(err)));
+    }
+
     /// The output, once [`Self::resume`] returned `None`.
     pub fn output(&mut self) -> F::Output {
         self.output.take().expect("coroutine still running")
@@ -119,7 +127,8 @@ where
 
 /// The means to answer the request [`Pump::step`] returned with it.
 ///
-/// Read into [`Self::spare`] then call [`Self::filled`], or [`Self::reply`].
+/// Read into [`Self::spare`] then call [`Self::filled`], [`Self::reply`], or
+/// [`Self::fail`] a network request.
 pub struct Answer<'p, V: Vocab, B> {
     buffers: &'p mut B,
     pending: &'p mut Pending<V>,
@@ -145,6 +154,14 @@ impl<V: Vocab, B: HostBuffers> Answer<'_, V, B> {
     /// Records the answer.
     pub fn reply(self, reply: V::Reply<'static>) {
         *self.pending = Pending::Reply(reply);
+    }
+
+    /// Records the failure of the request, a network one.
+    pub fn fail<Q: NetFallible>(self, err: NetError)
+    where
+        V: Yields<Q>,
+    {
+        *self.pending = Pending::Reply(V::reply(Q::fail(err)));
     }
 
     /// The read buffers.

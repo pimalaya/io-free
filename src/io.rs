@@ -2,14 +2,18 @@
 //!
 //! The vocabulary token coroutines ask through.
 
-use core::{marker::PhantomData, mem};
+use core::{future::Future, marker::PhantomData, mem, time::Duration};
 
 use alloc::vec::Vec;
 
 use crate::{
     driver::Ask,
-    net::{Handle, NetClose, NetConnect, NetEndpoint, NetRead, NetTlsUpgrade, NetWrite, ReadView},
+    net::{
+        Handle, NetClose, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite,
+        ReadView,
+    },
     process::{ProcessCommand, ProcessExec, ProcessOutput},
+    time::{TimeInterrupted, TimeNow, TimeSleep},
     vocab::{Request, Vocab, Yields},
 };
 
@@ -18,6 +22,9 @@ use crate::{
 /// A write is copied into requests of at most this size, so that writing a
 /// large message holds a bounded copy of it at a time.
 pub const WRITE_CHUNK: usize = 64 * 1024;
+
+/// The closure of a request whose reply is handed over as is.
+pub type AsIs<T> = fn(T) -> T;
 
 /// A zero-sized token carrying the vocabulary, so callers infer it.
 pub struct Io<V>(PhantomData<fn() -> V>);
@@ -57,18 +64,74 @@ impl<V: Vocab> Io<V> {
     /// Asks for more bytes.
     ///
     /// `then` sees every unread byte and says how many it consumed.
-    pub fn read<F, T>(self, handle: Handle, then: F) -> Ask<V, NetRead, F>
+    pub fn read<F, T>(self, handle: Handle, then: F) -> impl Future<Output = Result<T, NetError>>
     where
         V: Yields<NetRead>,
         F: for<'r> FnOnce(ReadView<'r>) -> T,
     {
-        Ask::new(handle, then)
+        self.read_ask(handle, None, then)
+    }
+
+    /// Asks for more bytes, failing with [`NetError::TimedOut`] when none
+    /// came within `timeout`.
+    pub fn read_timeout<F, T>(
+        self,
+        handle: Handle,
+        timeout: Duration,
+        then: F,
+    ) -> impl Future<Output = Result<T, NetError>>
+    where
+        V: Yields<NetRead>,
+        F: for<'r> FnOnce(ReadView<'r>) -> T,
+    {
+        self.read_ask(handle, Some(timeout), then)
+    }
+
+    /// Reads until `then` returns something, seeing every unread byte each
+    /// time.
+    ///
+    /// Fails with [`NetError::Eof`] when the stream ends first.
+    pub async fn read_until<F, T>(self, handle: Handle, mut then: F) -> Result<T, NetError>
+    where
+        V: Yields<NetRead>,
+        F: for<'r> FnMut(ReadView<'r>) -> Option<T>,
+    {
+        loop {
+            let read = self.read(handle, |view| {
+                let eof = view.eof();
+
+                match then(view) {
+                    Some(done) => Some(Ok(done)),
+                    None if eof => Some(Err(NetError::Eof)),
+                    None => None,
+                }
+            });
+
+            if let Some(done) = read.await? {
+                return done;
+            }
+        }
+    }
+
+    fn read_ask<F, T>(
+        self,
+        handle: Handle,
+        timeout: Option<Duration>,
+        then: F,
+    ) -> impl Future<Output = Result<T, NetError>>
+    where
+        V: Yields<NetRead>,
+        F: for<'r> FnOnce(ReadView<'r>) -> T,
+    {
+        let then = move |reply: Result<ReadView<'_>, NetError>| reply.map(then);
+        Ask::<V, NetRead, _>::new((handle, timeout), then)
     }
 
     /// Writes every piece, in order, copied in chunks of [`WRITE_CHUNK`].
     ///
-    /// Nothing is asked when the pieces hold no byte.
-    pub async fn write(self, handle: Handle, pieces: &[&[u8]])
+    /// Nothing is asked when the pieces hold no byte. Stops at the first
+    /// failed chunk.
+    pub async fn write(self, handle: Handle, pieces: &[&[u8]]) -> Result<(), NetError>
     where
         V: Yields<NetWrite>,
     {
@@ -86,48 +149,66 @@ impl<V: Vocab> Io<V> {
 
                 if chunk.len() == WRITE_CHUNK {
                     let full = mem::take(&mut chunk);
-                    self.ask::<NetWrite, _, _>((handle, full), |()| ()).await;
+                    self.ask::<NetWrite, _, _>((handle, full), |r| r).await?;
                 }
             }
         }
 
         if !chunk.is_empty() {
-            self.ask::<NetWrite, _, _>((handle, chunk), |()| ()).await;
+            self.ask::<NetWrite, _, _>((handle, chunk), |r| r).await?;
         }
+
+        Ok(())
     }
 
     /// Opens a stream.
-    pub fn connect(self, endpoint: NetEndpoint) -> Ask<V, NetConnect, fn(Handle) -> Handle>
+    pub fn connect(
+        self,
+        endpoint: NetEndpoint,
+    ) -> Ask<V, NetConnect, AsIs<Result<Handle, NetError>>>
     where
         V: Yields<NetConnect>,
     {
-        Ask::new(endpoint, |handle| handle)
+        Ask::new(endpoint, |reply| reply)
     }
 
     /// Upgrades an open stream to TLS.
-    pub fn tls_upgrade(self, handle: Handle) -> Ask<V, NetTlsUpgrade, fn(())>
+    pub fn tls_upgrade(self, handle: Handle) -> Ask<V, NetTlsUpgrade, AsIs<Result<(), NetError>>>
     where
         V: Yields<NetTlsUpgrade>,
     {
-        Ask::new(handle, |()| ())
+        Ask::new(handle, |reply| reply)
     }
 
     /// Closes a stream.
-    pub fn close(self, handle: Handle) -> Ask<V, NetClose, fn(())>
+    pub fn close(self, handle: Handle) -> Ask<V, NetClose, AsIs<Result<(), NetError>>>
     where
         V: Yields<NetClose>,
     {
-        Ask::new(handle, |()| ())
+        Ask::new(handle, |reply| reply)
     }
 
     /// Runs a program to its end.
-    pub fn exec(
-        self,
-        command: ProcessCommand,
-    ) -> Ask<V, ProcessExec, fn(ProcessOutput) -> ProcessOutput>
+    pub fn exec(self, command: ProcessCommand) -> Ask<V, ProcessExec, AsIs<ProcessOutput>>
     where
         V: Yields<ProcessExec>,
     {
         Ask::new(command, |output| output)
+    }
+
+    /// Reads the host's monotonic clock.
+    pub fn now(self) -> Ask<V, TimeNow, AsIs<Duration>>
+    where
+        V: Yields<TimeNow>,
+    {
+        Ask::new((), |now| now)
+    }
+
+    /// Sleeps for `duration`, unless the host interrupts it.
+    pub fn sleep(self, duration: Duration) -> Ask<V, TimeSleep, AsIs<Result<(), TimeInterrupted>>>
+    where
+        V: Yields<TimeSleep>,
+    {
+        Ask::new(duration, |reply| reply)
     }
 }

@@ -1,10 +1,18 @@
 //! What the macros generate: a vocabulary embedding a group, capability
 //! traits on and off, and `forward` over gated and documented entries.
 
-use std::{future::Future, pin::pin};
+use std::{pin::pin, time::Duration};
 
 use pimalaya_coroutine::{
-    buffer::ReadBuffer, capability, io::Io, net::*, process::*, pump::Pump, vocab, vocab::Yields,
+    buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
+    capability,
+    io::Io,
+    net::*,
+    process::*,
+    pump::Pump,
+    time::*,
+    vocab,
+    vocab::Yields,
 };
 
 vocab! {
@@ -43,8 +51,8 @@ async fn run<V>(io: Io<V>) -> Option<i32>
 where
     V: Yields<NetConnect> + Yields<NetClose> + ExecIo + NeverIo,
 {
-    let handle = io.connect(NetEndpoint::Unix("sock".into())).await;
-    io.close(handle).await;
+    let handle = io.connect(NetEndpoint::Unix("sock".into())).await.unwrap();
+    io.close(handle).await.unwrap();
     let argv = [String::from("true")];
     let command = ProcessCommand {
         argv: argv.to_vec(),
@@ -63,11 +71,11 @@ fn a_group_travels_in_one_variant() {
         match ask {
             GroupedYield::Net(NetYield::Connect(_)) => {
                 asked.push("connect");
-                answer.reply(GroupedReply::Net(NetReply::Connect(Handle(1))));
+                answer.reply(GroupedReply::Net(NetReply::Connect(Ok(Handle(1)))));
             }
             GroupedYield::Net(NetYield::Close(_)) => {
                 asked.push("close");
-                answer.reply(<Grouped as Yields<NetClose>>::reply(()));
+                answer.reply(<Grouped as Yields<NetClose>>::reply(Ok(())));
             }
             GroupedYield::Net(_) => panic!("unexpected network request"),
             GroupedYield::Exec(_) => {
@@ -90,13 +98,14 @@ async fn exchange<V>(io: Io<V>) -> u8
 where
     V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
 {
-    let handle = io.connect(NetEndpoint::Unix("echo".into())).await;
-    io.write(handle, &[b"!"]).await;
-    io.read(handle, |mut view| {
+    let handle = io.connect(NetEndpoint::Unix("echo".into())).await.unwrap();
+    io.write(handle, &[b"!"]).await.unwrap();
+    let byte = io.read(handle, |mut view| {
         view.consume(1);
         view.data()[0]
-    })
-    .await
+    });
+
+    byte.await.unwrap()
 }
 
 vocab! {
@@ -104,79 +113,73 @@ vocab! {
         Read(NetRead),
         Write(NetWrite),
         Connect(NetConnect),
+        Close(NetClose),
     }
 }
 
-/// A layer over the gated vocabulary, forwarding everything.
-async fn relay<V, F>(io: Io<V>, inner: F) -> F::Output
-where
-    V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
-    F: Future,
-{
-    let inner = pin!(inner);
-    let mut pump = Pump::<Inner, _, _>::new(inner, ReadBuffer::new(4, 4));
+/// A layer over `W`, forwarding everything, its buffer emptied at the end.
+macro_rules! relay {
+    ($w:ty, $io:expr, $inner:expr, $buffer:expr) => {
+        async {
+            let inner = pin!($inner);
+            let mut pump = Pump::<$w, _, _>::new(inner, $buffer);
 
-    while let Some((ask, answer)) = pump.step() {
-        ask.forward(io, answer).await.unwrap();
-    }
+            while let Some((ask, answer)) = pump.step() {
+                ask.forward($io, answer).await;
+            }
 
-    pump.output()
+            (pump.output(), pump.buffers().is_empty())
+        }
+    };
 }
 
 #[test]
 fn forward_skips_a_gated_out_entry() {
-    let coroutine = pin!(relay(Io::<Outer>::new(), exchange(Io::<Inner>::new())));
+    let layer = relay!(
+        Inner,
+        Io::<Outer>::new(),
+        exchange(Io::<Inner>::new()),
+        ReadBuffer::new(4, 4)
+    );
+    let coroutine = pin!(layer);
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut echo = Vec::new();
 
     while let Some((ask, answer)) = pump.step() {
         match ask {
-            OuterYield::Connect(_) => answer.reply(OuterReply::Connect(Handle(2))),
+            OuterYield::Connect(_) => answer.reply(OuterReply::Connect(Ok(Handle(2)))),
             OuterYield::Write((_, pieces)) => {
                 echo.extend(pieces);
-                answer.reply(OuterReply::Write(()));
+                answer.reply(OuterReply::Write(Ok(())));
             }
-            OuterYield::Read(handle) => {
+            OuterYield::Read((handle, _)) => {
                 let mut answer = answer;
                 let spare = answer.spare(handle).unwrap();
                 spare[..echo.len()].copy_from_slice(&echo);
                 answer.filled(handle, echo.len());
             }
+            OuterYield::Close(_) => panic!("unexpected close"),
         }
     }
 
-    assert_eq!(pump.output(), b'!');
+    assert_eq!(pump.output(), (b'!', true));
 }
 
+/// The layer's buffer is full: the inner read fails, the bytes below stay.
 #[test]
-fn forward_fails_when_the_layer_buffer_is_full() {
+fn forward_answers_buffer_full_to_the_inner_read() {
     let inner = async {
         let io = Io::<Inner>::new();
-        io.read(Handle(0), |_| ()).await;
-        io.read(Handle(0), |_| ()).await;
+        io.read(Handle(0), |_| ()).await.unwrap();
+        io.read(Handle(0), |_| ()).await
     };
 
-    let layer = async {
-        let io = Io::<Outer>::new();
-        let inner = pin!(inner);
-        let mut pump = Pump::<Inner, _, _>::new(inner, ReadBuffer::new(2, 2));
-        let mut result = Ok(());
-
-        while let Some((ask, answer)) = pump.step() {
-            result = ask.forward(io, answer).await;
-            if result.is_err() {
-                break;
-            }
-        }
-
-        result
-    };
-
+    let layer = relay!(Inner, Io::<Outer>::new(), inner, ReadBuffer::new(2, 2));
     let coroutine = pin!(layer);
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
 
     while let Some((ask, answer)) = pump.step() {
-        let OuterYield::Read(handle) = ask else {
+        let OuterYield::Read((handle, _)) = ask else {
             panic!("expected a read");
         };
         let mut answer = answer;
@@ -184,10 +187,80 @@ fn forward_fails_when_the_layer_buffer_is_full() {
         answer.filled(handle, 2);
     }
 
-    assert_eq!(
-        pump.output(),
-        Err(pimalaya_coroutine::buffer::ReadBufferFull(2))
-    );
+    let (read, _) = pump.output();
+    assert!(matches!(read, Err(NetError::BufferFull(ReadBufferFull(2)))));
+    assert_eq!(pump.buffers().view(Handle(0)).data(), b"ab");
+}
+
+vocab! {
+    Closing, ClosingYield, ClosingReply {
+        Read(NetRead),
+        Close(NetClose),
+    }
+}
+
+/// A forwarded close forgets the layer's buffer; an error from below goes
+/// up as is.
+#[test]
+fn forward_closes_the_layer_buffer_and_passes_errors_up() {
+    let inner = async {
+        let io = Io::<Closing>::new();
+        io.read(Handle(0), |_| ()).await.unwrap();
+        io.close(Handle(0)).await.unwrap();
+        io.read(Handle(0), |_| ()).await
+    };
+
+    let layer = relay!(Closing, Io::<Outer>::new(), inner, ReadBuffer::new(4, 4));
+    let coroutine = pin!(layer);
+    let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+    let mut reads = 0;
+
+    while let Some((ask, answer)) = pump.step() {
+        match ask {
+            OuterYield::Read((handle, _)) if reads == 0 => {
+                reads += 1;
+                let mut answer = answer;
+                answer.spare(handle).unwrap()[0] = b'x';
+                answer.filled(handle, 1);
+            }
+            OuterYield::Read(_) => answer.fail::<NetRead>(NetError::Interrupted),
+            OuterYield::Close(_) => answer.reply(OuterReply::Close(Ok(()))),
+            _ => panic!("unexpected request"),
+        }
+    }
+
+    let (read, empty) = pump.output();
+    assert!(matches!(read, Err(NetError::Interrupted)));
+    assert!(empty);
+}
+
+vocab! {
+    Clock, ClockYield, ClockReply {
+        Now(TimeNow),
+        Sleep(TimeSleep),
+    }
+}
+
+#[test]
+fn forward_passes_time_down() {
+    let inner = async {
+        let io = Io::<Clock>::new();
+        io.sleep(Duration::from_secs(1)).await.unwrap();
+        io.now().await
+    };
+
+    let layer = relay!(Clock, Io::<Clock>::new(), inner, ReadBuffer::new(4, 4));
+    let coroutine = pin!(layer);
+    let mut pump = Pump::<Clock, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+
+    while let Some((ask, answer)) = pump.step() {
+        match ask {
+            ClockYield::Sleep(_) => answer.reply(ClockReply::Sleep(Ok(()))),
+            ClockYield::Now(()) => answer.reply(ClockReply::Now(Duration::from_secs(5))),
+        }
+    }
+
+    assert_eq!(pump.output(), (Duration::from_secs(5), true));
 }
 
 /// A group request answered with the reply of another variant.
