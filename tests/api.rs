@@ -52,8 +52,8 @@ fn host<F: Future, B: HostBuffers>(
                 asked.push(format!("connect {endpoint:?}"));
                 answer.reply(AppReply::Connect(Ok(Handle(7))));
             }
-            AppYield::TlsUpgrade(handle) => {
-                asked.push(format!("upgrade {}", handle.0));
+            AppYield::TlsUpgrade((handle, host, alpn)) => {
+                asked.push(format!("upgrade {} {host} {alpn:?}", handle.0));
                 answer.reply(AppReply::TlsUpgrade(Ok(())));
             }
             AppYield::Close(handle) => {
@@ -135,7 +135,10 @@ fn every_request_reaches_the_host() {
             port: 25,
         };
         let handle = io.connect(endpoint).await.unwrap();
-        io.tls_upgrade(handle).await.unwrap();
+        let alpn = vec![String::from("smtp")];
+        io.tls_upgrade(handle, "localhost".into(), alpn)
+            .await
+            .unwrap();
         io.write(handle, &[b"he", b"llo"]).await.unwrap();
         let first = line(io, handle).await;
         let rest = line(io, handle).await;
@@ -162,7 +165,7 @@ fn every_request_reaches_the_host() {
     assert_eq!(output.stdout, b"input");
     assert_eq!(elapsed, Duration::from_secs(2));
     assert_eq!(asked[0], "connect Tcp { host: \"localhost\", port: 25 }");
-    assert_eq!(asked[1], "upgrade 7");
+    assert_eq!(asked[1], "upgrade 7 localhost [\"smtp\"]");
     assert_eq!(asked[2], "write 7 [104, 101, 108, 108, 111]");
     assert_eq!(asked[asked.len() - 5], "close 7");
     assert_eq!(asked[asked.len() - 4], "exec cat -");
@@ -490,7 +493,7 @@ fn a_refused_connect_and_an_interrupted_sleep_reach_the_coroutine() {
     let coroutine = async {
         let io = Io::<App>::new();
         let connect = io.connect(NetEndpoint::Unix("x".into())).await;
-        let upgrade = io.tls_upgrade(Handle(0)).await;
+        let upgrade = io.tls_upgrade(Handle(0), "x".into(), Vec::new()).await;
         let close = io.close(Handle(0)).await;
         let sleep = io.sleep(Duration::from_secs(1)).await;
         (connect, upgrade, close, sleep)

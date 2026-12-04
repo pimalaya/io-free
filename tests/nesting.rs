@@ -101,7 +101,9 @@ fn peer<F: Future>(coroutine: F, incoming: &[u8], chunk: usize) -> (F::Output, P
                 peer.written.extend(bytes);
                 answer.reply(LayReply::Write(Ok(())));
             }
-            LayYield::TlsUpgrade(_) => {
+            LayYield::TlsUpgrade((_, host, alpn)) => {
+                assert_eq!(host, TARGET);
+                assert_eq!(alpn, [ALPN]);
                 peer.asked.push("upgrade");
                 answer.reply(LayReply::TlsUpgrade(Ok(())));
             }
@@ -183,11 +185,18 @@ fn three_layers_deep_lose_nothing_whatever_the_chunking() {
     }
 }
 
+/// The certificate name every upgrade asks, which the peer checks arrives
+/// through the layers as asked.
+const TARGET: &str = "smtp.example.org";
+
+/// The ALPN protocol every upgrade offers, checked the same way.
+const ALPN: &str = "smtp";
+
 /// Reads a line, then upgrades the stream, then reads what comes over
 /// TLS.
 async fn line_then_upgrade(io: Io<Lay>) -> Result<Vec<u8>, NetError> {
     line(io).await?;
-    io.tls_upgrade(H).await?;
+    io.tls_upgrade(H, TARGET.into(), vec![ALPN.into()]).await?;
     io.read(H, |view| view.data().to_vec()).await
 }
 

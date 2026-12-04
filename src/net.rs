@@ -173,6 +173,9 @@ pub enum NetEndpoint {
         host: String,
         /// The port.
         port: u16,
+        /// The application protocols offered through ALPN (RFC 7301), most
+        /// preferred first; none skips ALPN.
+        alpn: Vec<String>,
     },
     /// A local unix socket.
     Unix(
@@ -189,11 +192,17 @@ impl Request for NetConnect {
     type Reply<'a> = Result<Handle, NetError>;
 }
 
-/// Upgrades an open stream to TLS, its connect host being the certificate name.
+/// Upgrades an open stream to TLS.
+///
+/// Asks the stream, the name the server's certificate must carry and the
+/// application protocols offered through ALPN (RFC 7301), none skipping it.
+/// The name is the session's target, which a layer tunnelling through a
+/// proxy knows and the host does not: the host verifies this name, never
+/// the one it connected to.
 pub enum NetTlsUpgrade {}
 
 impl Request for NetTlsUpgrade {
-    type Ask = Handle;
+    type Ask = (Handle, String, Vec<String>);
     type Reply<'a> = Result<(), NetError>;
 }
 

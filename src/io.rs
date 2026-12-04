@@ -4,7 +4,7 @@
 
 use core::{future::Future, marker::PhantomData, mem, time::Duration};
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 use crate::{
     driver::{Ask, Peek, PeekOrRead},
@@ -230,12 +230,18 @@ impl<V: Vocab> Io<V> {
         Ask::new(endpoint, |reply| reply)
     }
 
-    /// Upgrades an open stream to TLS.
+    /// Upgrades an open stream to TLS, verifying the certificate against
+    /// `host` and offering `alpn`.
     ///
     /// Refused with [`TlsUpgradeUnread`] as [`NetError::Failed`]'s source
     /// while the stream holds unread bytes, before the host sees it: they
     /// came in plaintext and must never be read as if they came over TLS.
-    pub async fn tls_upgrade(self, handle: Handle) -> Result<(), NetError>
+    pub async fn tls_upgrade(
+        self,
+        handle: Handle,
+        host: String,
+        alpn: Vec<String>,
+    ) -> Result<(), NetError>
     where
         V: Yields<NetTlsUpgrade>,
     {
@@ -245,7 +251,8 @@ impl<V: Vocab> Io<V> {
             return Err(NetError::failed(TlsUpgradeUnread(unread)));
         }
 
-        self.ask::<NetTlsUpgrade, _, _>(handle, |reply| reply).await
+        let ask = (handle, host, alpn);
+        self.ask::<NetTlsUpgrade, _, _>(ask, |reply| reply).await
     }
 
     /// Closes a stream.

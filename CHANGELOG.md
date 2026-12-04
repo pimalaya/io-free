@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Requests own their data, so a host may keep them; replies borrow the host's buffers through a `ReadView`, whose `data` advances as `consume` takes bytes.
 
+  A TLS session names its target and its ALPN protocols: `NetTlsUpgrade` asks the stream, the certificate name and the protocols (`Io::tls_upgrade(handle, host, alpn)`), and `NetEndpoint::Tls` carries `alpn`, so a layer tunnelling through a proxy names its target and one host shared by several protocols offers each session its own.
+
 - Added `NetError`, the failure of a network request.
 
   Every network reply is a `Result`: the host answers a failure, a timeout or an interruption to the coroutine with `Answer::fail` instead of dropping it, and its own error travels whole as the error's source. An interruption stops the coroutine at once; whether its stream stays usable is the protocol's to say.

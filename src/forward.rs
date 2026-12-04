@@ -139,15 +139,17 @@ fn copy<W: Vocab, B: HostBuffers>(
 }
 
 /// Upgrades below through [`Io::tls_upgrade`], refused while bytes wait
-/// unread there: the coroutine asking it sees the layer's buffer only.
+/// unread there: the coroutine asking it sees the layer's buffer only. The
+/// certificate name and the ALPN protocols go down as asked.
 impl Forward for NetTlsUpgrade {
-    async fn forward<V, W, B>(io: Io<V>, handle: Handle, answer: Answer<'_, W, B>)
+    async fn forward<V, W, B>(io: Io<V>, ask: Self::Ask, answer: Answer<'_, W, B>)
     where
         V: Yields<Self>,
         W: Yields<Self>,
         B: HostBuffers,
     {
-        let reply = io.tls_upgrade(handle).await;
+        let (handle, host, alpn) = ask;
+        let reply = io.tls_upgrade(handle, host, alpn).await;
         answer.reply(W::reply(reply));
     }
 }
