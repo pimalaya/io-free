@@ -56,6 +56,10 @@ where
 /// takes, growing it up to its limit; the rest waits below for the next
 /// read. With the layer's buffer full, the inner read gets
 /// [`NetError::BufferFull`].
+///
+/// The bytes moved up leave the buffer below for good: the layer's buffer
+/// must live as long as the stream, lent to its pump, or the bytes its
+/// coroutine left unread die with it.
 impl Forward for NetRead {
     async fn forward<V, W, B>(io: Io<V>, ask: Self::Ask, mut answer: Answer<'_, W, B>)
     where

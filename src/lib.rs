@@ -67,6 +67,12 @@
 //! [`vocab!`] generates ([`forward`]). A forwarded read takes the bytes
 //! already unread below before reading, and a TLS upgrade is refused while
 //! any byte is unread, at every level.
+//!
+//! A forwarded read moves the bytes it takes below up into the layer's
+//! buffer, so that buffer holds the stream's unread bytes: like the host's,
+//! it lives as long as the stream, lent to each pump with `&mut`. A buffer
+//! owned by a pump dies with its coroutine, and the bytes it moved up with
+//! it.
 
 extern crate alloc;
 

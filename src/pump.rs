@@ -44,6 +44,9 @@ where
     B: HostBuffers,
 {
     /// Wraps a pinned future and the buffers its reads go to.
+    ///
+    /// Bytes the coroutine leaves unread stay in `buffers`: lend them
+    /// (`&mut`) so they reach the next coroutine on the same streams.
     pub fn new(future: Pin<&'f mut F>, buffers: B) -> Self {
         Self {
             driver: Driver::new(future),

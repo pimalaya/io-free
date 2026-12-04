@@ -271,14 +271,15 @@ where
     }
 }
 
-/// A layer passing every request down untouched.
-async fn relay<V, F>(io: Io<V>, inner: F) -> F::Output
+/// A layer passing every request down untouched, over a buffer lent for
+/// the stream's life.
+async fn relay<V, F>(io: Io<V>, inner: F, buffer: &mut ReadBuffer) -> F::Output
 where
     V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
     F: Future,
 {
     let inner = pin!(inner);
-    let mut pump = Pump::<App, _, _>::new(inner, ReadBuffer::new(2, 1024));
+    let mut pump = Pump::<App, _, _>::new(inner, buffer);
 
     while let Some((ask, answer)) = pump.resume() {
         ask.forward(io, answer).await;
@@ -324,7 +325,8 @@ fn coroutine_direct() {
 #[test]
 fn coroutine_through_a_layer() {
     let inner = ping(Io::<App>::new());
-    assert_eq!(echo(relay(Io::<Wire>::new(), inner)), "ping");
+    let mut buffer = ReadBuffer::new(2, 1024);
+    assert_eq!(echo(relay(Io::<Wire>::new(), inner, &mut buffer)), "ping");
 }
 
 /// A panic inside the poll leaves no slot behind: the next pump works.

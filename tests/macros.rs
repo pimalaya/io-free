@@ -119,6 +119,9 @@ vocab! {
 }
 
 /// A layer over `W`, forwarding everything, its buffer emptied at the end.
+///
+/// The buffer is lent, living as long as the stream: the bytes moved up
+/// and left unread outlive the layer's coroutine.
 macro_rules! relay {
     ($w:ty, $io:expr, $inner:expr, $buffer:expr) => {
         async {
@@ -136,11 +139,12 @@ macro_rules! relay {
 
 #[test]
 fn forward_skips_a_gated_out_entry() {
+    let mut buffer = ReadBuffer::new(4, 4);
     let layer = relay!(
         Inner,
         Io::<Outer>::new(),
         exchange(Io::<Inner>::new()),
-        ReadBuffer::new(4, 4)
+        &mut buffer
     );
     let coroutine = pin!(layer);
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(4, 4));
@@ -175,7 +179,8 @@ fn forward_answers_buffer_full_to_the_inner_read() {
         io.read(Handle(0), |_| ()).await
     };
 
-    let layer = relay!(Inner, Io::<Outer>::new(), inner, ReadBuffer::new(2, 2));
+    let mut buffer = ReadBuffer::new(2, 2);
+    let layer = relay!(Inner, Io::<Outer>::new(), inner, &mut buffer);
     let coroutine = pin!(layer);
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
 
@@ -211,7 +216,8 @@ fn forward_closes_the_layer_buffer_and_passes_errors_up() {
         io.read(Handle(0), |_| ()).await
     };
 
-    let layer = relay!(Closing, Io::<Outer>::new(), inner, ReadBuffer::new(4, 4));
+    let mut buffer = ReadBuffer::new(4, 4);
+    let layer = relay!(Closing, Io::<Outer>::new(), inner, &mut buffer);
     let coroutine = pin!(layer);
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut reads = 0;
@@ -250,7 +256,8 @@ fn forward_passes_time_down() {
         io.now().await
     };
 
-    let layer = relay!(Clock, Io::<Clock>::new(), inner, ReadBuffer::new(4, 4));
+    let mut buffer = ReadBuffer::new(4, 4);
+    let layer = relay!(Clock, Io::<Clock>::new(), inner, &mut buffer);
     let coroutine = pin!(layer);
     let mut pump = Pump::<Clock, _, _>::new(coroutine, ReadBuffer::new(4, 4));
 
@@ -293,7 +300,8 @@ fn a_layer_answers_its_inner_peeks() {
         (first, second)
     };
 
-    let layer = relay!(Inner, Io::<Outer>::new(), inner, ReadBuffer::new(8, 8));
+    let mut buffer = ReadBuffer::new(8, 8);
+    let layer = relay!(Inner, Io::<Outer>::new(), inner, &mut buffer);
     let coroutine = pin!(layer);
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
     let mut reads = 0;
@@ -309,5 +317,50 @@ fn a_layer_answers_its_inner_peeks() {
 
     let ((first, second), _) = pump.output();
     assert_eq!((first, second), (b"ab".to_vec(), b"cd".to_vec()));
+    assert_eq!(reads, 1);
+}
+
+/// Reads one line.
+async fn line(io: Io<Inner>) -> Result<Vec<u8>, NetError> {
+    io.read_until(Handle(0), |mut view| {
+        let data = view.data();
+        let end = data.iter().position(|byte| *byte == b'\n')?;
+        view.consume(end + 1);
+        Some(data[..end].to_vec())
+    })
+    .await
+}
+
+/// Two layers in turn over one stream, two replies in one read: the
+/// second layer starts from what the first left in the buffer they share.
+#[test]
+fn layers_in_turn_keep_the_unread_bytes_of_their_stream() {
+    let mut buffer = ReadBuffer::new(8, 8);
+
+    let session = async {
+        let io = Io::<Outer>::new();
+        let (first, _) = relay!(Inner, io, line(Io::new()), &mut buffer).await;
+        let (second, empty) = relay!(Inner, io, line(Io::new()), &mut buffer).await;
+        (first, second, empty)
+    };
+
+    let coroutine = pin!(session);
+    let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
+    let mut reads = 0;
+
+    while let Some((ask, mut answer)) = pump.resume() {
+        let OuterYield::Read((handle, _)) = ask else {
+            panic!("expected a read");
+        };
+        reads += 1;
+        let bytes: &[u8] = if reads == 1 { b"a\nb\n" } else { b"" };
+        answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+        answer.filled(handle, bytes.len());
+    }
+
+    let (first, second, empty) = pump.output();
+    assert_eq!(first.unwrap(), b"a");
+    assert_eq!(second.unwrap(), b"b");
+    assert!(empty);
     assert_eq!(reads, 1);
 }
