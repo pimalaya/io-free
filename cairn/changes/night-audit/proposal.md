@@ -47,6 +47,6 @@ Stop rule: the night lands fixes and reports; it never pushes, tags, publishes, 
 
 ## Rulings
 
-- Commits: ruled 2026-12-03, unsigned and unpushed, io-smtp `flat-io` committed before the night (2784f38), each applied finding its own commit, re-signed in the morning.
+- Commits: ruled 2026-12-03, unsigned and unpushed, io-smtp `flat-io` committed before the night (14db6fa once re-signed), each applied finding its own commit; the night's commits were re-signed on 2026-12-04 and later commits are signed.
 - New infrastructure (ruled yes): a fuzz/ folder and a fuzz devShell in pimalaya-coroutine, like io-smtp's; no new dev-dependency in either crate (the generator is a seeded in-house PRNG).
 - Agent budget (ruled yes): eight attack agents, then three per finding (a verifier, two judges), run as one workflow; with 20 to 40 findings that is 70 to 130 agents over the night, well above the usual ten-agent guideline.
