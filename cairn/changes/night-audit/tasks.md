@@ -16,16 +16,16 @@ change: night-audit
 
 - [x] Miri: core suite, stacked and tree borrows (clean once the leak test told Miri its leak is on purpose)
 - [ ] Miri: io-smtp library suite without TLS, tree borrows
-- [ ] 1 Core soundness
-- [ ] 2 io-smtp security, STARTTLS buffered plaintext first
-- [ ] 3 Core generated situations: seeded test and fuzz target
-- [ ] 4 io-smtp differential against master, fault table, existing fuzz targets
-- [ ] 5 Nesting
-- [ ] 6 Speed
-- [ ] 7 Allocations and size
-- [ ] 8 Coverage of both crates
-- [ ] 9 io- family: migration confidence per crate
-- [ ] 10 Apps: confidence for himalaya, neverest, Android
+- [x] 1 Core soundness
+- [x] 2 io-smtp security, STARTTLS buffered plaintext first
+- [ ] 3 Core generated situations: seeded test and fuzz target (cut short by the machine cutting out at 21:52 on 2026-12-03, deferred to the night of 2026-12-04)
+- [ ] 4 io-smtp differential against master, fault table, existing fuzz targets (deferred likewise)
+- [x] 5 Nesting
+- [x] 6 Speed
+- [x] 7 Allocations and size
+- [x] 8 Coverage of both crates
+- [x] 9 io- family: migration confidence per crate
+- [x] 10 Apps: confidence for himalaya, neverest, Android
 
 ## Judge and apply
 
