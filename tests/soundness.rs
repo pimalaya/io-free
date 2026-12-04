@@ -529,6 +529,17 @@ fn peek_resumed_without_a_view() {
     driver.resume(None);
 }
 
+/// A peek-or-read resumed with neither a lent view nor the read's reply.
+#[test]
+#[should_panic(expected = "resumed without a reply")]
+fn peek_or_read_resumed_without_a_reply() {
+    let mut until = pin!(Io::<App>::new().read_until(Handle(0), |_| Some(())));
+    let mut driver = Driver::<App, _>::new(until.as_mut());
+
+    assert!(matches!(driver.resume(None), CoroutineState::PeekingOr(..)));
+    driver.resume(None);
+}
+
 /// A view lent to a coroutine that completes without reading it.
 #[test]
 #[should_panic(expected = "a reply was never read")]
@@ -558,6 +569,22 @@ fn completed_with_a_peek_in_flight() {
 
     let coroutine = pin!(poll_fn(|cx| {
         let _ = peek.as_mut().poll(cx);
+        Poll::Ready(())
+    }));
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+    while pump.resume().is_some() {}
+}
+
+/// A coroutine completing while the peek-or-read of `read_until` is still
+/// in flight.
+#[test]
+#[should_panic(expected = "completed with a request in flight")]
+fn completed_with_a_peek_or_read_in_flight() {
+    let mut until = pin!(Io::<App>::new().read_until(Handle(0), |_| Some(())));
+
+    let coroutine = pin!(poll_fn(|cx| {
+        let _ = until.as_mut().poll(cx);
         Poll::Ready(())
     }));
 

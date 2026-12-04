@@ -195,6 +195,76 @@ fn forward_answers_buffer_full_to_the_inner_read() {
     assert_eq!(pump.buffers().view(Handle(0)).data(), b"ab");
 }
 
+/// A layer buffer breaking the [`HostBuffers`] contract: its free space is
+/// empty, and asking for it again, as a copy that spins would, panics.
+struct EmptySpare {
+    buffer: ReadBuffer,
+    asked: bool,
+}
+
+impl HostBuffers for EmptySpare {
+    fn spare(&mut self, _: Handle) -> Result<&mut [u8], ReadBufferFull> {
+        assert!(!self.asked, "free space asked again after an empty one");
+        self.asked = true;
+        Ok(&mut [])
+    }
+
+    fn filled(&mut self, handle: Handle, n: usize) {
+        self.buffer.filled(handle, n);
+    }
+
+    fn view(&mut self, handle: Handle) -> ReadView<'_> {
+        self.buffer.view(handle)
+    }
+
+    fn consume(&mut self, handle: Handle) {
+        self.buffer.consume(handle);
+    }
+
+    fn remove(&mut self, handle: Handle) {
+        self.buffer.remove(handle);
+    }
+}
+
+/// A layer buffer giving an empty free space counts as full: the inner
+/// read fails at once instead of the copy spinning on it, and the bytes
+/// below stay.
+#[test]
+fn forward_takes_an_empty_spare_for_a_full_buffer() {
+    let inner = pin!(async { Io::<Inner>::new().read(Handle(0), |_| ()).await });
+    let mut buffer = EmptySpare {
+        buffer: ReadBuffer::new(4, 4),
+        asked: false,
+    };
+
+    let layer = async {
+        let io = Io::<Outer>::new();
+        let mut pump = Pump::<Inner, _, _>::new(inner, &mut buffer);
+
+        while let Some((ask, answer)) = pump.resume() {
+            ask.forward(io, answer).await;
+        }
+
+        pump.output()
+    };
+
+    let coroutine = pin!(layer);
+    let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
+
+    while let Some((ask, answer)) = pump.resume() {
+        let OuterYield::Read((handle, _)) = ask else {
+            panic!("expected a read");
+        };
+        let mut answer = answer;
+        answer.spare(handle).unwrap()[..2].copy_from_slice(b"ab");
+        answer.filled(handle, 2);
+    }
+
+    let read = pump.output();
+    assert!(matches!(read, Err(NetError::BufferFull(ReadBufferFull(0)))));
+    assert_eq!(pump.buffers().view(Handle(0)).data(), b"ab");
+}
+
 vocab! {
     Closing, ClosingYield, ClosingReply {
         Read(NetRead),
