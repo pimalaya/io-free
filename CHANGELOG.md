@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added the `Pump`, whose `resume` returns each request with the `Answer` that answers it, once.
 - Added the `ReadBuffer` and `ReadBuffers` host buffers.
 
-  Each grows up to a limit the host sets, then refuses with `ReadBufferFull`.
+  Each grows up to a limit the host sets, then refuses with `ReadBufferFull`, and shrinks back to its initial capacity once its unread bytes fit in half of it or its stream is removed.
 
 - Added the `Forward`, `Forwards` and `Relay` traits, `forward::owned` and the generated `forward` method, for layers.
 

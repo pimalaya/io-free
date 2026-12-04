@@ -64,6 +64,7 @@ impl<B: HostBuffers + ?Sized> HostBuffers for &mut B {
 #[derive(Debug)]
 pub struct ReadBuffer {
     buf: Vec<u8>,
+    capacity: usize,
     limit: usize,
     start: usize,
     end: usize,
@@ -75,12 +76,16 @@ impl ReadBuffer {
     /// Creates a buffer of `capacity` bytes, growing up to `limit` bytes.
     ///
     /// It doubles when unread bytes fill it; once at `limit`,
-    /// [`HostBuffers::spare`] fails.
+    /// [`HostBuffers::spare`] fails. It shrinks back to `capacity` once
+    /// consuming leaves no more unread bytes than half of `capacity`, or
+    /// once the stream is removed.
     pub fn new(capacity: usize, limit: usize) -> Self {
         let limit = limit.max(1);
+        let capacity = capacity.clamp(1, limit);
 
         Self {
-            buf: vec![0; capacity.clamp(1, limit)],
+            buf: vec![0; capacity],
+            capacity,
             limit,
             start: 0,
             end: 0,
@@ -92,6 +97,25 @@ impl ReadBuffer {
     /// Whether every byte read was consumed.
     pub fn is_empty(&self) -> bool {
         self.start == self.end
+    }
+
+    /// Gives back the memory grown past the initial capacity once the
+    /// unread bytes fit in half of it, moving them to the front.
+    ///
+    /// The half is the hysteresis: a coroutine holding about the capacity
+    /// unread, consuming in small steps, would otherwise shrink the buffer
+    /// at each step and grow it again at the next read. With it, each
+    /// shrink is paid by at least half the capacity consumed.
+    fn shrink(&mut self) {
+        let unread = self.end - self.start;
+
+        if self.buf.len() > self.capacity && unread <= self.capacity / 2 {
+            self.buf.copy_within(self.start..self.end, 0);
+            self.start = 0;
+            self.end = unread;
+            self.buf.truncate(self.capacity);
+            self.buf.shrink_to_fit();
+        }
     }
 }
 
@@ -132,6 +156,7 @@ impl HostBuffers for ReadBuffer {
 
     fn consume(&mut self, _: Handle) {
         self.start += mem::take(&mut self.consumed);
+        self.shrink();
     }
 
     fn remove(&mut self, _: Handle) {
@@ -139,6 +164,7 @@ impl HostBuffers for ReadBuffer {
         self.end = 0;
         self.eof = false;
         self.consumed = 0;
+        self.shrink();
     }
 }
 
@@ -246,5 +272,87 @@ mod tests {
 
         assert_eq!(buffers.spare(Handle(1)).err(), Some(ReadBufferFull(2)));
         assert_eq!(buffers.spare(Handle(2)).map(|spare| spare.len()), Ok(2));
+    }
+
+    /// Fills until the limit with the bytes 0, 1, 2 and so on.
+    fn fill_counting(buffer: &mut ReadBuffer) {
+        let mut byte = 0u8;
+
+        while let Ok(spare) = buffer.spare(H) {
+            for slot in spare.iter_mut() {
+                *slot = byte;
+                byte = byte.wrapping_add(1);
+            }
+
+            let n = spare.len();
+            buffer.filled(H, n);
+        }
+    }
+
+    #[test]
+    fn a_consumed_large_reply_gives_its_memory_back() {
+        let mut buffer = ReadBuffer::new(4, 64);
+        fill_counting(&mut buffer);
+        assert_eq!(buffer.buf.capacity(), 64);
+
+        buffer.view(H).consume(64);
+        buffer.consume(H);
+
+        assert_eq!(buffer.buf.capacity(), 4);
+        assert_eq!(fill(&mut buffer), Ok(4));
+    }
+
+    #[test]
+    fn bytes_left_after_a_large_reply_survive_the_shrink() {
+        let mut buffer = ReadBuffer::new(4, 64);
+        fill_counting(&mut buffer);
+
+        buffer.view(H).consume(62);
+        buffer.consume(H);
+
+        assert_eq!(buffer.buf.capacity(), 4);
+        assert_eq!(buffer.view(H).data(), &[62, 63]);
+        assert_eq!(fill(&mut buffer), Ok(2));
+    }
+
+    /// Unread bytes above half the capacity keep the buffer grown, so a
+    /// coroutine hovering about the capacity does not shrink it at each
+    /// step only to grow it again at the next read.
+    #[test]
+    fn a_buffer_near_its_capacity_stays_grown() {
+        let mut buffer = ReadBuffer::new(4, 64);
+        fill_counting(&mut buffer);
+
+        buffer.view(H).consume(61);
+        buffer.consume(H);
+        assert_eq!(buffer.buf.capacity(), 64);
+
+        buffer.view(H).consume(1);
+        buffer.consume(H);
+        assert_eq!(buffer.buf.capacity(), 4);
+        assert_eq!(buffer.view(H).data(), &[62, 63]);
+    }
+
+    #[test]
+    fn a_large_reply_still_being_read_keeps_its_memory() {
+        let mut buffer = ReadBuffer::new(4, 64);
+        fill_counting(&mut buffer);
+
+        buffer.view(H).consume(32);
+        buffer.consume(H);
+
+        assert_eq!(buffer.buf.capacity(), 64);
+        assert_eq!(buffer.view(H).data().first(), Some(&32));
+    }
+
+    #[test]
+    fn a_closed_stream_gives_its_memory_back() {
+        let mut buffer = ReadBuffer::new(4, 64);
+        fill_counting(&mut buffer);
+
+        buffer.remove(H);
+
+        assert_eq!(buffer.buf.capacity(), 4);
+        assert!(buffer.is_empty());
     }
 }
