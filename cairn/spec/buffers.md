@@ -10,12 +10,17 @@ How a host holds the bytes it reads for its coroutines: one buffer per stream, l
 
 ### Requirement: Bounded growth
 
-A buffer SHALL double when unread bytes fill it, up to its limit, compacting consumed bytes first. Past the limit, asking for free space SHALL fail with `ReadBufferFull`, never grow.
+A buffer SHALL double when unread bytes fill it, up to its limit, compacting consumed bytes first. Its capacity SHALL never exceed its limit, whatever its starting capacity. Past the limit, asking for free space SHALL fail with `ReadBufferFull`, never grow.
 
 #### Scenario: A peer sending without end
 - GIVEN a coroutine that never consumes what it reads
 - WHEN the peer keeps sending
 - THEN the host's buffer stops at its limit and the host gets `ReadBufferFull`
+
+#### Scenario: A limit off the doubling
+- GIVEN a buffer of 4096 bytes with a limit of 5000
+- WHEN a peer fills it until it refuses more
+- THEN it holds 5000 bytes, not 8192
 
 ### Requirement: Unread bytes survive the coroutine
 

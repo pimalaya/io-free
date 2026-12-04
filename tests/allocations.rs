@@ -1,18 +1,22 @@
-//! What a write allocates, counted per thread by a global allocator: each
-//! chunk once, at its final size, one chunk live at a time.
+//! What the core allocates, counted per thread by a global allocator: no
+//! request but a write allocates, a write allocates each chunk once, at its
+//! final size, one chunk live at a time, a layer forwards without
+//! allocating, and a read buffer's capacity never exceeds its limit.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     future::Future,
-    pin::pin,
+    pin::{Pin, pin},
+    time::Duration,
 };
 
 use pimalaya_coroutine::{
-    buffer::ReadBuffers,
+    buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBuffers},
     io::{Io, WRITE_CHUNK},
     net::*,
     pump::Pump,
+    time::*,
     vocab,
 };
 
@@ -193,4 +197,160 @@ fn an_owned_write_hands_its_buffer_over() {
     let lens: Vec<usize> = written.iter().map(|w| w.len).collect();
     assert_eq!(lens, [WRITE_CHUNK, WRITE_CHUNK, 1]);
     assert_eq!((heap.allocs, heap.reallocs), (3, 0));
+}
+
+vocab! {
+    Every, EveryYield, EveryReply {
+        Read(NetRead),
+        Write(NetWrite),
+        Now(TimeNow),
+        Sleep(TimeSleep),
+    }
+}
+
+/// Answers every read with one byte, every other request at once, and
+/// counts the writes.
+fn answer_every<F: Future, B: HostBuffers>(
+    coroutine: F,
+    buffers: B,
+    writes: &mut usize,
+) -> F::Output {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Every, _, _>::new(coroutine, buffers);
+
+    while let Some((ask, mut answer)) = pump.resume() {
+        match ask {
+            EveryYield::Read((handle, _)) => {
+                answer.spare(handle).unwrap()[0] = b'x';
+                answer.filled(handle, 1);
+            }
+            EveryYield::Write(_) => {
+                *writes += 1;
+                answer.reply(EveryReply::Write(Ok(())));
+            }
+            EveryYield::Now(()) => answer.reply(EveryReply::Now(Duration::ZERO)),
+            EveryYield::Sleep(_) => answer.reply(EveryReply::Sleep(Ok(()))),
+        }
+    }
+
+    pump.output()
+}
+
+/// A layer passing every request of `inner` down untouched, its reads
+/// copied into `buffer`.
+async fn relay<F: Future>(io: Io<Every>, inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output {
+    let mut pump = Pump::<Every, _, _>::new(inner, buffer);
+
+    while let Some((ask, answer)) = pump.resume() {
+        ask.forward(io, answer).await;
+    }
+
+    pump.output()
+}
+
+/// `n` rounds of every request but a write, then `writes` writes of a few
+/// bytes.
+async fn rounds(io: Io<Every>, n: usize, writes: usize) {
+    for _ in 0..n {
+        let _ = io.now().await;
+        io.sleep(Duration::ZERO).await.unwrap();
+        io.peek(H, |_| ()).await;
+        io.read(H, |mut view| view.consume(1)).await.unwrap();
+        let timeout = Duration::from_secs(1);
+        io.read_timeout(H, timeout, |mut view| view.consume(1))
+            .await
+            .unwrap();
+        io.read_until(H, |mut view| {
+            view.consume(1);
+            Some(())
+        })
+        .await
+        .unwrap();
+    }
+
+    for _ in 0..writes {
+        io.write(H, &[b"a few ", b"bytes"]).await.unwrap();
+    }
+}
+
+/// The driver, the pump and the host's buffers allocate nothing per
+/// request, once the buffers exist: reads, peeks and clock requests cost
+/// no allocation, a write one, its chunk.
+#[test]
+fn no_request_but_a_write_allocates() {
+    let io = Io::<Every>::new();
+    let mut buffer = ReadBuffer::new(64, 64);
+    let mut buffers = ReadBuffers::new(64, 64);
+    let mut writes = 0;
+    answer_every(rounds(io, 1, 0), &mut buffers, &mut writes);
+
+    let ((), heap) = count(|| answer_every(rounds(io, 1000, 0), &mut buffer, &mut writes));
+    assert_eq!((heap.allocs, heap.reallocs), (0, 0), "{heap:?}");
+
+    let ((), heap) = count(|| answer_every(rounds(io, 1000, 0), &mut buffers, &mut writes));
+    assert_eq!((heap.allocs, heap.reallocs), (0, 0), "{heap:?}");
+
+    let ((), heap) = count(|| answer_every(rounds(io, 0, 1000), &mut buffer, &mut writes));
+    assert_eq!((heap.allocs, heap.reallocs), (1000, 0), "{heap:?}");
+    assert_eq!(writes, 1000);
+}
+
+/// A layer copies what it reads below into its own buffer and hands a
+/// write's chunk down as it is: forwarding allocates nothing of its own.
+#[test]
+fn a_layer_forwards_without_allocating() {
+    let io = Io::<Every>::new();
+    let mut below = ReadBuffer::new(64, 64);
+    let mut buffer = ReadBuffer::new(64, 64);
+    let mut writes = 0;
+
+    let ((), heap) = count(|| {
+        let inner = pin!(rounds(io, 1000, 0));
+        answer_every(relay(io, inner, &mut buffer), &mut below, &mut writes)
+    });
+    assert_eq!((heap.allocs, heap.reallocs), (0, 0), "{heap:?}");
+
+    let ((), heap) = count(|| {
+        let inner = pin!(rounds(io, 0, 1000));
+        answer_every(relay(io, inner, &mut buffer), &mut below, &mut writes)
+    });
+    assert_eq!((heap.allocs, heap.reallocs), (1000, 0), "{heap:?}");
+    assert_eq!(writes, 1000);
+}
+
+/// Fills `buffers` with bytes nobody consumes until they refuse more.
+fn flood(mut buffers: impl HostBuffers) -> ReadBufferFull {
+    loop {
+        match buffers.spare(H) {
+            Ok(spare) => {
+                let n = spare.len();
+                buffers.filled(H, n);
+            }
+            Err(err) => break err,
+        }
+    }
+}
+
+/// A peer filling a buffer up to its limit makes it hold its limit, never
+/// the next power of two of its capacity above it.
+#[test]
+fn a_read_buffer_holds_no_more_than_its_limit() {
+    for (capacity, limit) in [(4096, 5000), (4096, 3 * 4096), (1000, 100 * 1024)] {
+        let mut buffer = ReadBuffer::new(capacity, limit);
+        let (full, heap) = count(|| flood(&mut buffer));
+        assert_eq!(full, ReadBufferFull(limit));
+        assert!(
+            capacity + heap.peak <= limit,
+            "{capacity} to {limit}: {heap:?}"
+        );
+
+        let mut buffers = ReadBuffers::new(capacity, limit);
+        let _ = buffers.spare(H);
+        let (full, heap) = count(|| flood(&mut buffers));
+        assert_eq!(full, ReadBufferFull(limit));
+        assert!(
+            capacity + heap.peak <= limit,
+            "{capacity} to {limit}: {heap:?}"
+        );
+    }
 }

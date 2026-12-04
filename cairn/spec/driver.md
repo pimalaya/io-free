@@ -73,3 +73,12 @@ Only the driver SHALL build a waker leading to a slot, valid for its own poll on
 - GIVEN a host dropping the answer of a read
 - WHEN it resumes the pump
 - THEN the resume panics with "resumed without a reply"
+
+### Requirement: No request but a write allocates
+
+Driving a request through the driver and the pump SHALL allocate nothing once the host's buffers exist, whatever the request: reads, peeks, clock and sleep requests. A write SHALL allocate its chunks and nothing else. A layer forwarding requests SHALL allocate nothing of its own: a forwarded read is copied into the layer's buffer, a forwarded write's chunk goes down as it is.
+
+#### Scenario: A thousand exchanges
+- GIVEN a coroutine reading, peeking and asking the clock a thousand times, then writing a thousand times, directly or through a layer
+- WHEN its host answers each request
+- THEN the reads, peeks and clock requests allocate nothing, and each write allocates once

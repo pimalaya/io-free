@@ -41,3 +41,9 @@ The suite aims at full line coverage, measured with tarpaulin from the devshell;
 ```sh
 cargo tarpaulin --all-features --engine llvm --out Stdout
 ```
+
+## Allocations
+
+The core allocates nothing per request but a write's chunks, and no buffer it fills from the network holds more than its limit. tests/allocations.rs checks both with a global allocator counting per thread (allocations, reallocations, peak live bytes), which needs no dependency. A change that allocates on a request path, or a new buffer fed by a peer, extends it.
+
+Every protocol crate on the core carries a tests/allocations.rs of its own built the same way: no allocation for reads and peeks, one per write chunk, a peak heap bounded by a chunk on its bulk paths, and a capacity bounded by its configured limit for every buffer a peer fills.

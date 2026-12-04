@@ -75,10 +75,10 @@ pub struct ReadBuffer {
 impl ReadBuffer {
     /// Creates a buffer of `capacity` bytes, growing up to `limit` bytes.
     ///
-    /// It doubles when unread bytes fill it; once at `limit`,
-    /// [`HostBuffers::spare`] fails. It shrinks back to `capacity` once
-    /// consuming leaves no more unread bytes than half of `capacity`, or
-    /// once the stream is removed.
+    /// It doubles when unread bytes fill it, its capacity never growing past
+    /// `limit` bytes; once at `limit`, [`HostBuffers::spare`] fails. It
+    /// shrinks back to `capacity` once consuming leaves no more unread bytes
+    /// than half of `capacity`, or once the stream is removed.
     pub fn new(capacity: usize, limit: usize) -> Self {
         let limit = limit.max(1);
         let capacity = capacity.clamp(1, limit);
@@ -132,6 +132,7 @@ impl HostBuffers for ReadBuffer {
                 self.start = 0;
             } else if self.buf.len() < self.limit {
                 let len = self.buf.len().saturating_mul(2).min(self.limit);
+                self.buf.reserve_exact(len - self.buf.len());
                 self.buf.resize(len, 0);
             } else {
                 return Err(ReadBufferFull(self.limit));
