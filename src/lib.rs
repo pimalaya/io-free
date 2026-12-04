@@ -29,6 +29,15 @@
 //! a concrete vocabulary. [`net`] holds the network requests, [`process`] the
 //! program runs.
 //!
+//! Each vocabulary a coroutine runs over compiles a copy of it, in the crate
+//! that picks the vocabulary: a protocol driven over two vocabularies in one
+//! binary is there twice. A binary already driving a protocol over the
+//! protocol's own vocabulary (through its blocking client, say) and needing it
+//! under the application's too keeps it on the protocol's vocabulary, inside a
+//! layer forwarding into the application's ([`forward`]): the layer costs a
+//! fraction of a second copy, plus a copy of each read. With one vocabulary
+//! only, running over it directly is cheaper than a layer.
+//!
 //! ## Requests own, replies borrow
 //!
 //! A request owns its data, so the host may keep it: a write carries its bytes

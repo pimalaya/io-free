@@ -167,7 +167,7 @@ impl<V: Vocab> Io<V> {
 
                 if chunk.len() == WRITE_CHUNK {
                     let full = mem::take(&mut chunk);
-                    self.ask::<NetWrite, _, _>((handle, full), |r| r).await?;
+                    self.write_chunk(handle, full).await?;
                     left -= WRITE_CHUNK;
                     chunk.reserve_exact(left.min(WRITE_CHUNK));
                 }
@@ -175,7 +175,7 @@ impl<V: Vocab> Io<V> {
         }
 
         if !chunk.is_empty() {
-            self.ask::<NetWrite, _, _>((handle, chunk), |r| r).await?;
+            self.write_chunk(handle, chunk).await?;
         }
 
         Ok(())
@@ -200,7 +200,22 @@ impl<V: Vocab> Io<V> {
             return Ok(());
         }
 
-        self.ask::<NetWrite, _, _>((handle, bytes), |r| r).await
+        self.write_chunk(handle, bytes).await
+    }
+
+    /// Asks one chunk of [`Self::write`] or [`Self::write_owned`].
+    ///
+    /// Every chunk is the same request type, so a vocabulary compiles one
+    /// future for them all instead of one per call site.
+    fn write_chunk(
+        self,
+        handle: Handle,
+        chunk: Vec<u8>,
+    ) -> Ask<V, NetWrite, AsIs<Result<(), NetError>>>
+    where
+        V: Yields<NetWrite>,
+    {
+        Ask::new((handle, chunk), |reply| reply)
     }
 
     /// Opens a stream.
