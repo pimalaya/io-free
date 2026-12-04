@@ -36,7 +36,7 @@ tests/nesting.rs and tests/layers.rs stack layers (relays, a cipher answering re
 
 ## Coverage
 
-The suite aims at full line coverage, measured with tarpaulin from the devshell:
+The suite aims at full line coverage, measured with tarpaulin from the devshell; .tarpaulin.toml keeps cairn/ and fuzz/ out of the figure, since cargo test compiles neither:
 
 ```sh
 cargo tarpaulin --all-features --engine llvm --out Stdout
