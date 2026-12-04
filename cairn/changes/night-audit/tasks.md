@@ -33,7 +33,7 @@ change: night-audit
 - [ ] Each kept finding read by two judges, for and against
 - [ ] Agreed findings applied one at a time: soundness and data, one-way, patchable; each with its test, cairn change, log and commit
 - [ ] Split or unreproduced findings in the report with both arguments
-- [ ] Rename the crate to io-free (owner ruling 2026-12-04), after the last group and before any publication: package, repository, dependents (io-smtp, the IMAP port), docs and cairn
+- [x] Rename the crate to io-free (owner ruling 2026-12-04), after the last group and before any publication: package, directory (~/code/pimalaya/io-free), repository URL, dependents (io-smtp, the IMAP port), docs and active cairn; landed logs and archived changes keep the old name as history
 
 ## Gates
 

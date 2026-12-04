@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use pimalaya_coroutine::{
+use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
     io::Io,
     net::*,

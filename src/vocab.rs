@@ -52,7 +52,7 @@ pub trait Yields<Q: Request>: Vocab {
 /// vocab! {
 ///     App, AppYield, AppReply {
 ///         #[cfg(feature = "smtp")]
-///         Net(group pimalaya_coroutine::net_group),
+///         Net(group io_free::net_group),
 ///         Exec(ProcessExec),
 ///     }
 /// }

@@ -246,7 +246,7 @@ vocab! {
 
 /// The [`Net`] group of requests, for a vocabulary entry.
 ///
-/// Embedded by an entry written `Net(group pimalaya_coroutine::net_group)`.
+/// Embedded by an entry written `Net(group io_free::net_group)`.
 #[macro_export]
 macro_rules! net_group {
     (@yield) => { $crate::net::NetYield };

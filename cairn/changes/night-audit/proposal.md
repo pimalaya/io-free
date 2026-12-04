@@ -7,11 +7,11 @@ created: 2026-12-03
 
 # Night audit of the core and io-smtp
 
-pimalaya-coroutine is about to be pushed and io-smtp pinned to it, and every io- crate will be written on it. Before that, one night attacks both from every angle at once: soundness under Miri, security, generated situations (the fuzz equivalent, as pimdir's sync oracle did), nesting, speed, allocations, optimisation, and full coverage. The night ends on gates and a report, not on a list of findings.
+io-free is about to be pushed and io-smtp pinned to it, and every io- crate will be written on it. Before that, one night attacks both from every angle at once: soundness under Miri, security, generated situations (the fuzz equivalent, as pimdir's sync oracle did), nesting, speed, allocations, optimisation, and full coverage. The night ends on gates and a report, not on a list of findings.
 
 ## Scope
 
-- pimalaya-coroutine at f91e424, whole crate.
+- io-free at f91e424, whole crate.
 - io-smtp on `flat-io`, committed as a baseline before the night (it holds about 48 uncommitted files today), client and server.
 - The IMAP scratch port (~/code/pimalaya/.flat-io/io-imap-flat) only as a consumer: its suite must stay green after any core fix.
 - Out of scope: other io- crates, publishing, pushing, pinning.
@@ -48,5 +48,5 @@ Stop rule: the night lands fixes and reports; it never pushes, tags, publishes, 
 ## Rulings
 
 - Commits: ruled 2026-12-03, unsigned and unpushed, io-smtp `flat-io` committed before the night (14db6fa once re-signed), each applied finding its own commit; the night's commits were re-signed on 2026-12-04 and later commits are signed.
-- New infrastructure (ruled yes): a fuzz/ folder and a fuzz devShell in pimalaya-coroutine, like io-smtp's; no new dev-dependency in either crate (the generator is a seeded in-house PRNG).
+- New infrastructure (ruled yes): a fuzz/ folder and a fuzz devShell in io-free, like io-smtp's; no new dev-dependency in either crate (the generator is a seeded in-house PRNG).
 - Agent budget (ruled yes): eight attack agents, then three per finding (a verifier, two judges), run as one workflow; with 20 to 40 findings that is 70 to 130 agents over the night, well above the usual ten-agent guideline.

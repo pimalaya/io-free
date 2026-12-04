@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use pimalaya_coroutine::{
+use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBuffers},
     io::Io,
     net::*,
@@ -459,7 +459,7 @@ fn other_errors_display_without_source() {
 /// short one: its error is the write's, the next chunk is never asked.
 #[test]
 fn a_failed_write_stops_at_its_chunk() {
-    use pimalaya_coroutine::io::WRITE_CHUNK;
+    use io_free::io::WRITE_CHUNK;
 
     let message = vec![b'x'; 2 * WRITE_CHUNK + 10];
     let pieces: [&[u8]; 1] = [&message];
@@ -561,7 +561,7 @@ fn closing_a_stream_through_a_lent_buffer_forgets_its_bytes() {
 
 #[test]
 fn a_large_write_is_split_in_chunks() {
-    use pimalaya_coroutine::io::WRITE_CHUNK;
+    use io_free::io::WRITE_CHUNK;
 
     let message = vec![b'x'; 2 * WRITE_CHUNK + 10];
     let coroutine = async {

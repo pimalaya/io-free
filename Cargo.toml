@@ -1,5 +1,5 @@
 [package]
-name = "pimalaya-coroutine"
+name = "io-free"
 description = "I/O-free coroutine core for Pimalaya"
 version = "0.1.0"
 authors = ["Clément DOUIN (soywod) <pimalaya.org@posteo.net>"]
@@ -9,8 +9,8 @@ license = "MIT OR Apache-2.0"
 categories = ["asynchronous", "network-programming", "no-std"]
 keywords = ["pimalaya", "coroutine", "io-free", "sans-io", "no-std"]
 homepage = "https://pimalaya.org"
-documentation = "https://docs.rs/pimalaya-coroutine/latest/pimalaya_coroutine"
-repository = "https://github.com/pimalaya/coroutine"
+documentation = "https://docs.rs/io-free/latest/io_free"
+repository = "https://github.com/pimalaya/io-free"
 
 [package.metadata.docs.rs]
 all-features = true

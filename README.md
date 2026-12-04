@@ -1,4 +1,4 @@
-# Coroutine [![Coverage](https://img.shields.io/codecov/c/github/pimalaya/coroutine/master?style=flat&logo=codecov&logoColor=white)](https://codecov.io/gh/pimalaya/coroutine) [![Matrix](https://img.shields.io/badge/chat-%23pimalaya-blue?style=flat&logo=matrix&logoColor=white)](https://matrix.to/#/#pimalaya:matrix.org) [![Mastodon](https://img.shields.io/badge/news-%40pimalaya-blue?style=flat&logo=mastodon&logoColor=white)](https://fosstodon.org/@pimalaya) [![Sponsor](https://img.shields.io/badge/sponsor-pink?style=flat&logo=github-sponsors&logoColor=white)](https://pimalaya.org/sponsor/)
+# io-free [![Coverage](https://img.shields.io/codecov/c/github/pimalaya/io-free/master?style=flat&logo=codecov&logoColor=white)](https://codecov.io/gh/pimalaya/io-free) [![Matrix](https://img.shields.io/badge/chat-%23pimalaya-blue?style=flat&logo=matrix&logoColor=white)](https://matrix.to/#/#pimalaya:matrix.org) [![Mastodon](https://img.shields.io/badge/news-%40pimalaya-blue?style=flat&logo=mastodon&logoColor=white)](https://fosstodon.org/@pimalaya) [![Sponsor](https://img.shields.io/badge/sponsor-pink?style=flat&logo=github-sponsors&logoColor=white)](https://pimalaya.org/sponsor/)
 
 I/O-free coroutine core for Pimalaya
 
@@ -27,7 +27,7 @@ It is the ground the Pimalaya protocol libraries are written on: io-smtp today, 
 
 ## Usage
 
-See documentation at [docs.rs](https://docs.rs/pimalaya-coroutine/latest/pimalaya_coroutine).
+See documentation at [docs.rs](https://docs.rs/io-free/latest/io_free).
 
 ## Examples
 

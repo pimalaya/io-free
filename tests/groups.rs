@@ -7,18 +7,18 @@ use std::{
     time::Duration,
 };
 
-use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::*, pump::Pump, time::*, vocab};
+use io_free::{buffer::ReadBuffer, io::Io, net::*, pump::Pump, time::*, vocab};
 
 vocab! {
     App, AppYield, AppReply {
-        Net(group pimalaya_coroutine::net_group),
+        Net(group io_free::net_group),
         Now(TimeNow),
     }
 }
 
 vocab! {
     Bytes, BytesYield, BytesReply {
-        Net(group pimalaya_coroutine::net_group),
+        Net(group io_free::net_group),
     }
 }
 

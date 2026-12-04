@@ -1,6 +1,6 @@
 # Contributing guide
 
-Thank you for investing your time in contributing to pimalaya-coroutine.
+Thank you for investing your time in contributing to io-free.
 
 Whether you are a human or an AI agent, read these in order before touching the code:
 

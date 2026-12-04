@@ -6,7 +6,7 @@ use std::{
     pin::{Pin, pin},
 };
 
-use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::*, pump::Pump, vocab};
+use io_free::{buffer::ReadBuffer, io::Io, net::*, pump::Pump, vocab};
 
 vocab! {
     Session, SessionYield, SessionReply {

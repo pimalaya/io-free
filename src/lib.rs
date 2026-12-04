@@ -1,7 +1,7 @@
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! # pimalaya-coroutine
+//! # io-free
 //!
 //! The I/O-free coroutine core the Pimalaya protocol crates (io-smtp, io-imap
 //! and their siblings) are written on.

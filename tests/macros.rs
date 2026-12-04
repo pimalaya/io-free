@@ -3,7 +3,7 @@
 
 use std::{pin::pin, time::Duration};
 
-use pimalaya_coroutine::{
+use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
     capability,
     io::Io,
@@ -17,7 +17,7 @@ use pimalaya_coroutine::{
 
 vocab! {
     Grouped, GroupedYield, GroupedReply {
-        Net(group pimalaya_coroutine::net_group),
+        Net(group io_free::net_group),
         Exec(ProcessExec),
     }
 }
@@ -357,7 +357,7 @@ fn a_group_request_answered_with_another_variant() {
 fn a_layer_answers_its_inner_peeks() {
     let inner = async {
         let io = Io::<Inner>::new();
-        let line = |view: pimalaya_coroutine::net::ReadView<'_>| {
+        let line = |view: io_free::net::ReadView<'_>| {
             let mut view = view;
             let data = view.data();
             let end = data.iter().position(|byte| *byte == b'\n')?;

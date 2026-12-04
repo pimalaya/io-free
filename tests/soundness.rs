@@ -15,7 +15,7 @@ use std::{
     thread,
 };
 
-use pimalaya_coroutine::{
+use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
     driver::{CoroutineState, Driver},
     io::Io,
@@ -599,7 +599,7 @@ pub struct Wide(u8);
 /// A request answered with a [`Wide`].
 pub enum WideRequest {}
 
-impl pimalaya_coroutine::vocab::Request for WideRequest {
+impl io_free::vocab::Request for WideRequest {
     type Ask = ();
     type Reply<'a> = Wide;
 }
