@@ -38,16 +38,22 @@ enum SlotState<V: Vocab> {
     Lent(ReadView<'static>),
 }
 
-/// The slot of one poll.
+/// What `slot_of` checks before trusting a slot, the same whatever `V`.
 ///
-/// Its first two fields, written before the poll and only read during it,
-/// come first whatever `V`, so that `slot_of` can check them before trusting
-/// the rest.
+/// Written before the poll and only read during it. It is read through a
+/// pointer of its own type: a slot of another vocabulary may be aligned less
+/// than `Slot<V>`, never less than its header.
 #[repr(C)]
-struct Slot<V: Vocab> {
+struct Header {
     vocab: TypeId,
     /// The address of the polling context, the only one opening the slot.
     owner: *const (),
+}
+
+/// The slot of one poll, its header first whatever `V`.
+#[repr(C)]
+struct Slot<V: Vocab> {
+    header: Header,
     state: SlotState<V>,
 }
 
@@ -81,9 +87,10 @@ static DEAD: RawWakerVTable = RawWakerVTable::new(waker_clone, waker_noop, waker
 /// The state of the slot `cx` was built over.
 ///
 /// Only `Driver::resume` builds a `VTABLE` waker (clones get `DEAD`), living
-/// no longer than its poll, so it points to a live slot. The slot's first two
-/// fields, written before the poll and only read since, form no reference over
-/// it when read raw, whichever thread reads them.
+/// no longer than its poll, so it points to a live slot. The slot's header,
+/// written before the poll and only read since, forms no reference over it
+/// when read raw, whichever thread reads it. Nothing is read as `Slot<V>`
+/// before the header proves the slot is one.
 ///
 /// The `Sync` waker may reach another thread or context during the poll, but
 /// the context `Driver::resume` polls with is neither `Send` nor `Sync`: polled
@@ -93,14 +100,15 @@ fn slot_of<'c, V: Vocab>(cx: &'c mut Context<'_>) -> &'c mut SlotState<V> {
     let here = &raw const *cx as *const ();
     let waker = cx.waker();
     assert!(ptr::eq(waker.vtable(), &VTABLE), "polled outside a Driver");
-    let data = waker.data() as *mut Slot<V>;
-    assert!(!data.is_null(), "polled outside a Driver");
+    let header = waker.data() as *const Header;
+    assert!(!header.is_null(), "polled outside a Driver");
 
-    // SAFETY: a live slot, its read-only fields read raw (see above).
-    let (vocab, owner) = unsafe { ((*data).vocab, (*data).owner) };
+    // SAFETY: a live slot, its read-only header read raw (see above).
+    let (vocab, owner) = unsafe { ((*header).vocab, (*header).owner) };
     assert!(ptr::eq(owner, here), "polled outside a Driver");
     assert!(vocab == TypeId::of::<V>(), "polled by another vocabulary");
 
+    let data = waker.data() as *mut Slot<V>;
     // SAFETY: inside the poll of `Driver::resume`, on its thread (above).
     unsafe { &mut (*data).state }
 }
@@ -257,8 +265,10 @@ impl<'f, V: Vocab, F: Future> Driver<'f, V, F> {
 
     fn poll(&mut self, state: SlotState<V>) -> CoroutineState<V::Yield, F::Output> {
         let mut slot = Slot::<V> {
-            vocab: TypeId::of::<V>(),
-            owner: ptr::null(),
+            header: Header {
+                vocab: TypeId::of::<V>(),
+                owner: ptr::null(),
+            },
             state,
         };
 
@@ -267,7 +277,7 @@ impl<'f, V: Vocab, F: Future> Driver<'f, V, F> {
         let waker = unsafe { Waker::new(data as *const (), &VTABLE) };
         let mut cx = Context::from_waker(&waker);
         // SAFETY: `data` points to `slot`, alive, no reference over it.
-        unsafe { (*data).owner = &raw const cx as *const () };
+        unsafe { (*data).header.owner = &raw const cx as *const () };
         let poll = self.future.as_mut().poll(&mut cx);
 
         match (poll, slot.state) {

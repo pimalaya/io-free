@@ -496,3 +496,62 @@ fn completed_with_a_peek_in_flight() {
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     while pump.resume().is_some() {}
 }
+
+/// A reply aligned wider than any reply of `App`.
+#[repr(align(64))]
+pub struct Wide(u8);
+
+/// A request answered with a [`Wide`].
+pub enum WideRequest {}
+
+impl pimalaya_coroutine::vocab::Request for WideRequest {
+    type Ask = ();
+    type Reply<'a> = Wide;
+}
+
+vocab! {
+    Big, BigYield, BigReply {
+        Wide(WideRequest),
+    }
+}
+
+/// A request asked through a vocabulary whose slot is aligned wider than
+/// the pump's: the slot is checked before it is read as that vocabulary's.
+#[test]
+#[should_panic(expected = "polled by another vocabulary")]
+fn another_vocabulary_aligned_wider() {
+    let coroutine = pin!(Io::<Big>::new().ask::<WideRequest, _, _>((), |Wide(n)| n));
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    while pump.resume().is_some() {}
+}
+
+/// Another thread reads the slot's header through the borrowed waker while
+/// the driver's own context writes a request in the slot: no data race, and
+/// only the driver's request reaches the host.
+#[test]
+fn slot_written_while_another_thread_reads_its_header() {
+    let mut read = pin!(Io::<App>::new().read(Handle(7), |_| ()));
+
+    let coroutine = pin!(poll_fn(|cx| {
+        let waker = cx.waker();
+
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                for _ in 0..8 {
+                    let polled = panic::catch_unwind(|| poll_read_with(waker));
+                    assert_eq!(message(polled.unwrap_err()), "polled outside a Driver");
+                }
+            });
+
+            let _ = read.as_mut().poll(cx);
+            reader.join().unwrap();
+        });
+
+        Poll::<()>::Pending
+    }));
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    let Some((AppYield::Read((Handle(7), None)), _)) = pump.resume() else {
+        panic!("expected the driver's read");
+    };
+}

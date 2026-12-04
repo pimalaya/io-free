@@ -27,9 +27,11 @@ jobs:
         with:
           components: miri, rust-src
       - run: cargo miri test
+        env:
+          MIRIFLAGS: -Zmiri-symbolic-alignment-check
       - run: cargo miri test
         env:
-          MIRIFLAGS: -Zmiri-tree-borrows
+          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-symbolic-alignment-check
 
   coverage:
     name: coverage -> codecov

@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added the `Io` vocabulary token.
 - Added the `Driver`.
 
-  It runs any future over a vocabulary as a classic coroutine, with no runtime and no allocation.
+  It runs any future over a vocabulary as a classic coroutine, with no runtime and no allocation. Misuse reachable from safe code panics and never corrupts memory, a request polled through another vocabulary included, whatever the alignment of its replies.
 
 - Added the `Pump`, whose `resume` returns each request with the `Answer` that answers it, once.
 - Added the `ReadBuffer` and `ReadBuffers` host buffers.
