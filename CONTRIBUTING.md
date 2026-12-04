@@ -30,6 +30,10 @@ nix develop .#fuzz --command env MIRIFLAGS=-Zmiri-symbolic-alignment-check cargo
 nix develop .#fuzz --command env MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-symbolic-alignment-check" cargo miri test
 ```
 
+## Layers
+
+tests/nesting.rs and tests/layers.rs stack layers (relays, a cipher answering reads and writes itself) up to three deep against a peer that sends what it has once, then answers any further read as a stall, as a socket blocks. A host handing every read some bytes hides a layer waiting on a silent peer, so a change to `forward`, the pump or the buffers keeps both green, under Miri too. Every layer takes its inner coroutine pinned by its caller (`Pin<&mut F>`), as the Layers section of src/lib.rs shows. Each io- protocol crate keeps one test of its own driving a whole session through stacked layers against such a peer, its upgrade to TLS included (io-smtp: tests/nesting.rs).
+
 ## Coverage
 
 The suite aims at full line coverage, measured with tarpaulin from the devshell:
