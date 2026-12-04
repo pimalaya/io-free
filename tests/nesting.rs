@@ -1,7 +1,11 @@
 //! Layers composed: pumps in pumps several levels deep, against a peer
 //! that sends each reply once and then waits, as a socket does.
 
-use std::{error::Error, future::Future, pin::pin};
+use std::{
+    error::Error,
+    future::Future,
+    pin::{Pin, pin},
+};
 
 use pimalaya_coroutine::{
     buffer::{HostBuffers, ReadBuffer},
@@ -31,16 +35,15 @@ vocab! {
 const IO: Io<Lay> = Io::new();
 const H: Handle = Handle(0);
 
-/// A layer passing every request of `inner`, a coroutine over `W`, down to
-/// `V`, over `buffer`: written once for any vocabulary.
-async fn relay_any<W, V, F, B>(_: Io<W>, io: Io<V>, inner: F, buffer: B) -> F::Output
+/// A layer passing every request of `inner`, a coroutine over `W` pinned by
+/// the caller, down to `V`, over `buffer`: written once for any vocabulary.
+async fn relay_any<W, V, F, B>(_: Io<W>, io: Io<V>, inner: Pin<&mut F>, buffer: B) -> F::Output
 where
     W: Relay<V>,
     V: Vocab,
     F: Future,
     B: HostBuffers,
 {
-    let inner = pin!(inner);
     let mut pump = Pump::<W, _, _>::new(inner, buffer);
 
     while let Some((ask, answer)) = pump.resume() {
@@ -50,8 +53,9 @@ where
     pump.output()
 }
 
-/// A layer passing every request of `inner` down, over `buffer`.
-async fn relay<F: Future, B: HostBuffers>(inner: F, buffer: B) -> F::Output {
+/// A layer passing every request of `inner`, pinned by the caller, down,
+/// over `buffer`.
+async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::Output {
     relay_any(IO, IO, inner, buffer).await
 }
 
@@ -123,7 +127,8 @@ async fn line(io: Io<Lay>) -> Result<Vec<u8>, NetError> {
 /// and the next forwarded read must take it instead of asking the peer.
 #[test]
 fn a_forwarded_read_takes_the_bytes_left_below_first() {
-    let layer = relay(line(IO), ReadBuffer::new(4, 64));
+    let inner = pin!(line(IO));
+    let layer = relay(inner, ReadBuffer::new(4, 64));
     let (line, peer) = peer(layer, b"250 hello world\n", 4096);
 
     assert_eq!(peer.stalled, 0, "asked {:?}", peer.asked);
@@ -134,7 +139,7 @@ fn a_forwarded_read_takes_the_bytes_left_below_first() {
 /// first only: the second waits below and must be read from there.
 #[test]
 fn a_second_reply_left_below_is_read_without_the_peer() {
-    let inner = async { (line(IO).await, line(IO).await) };
+    let inner = pin!(async { (line(IO).await, line(IO).await) });
     let layer = relay(inner, ReadBuffer::new(4, 4));
     let ((first, second), peer) = peer(layer, b"ab\ncd\n", 4096);
 
@@ -164,10 +169,10 @@ fn three_layers_deep_lose_nothing_whatever_the_chunking() {
             Ok::<_, NetError>(lines)
         };
 
-        let deep = relay(
-            relay(relay(inner, ReadBuffer::new(4, 64)), ReadBuffer::new(4, 64)),
-            ReadBuffer::new(4, 64),
-        );
+        let inner = pin!(inner);
+        let one = pin!(relay(inner, ReadBuffer::new(4, 64)));
+        let two = pin!(relay(one, ReadBuffer::new(4, 64)));
+        let deep = relay(two, ReadBuffer::new(4, 64));
         let (lines, peer) = peer(deep, incoming, chunk);
 
         assert_eq!(peer.stalled, 0, "chunk {chunk}, asked {:?}", peer.asked);
@@ -208,7 +213,8 @@ fn an_upgrade_over_unread_bytes_is_refused() {
 /// forwarded upgrade must see it.
 #[test]
 fn a_forwarded_upgrade_over_bytes_left_below_is_refused() {
-    let layer = relay(line_then_upgrade(IO), ReadBuffer::new(4, 4));
+    let inner = pin!(line_then_upgrade(IO));
+    let layer = relay(inner, ReadBuffer::new(4, 4));
     let (out, peer) = peer(layer, b"220\nEVIL", 4096);
 
     assert_eq!(peer.asked, ["read"]);
@@ -219,10 +225,9 @@ fn a_forwarded_upgrade_over_bytes_left_below_is_refused() {
 /// the layers and the coroutine reads on.
 #[test]
 fn a_clean_upgrade_crosses_the_layers() {
-    let deep = relay(
-        relay(line_then_upgrade(IO), ReadBuffer::new(4, 4)),
-        ReadBuffer::new(4, 64),
-    );
+    let inner = pin!(line_then_upgrade(IO));
+    let one = pin!(relay(inner, ReadBuffer::new(4, 4)));
+    let deep = relay(one, ReadBuffer::new(4, 64));
     let (out, peer) = peer(deep, b"220\n", 4096);
 
     assert_eq!(peer.asked, ["read", "upgrade", "read"]);
@@ -234,8 +239,9 @@ fn a_clean_upgrade_crosses_the_layers() {
 /// coroutine through two layers once those bytes are taken.
 #[test]
 fn the_end_of_the_stream_crosses_the_layers() {
-    let inner = async { (line(IO).await, line(IO).await) };
-    let deep = relay(relay(inner, ReadBuffer::new(2, 64)), ReadBuffer::new(2, 64));
+    let inner = pin!(async { (line(IO).await, line(IO).await) });
+    let one = pin!(relay(inner, ReadBuffer::new(2, 64)));
+    let deep = relay(one, ReadBuffer::new(2, 64));
 
     let coroutine = pin!(deep);
     let mut pump = Pump::<Lay, _, _>::new(coroutine, ReadBuffer::new(64, 64));
@@ -274,6 +280,7 @@ fn a_relay_is_written_once_for_any_vocabulary() {
         .await
     };
 
+    let inner = pin!(inner);
     let layer = relay_any(Io::<Lines>::new(), IO, inner, ReadBuffer::new(4, 64));
     let (out, peer) = peer(layer, b"250 hello\n", 4096);
 
@@ -287,9 +294,8 @@ fn a_relay_is_written_once_for_any_vocabulary() {
 fn a_coroutine_through_layers_stays_send() {
     fn send<T: Send>(_: &T) {}
 
-    let deep = relay(
-        relay(line_then_upgrade(IO), ReadBuffer::new(4, 4)),
-        ReadBuffer::new(4, 4),
-    );
+    let inner = pin!(line_then_upgrade(IO));
+    let one = pin!(relay(inner, ReadBuffer::new(4, 4)));
+    let deep = relay(one, ReadBuffer::new(4, 4));
     send(&deep);
 }

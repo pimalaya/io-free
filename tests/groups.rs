@@ -1,7 +1,11 @@
 //! Layers over vocabularies embedding a group: the group's own `forward`
 //! passes its requests down from any vocabulary embedding it.
 
-use std::{pin::pin, time::Duration};
+use std::{
+    future::Future,
+    pin::{Pin, pin},
+    time::Duration,
+};
 
 use pimalaya_coroutine::{buffer::ReadBuffer, io::Io, net::*, pump::Pump, time::*, vocab};
 
@@ -19,9 +23,9 @@ vocab! {
 }
 
 /// A layer over `App` answering the clock itself (a frozen one) and
-/// passing the network group down with the group's own `forward`.
-async fn frozen<F: core::future::Future>(inner: F) -> F::Output {
-    let inner = pin!(inner);
+/// passing the network group down with the group's own `forward`, `inner`
+/// pinned by the caller.
+async fn frozen<F: Future>(inner: Pin<&mut F>) -> F::Output {
     let mut pump = Pump::<App, _, _>::new(inner, ReadBuffer::new(4, 64));
 
     while let Some((ask, answer)) = pump.resume() {
@@ -50,6 +54,7 @@ fn a_group_forwards_from_a_vocabulary_embedding_it() {
         (line, io.now().await)
     };
 
+    let inner = pin!(inner);
     let coroutine = pin!(frozen(inner));
     let mut pump = Pump::<Bytes, _, _>::new(coroutine, ReadBuffer::new(64, 64));
     let mut written = Vec::new();

@@ -121,12 +121,12 @@ vocab! {
 /// A layer over `W`, forwarding everything, its buffer emptied at the end.
 ///
 /// The buffer is lent, living as long as the stream: the bytes moved up
-/// and left unread outlive the layer's coroutine.
+/// and left unread outlive the layer's coroutine. The caller pins the inner
+/// coroutine.
 macro_rules! relay {
     ($w:ty, $io:expr, $inner:expr, $buffer:expr) => {
         async {
-            let inner = pin!($inner);
-            let mut pump = Pump::<$w, _, _>::new(inner, $buffer);
+            let mut pump = Pump::<$w, _, _>::new($inner, $buffer);
 
             while let Some((ask, answer)) = pump.resume() {
                 ask.forward($io, answer).await;
@@ -139,13 +139,9 @@ macro_rules! relay {
 
 #[test]
 fn forward_skips_a_gated_out_entry() {
+    let inner = pin!(exchange(Io::<Inner>::new()));
     let mut buffer = ReadBuffer::new(4, 4);
-    let layer = relay!(
-        Inner,
-        Io::<Outer>::new(),
-        exchange(Io::<Inner>::new()),
-        &mut buffer
-    );
+    let layer = relay!(Inner, Io::<Outer>::new(), inner, &mut buffer);
     let coroutine = pin!(layer);
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut echo = Vec::new();
@@ -179,6 +175,7 @@ fn forward_answers_buffer_full_to_the_inner_read() {
         io.read(Handle(0), |_| ()).await
     };
 
+    let inner = pin!(inner);
     let mut buffer = ReadBuffer::new(2, 2);
     let layer = relay!(Inner, Io::<Outer>::new(), inner, &mut buffer);
     let coroutine = pin!(layer);
@@ -216,6 +213,7 @@ fn forward_closes_the_layer_buffer_and_passes_errors_up() {
         io.read(Handle(0), |_| ()).await
     };
 
+    let inner = pin!(inner);
     let mut buffer = ReadBuffer::new(4, 4);
     let layer = relay!(Closing, Io::<Outer>::new(), inner, &mut buffer);
     let coroutine = pin!(layer);
@@ -256,6 +254,7 @@ fn forward_passes_time_down() {
         io.now().await
     };
 
+    let inner = pin!(inner);
     let mut buffer = ReadBuffer::new(4, 4);
     let layer = relay!(Clock, Io::<Clock>::new(), inner, &mut buffer);
     let coroutine = pin!(layer);
@@ -300,6 +299,7 @@ fn a_layer_answers_its_inner_peeks() {
         (first, second)
     };
 
+    let inner = pin!(inner);
     let mut buffer = ReadBuffer::new(8, 8);
     let layer = relay!(Inner, Io::<Outer>::new(), inner, &mut buffer);
     let coroutine = pin!(layer);
@@ -339,8 +339,10 @@ fn layers_in_turn_keep_the_unread_bytes_of_their_stream() {
 
     let session = async {
         let io = Io::<Outer>::new();
-        let (first, _) = relay!(Inner, io, line(Io::new()), &mut buffer).await;
-        let (second, empty) = relay!(Inner, io, line(Io::new()), &mut buffer).await;
+        let inner = pin!(line(Io::new()));
+        let (first, _) = relay!(Inner, io, inner, &mut buffer).await;
+        let inner = pin!(line(Io::new()));
+        let (second, empty) = relay!(Inner, io, inner, &mut buffer).await;
         (first, second, empty)
     };
 

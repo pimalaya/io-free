@@ -10,7 +10,7 @@ use std::{
     any::Any,
     future::{Future, poll_fn},
     panic::{self, AssertUnwindSafe},
-    pin::pin,
+    pin::{Pin, pin},
     task::{Context, Poll, Waker},
     thread,
 };
@@ -271,14 +271,13 @@ where
     }
 }
 
-/// A layer passing every request down untouched, over a buffer lent for
-/// the stream's life.
-async fn relay<V, F>(io: Io<V>, inner: F, buffer: &mut ReadBuffer) -> F::Output
+/// A layer passing every request down untouched, its inner coroutine
+/// pinned by the caller, over a buffer lent for the stream's life.
+async fn relay<V, F>(io: Io<V>, inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output
 where
     V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
     F: Future,
 {
-    let inner = pin!(inner);
     let mut pump = Pump::<App, _, _>::new(inner, buffer);
 
     while let Some((ask, answer)) = pump.resume() {
@@ -324,9 +323,38 @@ fn coroutine_direct() {
 /// The same coroutine through a layer forwarding everything.
 #[test]
 fn coroutine_through_a_layer() {
-    let inner = ping(Io::<App>::new());
+    let inner = pin!(ping(Io::<App>::new()));
     let mut buffer = ReadBuffer::new(2, 1024);
     assert_eq!(echo(relay(Io::<Wire>::new(), inner, &mut buffer)), "ping");
+}
+
+/// [`ping`] holding 4 KiB across its requests.
+async fn ping_heavy<V>(io: Io<V>) -> String
+where
+    V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
+{
+    let block = [b'!'; 4096];
+    let line = ping(io).await;
+    line + str::from_utf8(&block[..1]).unwrap()
+}
+
+/// A layer costs its own pump and forward, not a copy of its inner
+/// coroutine: two layers over 4 KiB stay well under 4 KiB each.
+#[test]
+fn layers_do_not_copy_their_inner_coroutine() {
+    let mut below = ReadBuffer::new(2, 1024);
+    let mut above = ReadBuffer::new(2, 1024);
+    let inner = pin!(ping_heavy(Io::<App>::new()));
+    let heavy = std::mem::size_of_val(&*inner);
+    let one = pin!(relay(Io::<App>::new(), inner, &mut above));
+    let one_size = std::mem::size_of_val(&*one);
+    let two = relay(Io::<Wire>::new(), one, &mut below);
+    let two_size = std::mem::size_of_val(&two);
+
+    assert!(heavy > 4096);
+    assert!(one_size < 1024, "one layer: {one_size} bytes");
+    assert!(two_size < 1024, "two layers: {two_size} bytes");
+    assert_eq!(echo(two), "ping!");
 }
 
 /// A panic inside the poll leaves no slot behind: the next pump works.

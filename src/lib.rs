@@ -68,6 +68,34 @@
 //! already unread below before reading, and a TLS upgrade is refused while
 //! any byte is unread, at every level.
 //!
+//! A layer takes its inner coroutine pinned by its caller and hands it to its
+//! pump as is, over a buffer the caller lends:
+//!
+//! ```rust,ignore
+//! async fn layer<F: Future>(
+//!     io: Io<Outer>,
+//!     inner: Pin<&mut F>,
+//!     buffer: &mut ReadBuffer,
+//! ) -> F::Output {
+//!     let mut pump = Pump::<Inner, _, _>::new(inner, buffer);
+//!
+//!     while let Some((ask, answer)) = pump.resume() {
+//!         ask.forward(io, answer).await;
+//!     }
+//!
+//!     pump.output()
+//! }
+//!
+//! let mut buffer = ReadBuffer::new(8, 64);
+//! let inner = pin!(session(Io::<Inner>::new()));
+//! let coroutine = layer(Io::<Outer>::new(), inner, &mut buffer);
+//! ```
+//!
+//! A layer taking `inner: F` by value holds it twice, as its argument and as
+//! the local it pins (rustc gives the two no shared slot), so each level
+//! doubles the future below it. A caller needing an owned future, such as a
+//! spawned task, pins the inner coroutine inside its own `async` block.
+//!
 //! A forwarded read moves the bytes it takes below up into the layer's
 //! buffer, so that buffer holds the stream's unread bytes: like the host's,
 //! it lives as long as the stream, lent to each pump with `&mut`. A buffer

@@ -43,3 +43,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A forward is one async method that may ask several requests below. A forwarded read takes the bytes already unread below before asking the host for more, and copies as many as the layer's buffer grows to hold; a forwarded TLS upgrade is refused while bytes wait below. `forward` takes the answer of any vocabulary yielding its requests, so a group's sum forwards from a vocabulary embedding it, and `Relay` lets a layer forwarding everything be written once for any vocabulary. `forward::owned` is the whole forward of a request whose reply owns its data.
 
   `forward` cannot fail: errors from below go up as they are, and a full layer buffer fails the inner read. A forwarded read moves the bytes it takes below into the layer's buffer, which therefore lives as long as the stream, lent to each of the layer's pumps.
+
+  A layer takes its inner coroutine pinned by its caller (`Pin<&mut F>`): taken by value, it is stored twice and each level doubles the future below.
