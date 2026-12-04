@@ -105,6 +105,11 @@ impl<V: Vocab> Io<V> {
     /// a peer having nothing more to send is never waited on. With none, the
     /// first request is the read itself, so `then` first sees what it brought.
     /// Fails with [`NetError::Eof`] when the stream ends first.
+    ///
+    /// `then` sees the whole view again after every read, not only the new
+    /// bytes. Work over the view (a scan for a message's end, a trace)
+    /// resumes from an offset `then` keeps: redone from the start, it costs
+    /// n²/k for a message of n bytes arriving k at a time.
     pub async fn read_until<F, T>(self, handle: Handle, mut then: F) -> Result<T, NetError>
     where
         V: Yields<NetRead>,
