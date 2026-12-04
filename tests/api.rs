@@ -452,24 +452,37 @@ fn other_errors_display_without_source() {
     assert!(eof.source().is_none());
 }
 
-/// A failed chunk stops the write: the next is never asked.
+/// A failed chunk stops the write, whichever it is, a full one or the last
+/// short one: its error is the write's, the next chunk is never asked.
 #[test]
 fn a_failed_write_stops_at_its_chunk() {
     use pimalaya_coroutine::io::WRITE_CHUNK;
 
-    let message = vec![b'x'; 2 * WRITE_CHUNK];
+    let message = vec![b'x'; 2 * WRITE_CHUNK + 10];
     let pieces: [&[u8]; 1] = [&message];
-    let coroutine = pin!(Io::<App>::new().write(Handle(0), &pieces));
-    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
-    let mut writes = 0;
+    let sizes = [WRITE_CHUNK, WRITE_CHUNK, 10];
 
-    while let Some((AppYield::Write(_), answer)) = pump.resume() {
-        writes += 1;
-        answer.fail::<NetWrite>(NetError::Interrupted);
+    for failing in 0..sizes.len() {
+        let coroutine = pin!(Io::<App>::new().write(Handle(0), &pieces));
+        let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+        let mut asked = Vec::new();
+
+        while let Some((ask, answer)) = pump.resume() {
+            let AppYield::Write((_, chunk)) = ask else {
+                panic!("expected a write");
+            };
+            asked.push(chunk.len());
+
+            if asked.len() == failing + 1 {
+                answer.fail::<NetWrite>(NetError::Interrupted);
+            } else {
+                answer.reply(AppReply::Write(Ok(())));
+            }
+        }
+
+        assert_eq!(asked, sizes[..=failing]);
+        assert!(matches!(pump.output(), Err(NetError::Interrupted)));
     }
-
-    assert_eq!(writes, 1);
-    assert!(matches!(pump.output(), Err(NetError::Interrupted)));
 }
 
 #[test]

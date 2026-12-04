@@ -147,6 +147,44 @@ fn two_requests_in_flight() {
     while pump.resume().is_some() {}
 }
 
+/// A peek polled while a read waits in the slot: the read must not be
+/// overwritten and lost while its closure still waits for its reply.
+#[test]
+#[should_panic(expected = "two requests in flight")]
+fn peek_behind_a_request_in_flight() {
+    let io = Io::<App>::new();
+    let mut read = pin!(io.read(Handle(0), |_| ()));
+    let mut peek = pin!(io.peek(Handle(0), |_| ()));
+
+    let coroutine = pin!(poll_fn(|cx| {
+        let _ = read.as_mut().poll(cx);
+        let _ = peek.as_mut().poll(cx);
+        Poll::<()>::Pending
+    }));
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    while pump.resume().is_some() {}
+}
+
+/// The same with the peek-or-read of `read_until`: the read waiting in the
+/// slot must not be overwritten by the peek's fallback read.
+#[test]
+#[should_panic(expected = "two requests in flight")]
+fn peek_or_read_behind_a_request_in_flight() {
+    let io = Io::<App>::new();
+    let mut read = pin!(io.read(Handle(0), |_| ()));
+    let mut until = pin!(io.read_until(Handle(0), |_| Some(())));
+
+    let coroutine = pin!(poll_fn(|cx| {
+        let _ = read.as_mut().poll(cx);
+        let _ = until.as_mut().poll(cx);
+        Poll::<()>::Pending
+    }));
+
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
+    while pump.resume().is_some() {}
+}
+
 /// The host drops the pump and the coroutine while a write borrowing the
 /// coroutine's data is in flight: nothing dangles.
 #[test]
