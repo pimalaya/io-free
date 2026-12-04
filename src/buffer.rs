@@ -17,7 +17,7 @@ pub struct ReadBufferFull(
 
 impl fmt::Display for ReadBufferFull {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "read buffer full at {} bytes", self.0)
+        write!(f, "Read buffer full at {} bytes", self.0)
     }
 }
 

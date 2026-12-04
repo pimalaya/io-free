@@ -373,7 +373,7 @@ fn a_failed_read_keeps_the_host_error_whole() {
     assert!(pump.resume().is_none());
 
     let err = pump.output().unwrap_err();
-    assert_eq!(err.to_string(), "network request failed");
+    assert_eq!(err.to_string(), "Network request failed");
 
     let source = err.clone().source().map(ToString::to_string);
     assert_eq!(source.as_deref(), Some("peer reset"));
@@ -414,7 +414,7 @@ fn an_interrupted_read_consumes_nothing() {
     let (interrupted, data) = pump.output();
     let err = interrupted.unwrap_err();
     assert!(matches!(err, NetError::Interrupted));
-    assert_eq!(err.to_string(), "network request interrupted by the host");
+    assert_eq!(err.to_string(), "Network request interrupted by the host");
     assert!(err.source().is_none());
     assert_eq!(data, b"abc");
 }
@@ -438,20 +438,20 @@ fn a_full_buffer_fails_the_read() {
 
     let err = pump.output().unwrap_err();
     assert!(matches!(err, NetError::BufferFull(ReadBufferFull(2))));
-    assert_eq!(err.to_string(), "network read buffer full");
+    assert_eq!(err.to_string(), "Network read buffer full");
 
     let source = err.source().map(ToString::to_string);
-    assert_eq!(source.as_deref(), Some("read buffer full at 2 bytes"));
+    assert_eq!(source.as_deref(), Some("Read buffer full at 2 bytes"));
 }
 
 #[test]
 fn other_errors_display_without_source() {
     let timed_out = NetError::TimedOut;
-    assert_eq!(timed_out.to_string(), "network request timed out");
+    assert_eq!(timed_out.to_string(), "Network request timed out");
     assert!(timed_out.source().is_none());
 
     let eof = NetError::Eof;
-    assert_eq!(eof.to_string(), "stream ended before the read completed");
+    assert_eq!(eof.to_string(), "Stream ended before the read completed");
     assert!(eof.source().is_none());
 }
 
@@ -518,7 +518,7 @@ fn a_refused_connect_and_an_interrupted_sleep_reach_the_coroutine() {
     assert!(matches!(close, Err(NetError::TimedOut)));
 
     let err = sleep.unwrap_err();
-    assert_eq!(err.to_string(), "sleep interrupted by the host");
+    assert_eq!(err.to_string(), "Sleep interrupted by the host");
 }
 
 /// The coroutine completes while its request is still in flight.

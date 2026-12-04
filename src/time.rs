@@ -13,7 +13,7 @@ pub struct TimeInterrupted;
 
 impl fmt::Display for TimeInterrupted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("sleep interrupted by the host")
+        f.write_str("Sleep interrupted by the host")
     }
 }
 

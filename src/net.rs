@@ -51,11 +51,11 @@ impl NetError {
 impl fmt::Display for NetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TimedOut => f.write_str("network request timed out"),
-            Self::Interrupted => f.write_str("network request interrupted by the host"),
-            Self::BufferFull(_) => f.write_str("network read buffer full"),
-            Self::Eof => f.write_str("stream ended before the read completed"),
-            Self::Failed(_) => f.write_str("network request failed"),
+            Self::TimedOut => f.write_str("Network request timed out"),
+            Self::Interrupted => f.write_str("Network request interrupted by the host"),
+            Self::BufferFull(_) => f.write_str("Network read buffer full"),
+            Self::Eof => f.write_str("Stream ended before the read completed"),
+            Self::Failed(_) => f.write_str("Network request failed"),
         }
     }
 }
