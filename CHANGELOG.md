@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Io::write` copies its pieces into chunks of at most that size, each allocated once at its final size.
 
 - Added `Io::write_owned`, which hands a buffer of at most `WRITE_CHUNK` bytes to the host as is, without the copy `Io::write` makes.
+
+  A command built in a `Vec` reaches the host without a second allocation and a second copy, credentials included.
+
 - Added the `ProcessExec` request.
 - Added the `Io` vocabulary token.
 - Added the `Driver`.
