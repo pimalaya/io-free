@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `TlsUpgradeUnread`: `Io::tls_upgrade` refuses an upgrade while the stream holds unread bytes, before the host sees it, so plaintext sent before the upgrade is never read as if it came over TLS (the CVE-2011-0411 class).
 - Added the time requests (`TimeNow`, `TimeSleep`), so coroutines need no clock of their own.
 - Added `WRITE_CHUNK`, the most bytes one write request carries.
+
+  `Io::write` copies its pieces into chunks of at most that size, each allocated once at its final size.
+
+- Added `Io::write_owned`, which hands a buffer of at most `WRITE_CHUNK` bytes to the host as is, without the copy `Io::write` makes.
 - Added the `ProcessExec` request.
 - Added the `Io` vocabulary token.
 - Added the `Driver`.

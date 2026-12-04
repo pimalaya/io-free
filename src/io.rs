@@ -146,14 +146,15 @@ impl<V: Vocab> Io<V> {
 
     /// Writes every piece, in order, copied in chunks of [`WRITE_CHUNK`].
     ///
-    /// Nothing is asked when the pieces hold no byte. Stops at the first
-    /// failed chunk.
+    /// Each chunk is allocated once, at its final size, after the previous
+    /// one was answered. Nothing is asked when the pieces hold no byte.
+    /// Stops at the first failed chunk.
     pub async fn write(self, handle: Handle, pieces: &[&[u8]]) -> Result<(), NetError>
     where
         V: Yields<NetWrite>,
     {
-        let total: usize = pieces.iter().map(|piece| piece.len()).sum();
-        let mut chunk = Vec::with_capacity(total.min(WRITE_CHUNK));
+        let mut left: usize = pieces.iter().map(|piece| piece.len()).sum();
+        let mut chunk = Vec::with_capacity(left.min(WRITE_CHUNK));
 
         for piece in pieces {
             let mut piece = *piece;
@@ -167,6 +168,8 @@ impl<V: Vocab> Io<V> {
                 if chunk.len() == WRITE_CHUNK {
                     let full = mem::take(&mut chunk);
                     self.ask::<NetWrite, _, _>((handle, full), |r| r).await?;
+                    left -= WRITE_CHUNK;
+                    chunk.reserve_exact(left.min(WRITE_CHUNK));
                 }
             }
         }
@@ -176,6 +179,28 @@ impl<V: Vocab> Io<V> {
         }
 
         Ok(())
+    }
+
+    /// Writes `bytes`, handed to the host as they are when they fit one
+    /// chunk.
+    ///
+    /// For bytes already in a buffer of their own, such as a command built
+    /// in a `Vec`: it saves the copy [`Self::write`] makes. Past
+    /// [`WRITE_CHUNK`] bytes they are copied in chunks, as by
+    /// [`Self::write`]. Nothing is asked when empty.
+    pub async fn write_owned(self, handle: Handle, bytes: Vec<u8>) -> Result<(), NetError>
+    where
+        V: Yields<NetWrite>,
+    {
+        if bytes.len() > WRITE_CHUNK {
+            return self.write(handle, &[&bytes]).await;
+        }
+
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        self.ask::<NetWrite, _, _>((handle, bytes), |r| r).await
     }
 
     /// Opens a stream.
