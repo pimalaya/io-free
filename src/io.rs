@@ -7,7 +7,7 @@ use core::{future::Future, marker::PhantomData, mem, time::Duration};
 use alloc::vec::Vec;
 
 use crate::{
-    driver::{Ask, Peek},
+    driver::{Ask, Peek, PeekOrRead},
     net::{
         Handle, NetClose, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite,
         ReadView, TlsUpgradeUnread,
@@ -102,8 +102,9 @@ impl<V: Vocab> Io<V> {
     /// time.
     ///
     /// The bytes an earlier read left unread come first, without a read:
-    /// a peer having nothing more to send is never waited on. Fails with
-    /// [`NetError::Eof`] when the stream ends first.
+    /// a peer having nothing more to send is never waited on. With none, the
+    /// first request is the read itself, so `then` first sees what it brought.
+    /// Fails with [`NetError::Eof`] when the stream ends first.
     pub async fn read_until<F, T>(self, handle: Handle, mut then: F) -> Result<T, NetError>
     where
         V: Yields<NetRead>,
@@ -119,7 +120,7 @@ impl<V: Vocab> Io<V> {
             }
         };
 
-        if let Some(done) = self.peek(handle, &mut done).await {
+        if let Some(done) = PeekOrRead::<V, _>::new(handle, &mut done).await? {
             return done;
         }
 

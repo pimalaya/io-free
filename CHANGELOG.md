@@ -23,7 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Every network reply is a `Result`: the host answers a failure, a timeout or an interruption to the coroutine with `Answer::fail` instead of dropping it, and its own error travels whole as the error's source. An interruption stops the coroutine at once; whether its stream stays usable is the protocol's to say.
 
 - Added `Io::read_timeout`, a read with a timeout, and `Io::read_until`, which reads until a closure completes and fails at the end of the stream.
-- Added `Io::peek`, which lends the unread bytes of a stream without reading any; the pump answers it, unseen by the host, and `Io::read_until` peeks first.
+- Added `Io::peek`, which lends the unread bytes of a stream without reading any; the pump answers it, unseen by the host.
+
+  `Io::read_until` peeks or reads in one request (`CoroutineState::PeekingOr`): the pump lends the unread bytes when there are some or the stream ended, and hands the read to the host otherwise, so an empty buffer costs no extra resume.
+
 - Added `TlsUpgradeUnread`: `Io::tls_upgrade` refuses an upgrade while the stream holds unread bytes, before the host sees it, so plaintext sent before the upgrade is never read as if it came over TLS (the CVE-2011-0411 class).
 - Added the time requests (`TimeNow`, `TimeSleep`), so coroutines need no clock of their own.
 - Added `WRITE_CHUNK`, the most bytes one write request carries.

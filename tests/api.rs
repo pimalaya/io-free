@@ -2,6 +2,7 @@
 //! of host buffers, lent or owned, and the pump's answering paths.
 
 use std::{
+    cell::Cell,
     error::Error,
     future::{Future, poll_fn},
     io,
@@ -627,4 +628,24 @@ fn read_until_on_an_ended_stream_fails_without_a_read() {
 
     assert!(matches!(out, Err(NetError::Eof)));
     assert!(asked.is_empty(), "asked {asked:?}");
+}
+
+/// With nothing unread, `read_until` hands its read to the host at the first
+/// resume: the coroutine is polled once per request, never once more to look
+/// at an empty buffer.
+#[test]
+fn read_until_on_an_empty_buffer_reads_at_once() {
+    let polls = Cell::new(0);
+    let mut until =
+        pin!(Io::<App>::new().read_until(Handle(0), |view| { view.data().first().copied() }));
+    let coroutine = poll_fn(|cx| {
+        polls.set(polls.get() + 1);
+        until.as_mut().poll(cx)
+    });
+
+    let (out, asked) = host(coroutine, ReadBuffer::new(8, 64), b"x");
+
+    assert_eq!(out.unwrap(), b'x');
+    assert_eq!(asked, ["read 0"]);
+    assert_eq!(polls.get(), 2);
 }

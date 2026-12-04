@@ -60,7 +60,8 @@ where
     /// with its [`Answer`]; `None` once completed.
     ///
     /// Peeks never reach the host: the pump lends its own buffer and
-    /// resumes.
+    /// resumes. A peek falling back on a read reaches it as that read, only
+    /// when nothing is unread and the stream did not end.
     pub fn resume(&mut self) -> Option<(V::Yield, Answer<'_, V, B>)> {
         let Self {
             driver,
@@ -87,6 +88,15 @@ where
 
             match state {
                 CoroutineState::Peeking(handle) => *pending = Pending::Peek(handle),
+                CoroutineState::PeekingOr(handle, read) => {
+                    let view = buffers.view(handle);
+
+                    if view.data().is_empty() && !view.eof() {
+                        return Some((read(handle), Answer { buffers, pending }));
+                    }
+
+                    *pending = Pending::Peek(handle);
+                }
                 CoroutineState::Yielded(ask) => return Some((ask, Answer { buffers, pending })),
                 CoroutineState::Complete(done) => {
                     *output = Some(done);

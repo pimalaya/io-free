@@ -585,3 +585,45 @@ fn slot_written_while_another_thread_reads_its_header() {
         panic!("expected the driver's read");
     };
 }
+
+/// A reply of another request handed where `read_until` peeks or reads.
+#[test]
+#[should_panic(expected = "reply of another kind")]
+fn reply_of_another_kind_handed_to_a_peek_or_read() {
+    let mut until = pin!(Io::<App>::new().read_until(Handle(0), |_| None::<()>));
+    let mut driver = Driver::<App, _>::new(until.as_mut());
+
+    let CoroutineState::PeekingOr(Handle(0), read) = driver.resume(None) else {
+        panic!("expected a peek or read");
+    };
+
+    assert!(matches!(read(Handle(0)), AppYield::Read((Handle(0), None))));
+    driver.resume(Some(AppReply::Write(Ok(()))));
+}
+
+/// A peek or read answers to a view lent and to a read replied alike: a
+/// driver may lend an empty view instead of reading.
+#[test]
+fn a_peek_or_read_takes_a_view_or_a_read() {
+    let mut buffer = ReadBuffer::new(4, 4);
+    let mut until = pin!(Io::<App>::new().read_until(Handle(0), |mut view| {
+        let byte = view.data().first().copied();
+        view.consume(1);
+        byte
+    }));
+    let mut driver = Driver::<App, _>::new(until.as_mut());
+
+    assert!(matches!(driver.resume(None), CoroutineState::PeekingOr(..)));
+    let CoroutineState::Yielded(AppYield::Read(_)) = driver.lend(buffer.view(Handle(0))) else {
+        panic!("expected a read");
+    };
+
+    buffer.spare(Handle(0)).unwrap()[0] = b'x';
+    buffer.filled(Handle(0), 1);
+    let reply = AppReply::Read(Ok(buffer.view(Handle(0))));
+    let CoroutineState::Complete(Ok(byte)) = driver.resume(Some(reply)) else {
+        panic!("expected the byte");
+    };
+
+    assert_eq!(byte, b'x');
+}

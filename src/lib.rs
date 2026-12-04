@@ -45,7 +45,9 @@
 //! seen by the coroutine inside one closure, and the host owns every buffer
 //! ([`buffer`]), growing up to a limit it sets. A coroutine looks at the bytes
 //! it already holds with [`Io::peek`](io::Io::peek), which the pump answers
-//! itself, unseen by the host.
+//! itself, unseen by the host. [`Io::read_until`](io::Io::read_until) folds
+//! that peek into its first read: the host sees the read only when nothing
+//! is unread.
 //!
 //! ## Failures and time
 //!

@@ -14,7 +14,7 @@ use core::{
 };
 
 use crate::{
-    net::{Handle, ReadView},
+    net::{Handle, NetError, NetRead, ReadView},
     vocab::{Request, Vocab, Yields},
 };
 
@@ -26,6 +26,14 @@ pub enum CoroutineState<Y, R> {
     /// The coroutine peeks at the unread bytes of a stream: the caller
     /// lends them with [`Driver::lend`], reading none.
     Peeking(Handle),
+    /// The coroutine peeks at the unread bytes of a stream, or reads it
+    /// when there are none: the caller lends them with [`Driver::lend`] when
+    /// some are unread or the stream ended, else answers with
+    /// [`Driver::resume`] the read the function builds from the handle.
+    ///
+    /// The read is built only when needed, so that this state stays as
+    /// small as the others.
+    PeekingOr(Handle, fn(Handle) -> Y),
     /// Terminal yield; by convention `R = Result<Output, Error>`.
     Complete(R),
 }
@@ -35,6 +43,7 @@ enum SlotState<V: Vocab> {
     Asked(V::Yield),
     Answered(V::Reply<'static>),
     Peeked(Handle),
+    PeekedOr(Handle, fn(Handle) -> V::Yield),
     Lent(ReadView<'static>),
 }
 
@@ -220,6 +229,67 @@ where
     }
 }
 
+/// The leaf future of a peek at a stream's unread bytes, or of a read when
+/// there are none.
+///
+/// Its first poll asks to peek or read, its second hands `then` the view the
+/// pump lent or the reply of the read the host answered, whichever came.
+pub struct PeekOrRead<V: Vocab, F> {
+    handle: Option<Handle>,
+    then: Option<F>,
+    vocab: PhantomData<fn() -> V>,
+}
+
+impl<V: Vocab, F> PeekOrRead<V, F> {
+    /// Prepares the peek and its read, with no timeout, for `Io` only.
+    #[doc(hidden)]
+    pub fn new(handle: Handle, then: F) -> Self {
+        Self {
+            handle: Some(handle),
+            then: Some(then),
+            vocab: PhantomData,
+        }
+    }
+}
+
+/// Nothing is pinned: the closure moves out, never polled in place.
+impl<V: Vocab, F> Unpin for PeekOrRead<V, F> {}
+
+/// The read a [`PeekOrRead`] falls back on, built only when it does.
+fn read_of<V: Yields<NetRead>>(handle: Handle) -> V::Yield {
+    V::wrap((handle, None))
+}
+
+impl<V, F, T> Future for PeekOrRead<V, F>
+where
+    V: Yields<NetRead>,
+    F: for<'r> FnOnce(ReadView<'r>) -> T,
+{
+    type Output = Result<T, NetError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = Pin::get_mut(self);
+        let state = slot_of::<V>(cx);
+
+        if let Some(handle) = this.handle.take() {
+            assert!(matches!(state, SlotState::Empty), "two requests in flight");
+            *state = SlotState::PeekedOr(handle, read_of::<V>);
+            return Poll::Pending;
+        }
+
+        let view = match mem::replace(state, SlotState::Empty) {
+            SlotState::Lent(view) => Ok(view),
+            SlotState::Answered(reply) => {
+                <V as Yields<NetRead>>::unwrap(reply).expect("reply of another kind")
+            }
+            _ => panic!("resumed without a reply"),
+        };
+
+        let then = this.then.take().expect("polled after completion");
+        Poll::Ready(view.map(then))
+    }
+}
+
 /// Any future over a vocabulary, seen as a classic coroutine.
 ///
 /// The caller pins the future (`core::pin::pin!`), so nothing is allocated.
@@ -284,11 +354,17 @@ impl<'f, V: Vocab, F: Future> Driver<'f, V, F> {
             (Poll::Ready(output), SlotState::Empty) => CoroutineState::Complete(output),
             (Poll::Pending, SlotState::Asked(ask)) => CoroutineState::Yielded(ask),
             (Poll::Pending, SlotState::Peeked(handle)) => CoroutineState::Peeking(handle),
+            (Poll::Pending, SlotState::PeekedOr(handle, read)) => {
+                CoroutineState::PeekingOr(handle, read)
+            }
             (Poll::Pending, SlotState::Empty) => {
                 panic!("pending without a request: a foreign future")
             }
             (_, SlotState::Answered(_) | SlotState::Lent(_)) => panic!("a reply was never read"),
-            (Poll::Ready(_), SlotState::Asked(_) | SlotState::Peeked(_)) => {
+            (
+                Poll::Ready(_),
+                SlotState::Asked(_) | SlotState::Peeked(_) | SlotState::PeekedOr(..),
+            ) => {
                 panic!("completed with a request in flight")
             }
         }
