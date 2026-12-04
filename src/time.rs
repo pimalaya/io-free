@@ -2,17 +2,22 @@
 //!
 //! The host's clock, so coroutines need none of their own.
 
-use core::time::Duration;
-
-use thiserror::Error;
+use core::{error::Error, fmt, time::Duration};
 
 use crate::vocab::{Request, Yields};
 
 /// The host interrupted a sleep (a cancellation, a shutdown): the coroutine
 /// stops at once.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-#[error("sleep interrupted by the host")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimeInterrupted;
+
+impl fmt::Display for TimeInterrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("sleep interrupted by the host")
+    }
+}
+
+impl Error for TimeInterrupted {}
 
 /// Reads the host's monotonic clock: the time since an origin of its own.
 ///

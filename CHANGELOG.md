@@ -57,3 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `forward` cannot fail: errors from below go up as they are, and a full layer buffer fails the inner read. A forwarded read moves the bytes it takes below into the layer's buffer, which therefore lives as long as the stream, lent to each of the layer's pumps.
 
   A layer takes its inner coroutine pinned by its caller (`Pin<&mut F>`): taken by value, it is stored twice and each level doubles the future below.
+
+### Changed
+
+- Errors are written by hand, with their own `Display` and `Error` impls: the crate no longer depends on thiserror, and has no dependency left.
+
+  Each message describes its own level only, never the message of the error it wraps, which `source()` returns: walk `source()` to print the whole chain.

@@ -2,21 +2,26 @@
 //!
 //! The host's read buffers, lent to coroutines through views.
 
-use core::mem;
+use core::{error::Error, fmt, mem};
 
 use alloc::{vec, vec::Vec};
-
-use thiserror::Error;
 
 use crate::net::{Handle, ReadView};
 
 /// The peer sent more unconsumed bytes than the host lets one stream hold.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-#[error("read buffer full at {0} bytes")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReadBufferFull(
     /// The buffer's limit, in bytes.
     pub usize,
 );
+
+impl fmt::Display for ReadBufferFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "read buffer full at {} bytes", self.0)
+    }
+}
+
+impl Error for ReadBufferFull {}
 
 /// The host's read buffers, one per stream, lent through [`ReadView`].
 pub trait HostBuffers {
