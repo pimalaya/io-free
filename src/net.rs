@@ -6,6 +6,8 @@ use core::{error::Error, fmt, time::Duration};
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 
+use thiserror::Error;
+
 use crate::{
     buffer::ReadBufferFull,
     vocab,
@@ -75,6 +77,19 @@ impl From<ReadBufferFull> for NetError {
         Self::BufferFull(err)
     }
 }
+
+/// A TLS upgrade asked while the stream still held unread bytes.
+///
+/// They came before the upgrade, in plaintext: read after it, they would
+/// pass for bytes sent over TLS (the CVE-2011-0411 class).
+/// [`Io::tls_upgrade`](crate::io::Io::tls_upgrade) refuses with it as
+/// [`NetError::Failed`]'s source, before the host sees the upgrade.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("TLS upgrade refused: {0} plaintext bytes unread")]
+pub struct TlsUpgradeUnread(
+    /// How many bytes were unread.
+    pub usize,
+);
 
 /// A network request, whose reply may be a [`NetError`].
 pub trait NetFallible: Request {

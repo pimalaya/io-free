@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added `Io::read_timeout`, a read with a timeout, and `Io::read_until`, which reads until a closure completes and fails at the end of the stream.
 - Added `Io::peek`, which lends the unread bytes of a stream without reading any; the pump answers it, unseen by the host, and `Io::read_until` peeks first.
+- Added `TlsUpgradeUnread`: `Io::tls_upgrade` refuses an upgrade while the stream holds unread bytes, before the host sees it, so plaintext sent before the upgrade is never read as if it came over TLS (the CVE-2011-0411 class).
 - Added the time requests (`TimeNow`, `TimeSleep`), so coroutines need no clock of their own.
 - Added `WRITE_CHUNK`, the most bytes one write request carries.
 - Added the `ProcessExec` request.
@@ -37,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Each grows up to a limit the host sets, then refuses with `ReadBufferFull`.
 
-- Added the `Forward` and `Forwards` traits and the generated `forward` method, for layers.
+- Added the `Forward`, `Forwards` and `Relay` traits, `forward::owned` and the generated `forward` method, for layers.
+
+  A forward is one async method that may ask several requests below. A forwarded read takes the bytes already unread below before asking the host for more, and copies as many as the layer's buffer grows to hold; a forwarded TLS upgrade is refused while bytes wait below. `forward` takes the answer of any vocabulary yielding its requests, so a group's sum forwards from a vocabulary embedding it, and `Relay` lets a layer forwarding everything be written once for any vocabulary. `forward::owned` is the whole forward of a request whose reply owns its data.
 
   `forward` cannot fail: errors from below go up as they are, and a full layer buffer fails the inner read.

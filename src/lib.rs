@@ -64,7 +64,9 @@
 //! requests, a cipher over the wire) without its host knowing.
 //!
 //! The requests a layer leaves alone go down through the `forward` method
-//! [`vocab!`] generates ([`forward`]).
+//! [`vocab!`] generates ([`forward`]). A forwarded read takes the bytes
+//! already unread below before reading, and a TLS upgrade is refused while
+//! any byte is unread, at every level.
 
 extern crate alloc;
 

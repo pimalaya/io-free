@@ -43,3 +43,17 @@ Bytes a coroutine did not consume SHALL stay in the buffer for the next coroutin
 - GIVEN a view holding two whole messages and the start of a third
 - WHEN the closure consumes the first message, then the second
 - THEN `data` starts at the second message, then at the third, and the host keeps the third for the next read
+
+### Requirement: No unread byte crosses a TLS upgrade
+
+`Io::tls_upgrade` SHALL refuse the upgrade with `NetError::Failed`, its source `TlsUpgradeUnread`, while the stream holds any unread byte, and the host SHALL NOT see it. Through a layer, each level SHALL check its own buffer.
+
+#### Scenario: Plaintext past the reply to STARTTLS
+- GIVEN a read bringing the reply to STARTTLS and bytes past it
+- WHEN the coroutine consumes the reply and asks the upgrade
+- THEN it gets the refusal and the host receives no upgrade
+
+#### Scenario: Plaintext left below a layer
+- GIVEN a layer whose buffer holds the reply only, the bytes past it waiting below
+- WHEN the inner coroutine, seeing no unread byte, asks the upgrade
+- THEN the layer refuses it and the host receives no upgrade

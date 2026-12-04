@@ -133,6 +133,15 @@ impl<V: Vocab, B: HostBuffers> Answer<'_, V, B> {
         *self.pending = Pending::Read(handle, read_reply::<V>);
     }
 
+    /// Answers `handle`'s read with the bytes its buffer already recorded,
+    /// for a forwarded read filling it in several steps.
+    pub(crate) fn read(self, handle: Handle)
+    where
+        V: Yields<NetRead>,
+    {
+        *self.pending = Pending::Read(handle, read_reply::<V>);
+    }
+
     /// Records the answer.
     pub fn reply(self, reply: V::Reply<'static>) {
         *self.pending = Pending::Reply(reply);

@@ -10,7 +10,7 @@ use crate::{
     driver::{Ask, Peek},
     net::{
         Handle, NetClose, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite,
-        ReadView,
+        ReadView, TlsUpgradeUnread,
     },
     process::{ProcessCommand, ProcessExec, ProcessOutput},
     time::{TimeInterrupted, TimeNow, TimeSleep},
@@ -190,11 +190,21 @@ impl<V: Vocab> Io<V> {
     }
 
     /// Upgrades an open stream to TLS.
-    pub fn tls_upgrade(self, handle: Handle) -> Ask<V, NetTlsUpgrade, AsIs<Result<(), NetError>>>
+    ///
+    /// Refused with [`TlsUpgradeUnread`] as [`NetError::Failed`]'s source
+    /// while the stream holds unread bytes, before the host sees it: they
+    /// came in plaintext and must never be read as if they came over TLS.
+    pub async fn tls_upgrade(self, handle: Handle) -> Result<(), NetError>
     where
         V: Yields<NetTlsUpgrade>,
     {
-        Ask::new(handle, |reply| reply)
+        let unread = self.peek(handle, |view| view.data().len()).await;
+
+        if unread > 0 {
+            return Err(NetError::failed(TlsUpgradeUnread(unread)));
+        }
+
+        self.ask::<NetTlsUpgrade, _, _>(handle, |reply| reply).await
     }
 
     /// Closes a stream.

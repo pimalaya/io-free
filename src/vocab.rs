@@ -42,7 +42,8 @@ pub trait Yields<Q: Request>: Vocab {
 /// A layer running others over this vocabulary in its own
 /// [`Pump`](crate::pump::Pump) answers the requests it handles (such as reads
 /// and writes, ciphered below) and passes the others down with the request
-/// sum's `forward` method, generated when no entry is a group.
+/// sum's `forward` method, generated when no entry is a group, along with
+/// [`Relay`](crate::forward::Relay) for a layer generic over the vocabulary.
 ///
 /// Entries take attributes, `#[cfg]` included; with every entry gated out, the
 /// vocabulary is empty, and so is the host's match.
@@ -141,6 +142,8 @@ macro_rules! vocab {
                     pub mod $yv {
                         pub trait Bound {}
                         impl<V> Bound for V {}
+                        pub trait Answers {}
+                        impl<W> Answers for W {}
                     }
                 )*
             }
@@ -149,7 +152,7 @@ macro_rules! vocab {
             use __fallback::*;
 
             $(
-                /// The bound of this entry, gated with it.
+                /// The bounds of this entry, gated with it.
                 ///
                 /// A `where` predicate takes no `#[cfg]`; the `__fallback`
                 /// module of the same name stands in when it is gated out.
@@ -163,6 +166,9 @@ macro_rules! vocab {
 
                     pub trait Bound: $crate::forward::Forwards<Q> {}
                     impl<V: $crate::forward::Forwards<Q>> Bound for V {}
+
+                    pub trait Answers: $crate::vocab::Yields<Q> {}
+                    impl<W: $crate::vocab::Yields<Q>> Answers for W {}
                 }
             )*
 
@@ -171,30 +177,46 @@ macro_rules! vocab {
                 /// Asks this request one level down, the reply to `answer`.
                 ///
                 /// For the requests a layer leaves alone. Callable when they
-                /// all implement [`Forward`](crate::forward::Forward) and `V`
-                /// yields them all. Errors from below go up as they are.
-                pub async fn forward<V, B>(
+                /// all implement [`Forward`](crate::forward::Forward) and both
+                /// `V` and `W`, the vocabulary of `answer`, yield them all: a
+                /// group's sum forwards from any vocabulary embedding it.
+                /// Errors from below go up as they are.
+                pub async fn forward<V, W, B>(
                     self,
-                    _: $crate::io::Io<V>,
-                    answer: $crate::pump::Answer<'_, $name, B>,
+                    io: $crate::io::Io<V>,
+                    answer: $crate::pump::Answer<'_, W, B>,
                 )
                 where
                     B: $crate::buffer::HostBuffers,
                     $(V: $yv::Bound,)*
+                    $(W: $yv::Answers,)*
                 {
+                    let _ = io;
+
                     match self {
                         $(
                             $(#[$ym])*
                             $y::$yv(ask) => {
-                                let key =
-                                    <V as $crate::forward::Forwards<$yv::Q>>::key(&ask);
-                                let pass = move |reply: <$yv::Q as $crate::vocab::Request>::Reply<'_>| {
-                                    <V as $crate::forward::Forwards<$yv::Q>>::pass(key, reply, answer)
-                                };
-                                $crate::driver::Ask::<V, $yv::Q, _>::new(ask, pass).await
+                                <V as $crate::forward::Forwards<$yv::Q>>::forward(io, ask, answer)
+                                    .await
                             }
                         )*
                     }
+                }
+            }
+
+            #[allow(private_bounds)]
+            impl<V> $crate::forward::Relay<V> for $name
+            where
+                V: $crate::vocab::Vocab,
+                $(V: $yv::Bound,)*
+            {
+                fn forward<B: $crate::buffer::HostBuffers>(
+                    ask: $y,
+                    io: $crate::io::Io<V>,
+                    answer: $crate::pump::Answer<'_, $name, B>,
+                ) -> impl ::core::future::Future<Output = ()> {
+                    ask.forward(io, answer)
                 }
             }
         };
