@@ -93,6 +93,32 @@ fn a_group_travels_in_one_variant() {
     assert_eq!(asked, ["connect", "close", "exec"]);
 }
 
+/// `take` picks a request out of the sum, through a group's variant too,
+/// and gives the sum back whole for any other request; a gated-in entry
+/// has it, a gated-out one has none to call.
+#[test]
+fn take_picks_plain_grouped_and_gated_entries() {
+    let exec = <Grouped as Yields<ProcessExec>>::wrap(ProcessCommand::default());
+    let exec = <Grouped as Yields<NetClose>>::take(exec).expect_err("an exec");
+    assert!(<Grouped as Yields<ProcessExec>>::take(exec).is_ok());
+
+    let close = <Grouped as Yields<NetClose>>::wrap(Handle(4));
+    let close = <Grouped as Yields<NetRead>>::take(close).expect_err("a close");
+    let close = <Grouped as Yields<ProcessExec>>::take(close).expect_err("a close");
+    assert_eq!(
+        <Grouped as Yields<NetClose>>::take(close).ok(),
+        Some(Handle(4))
+    );
+
+    let endpoint = NetEndpoint::Unix("x".into());
+    let connect = <Inner as Yields<NetConnect>>::wrap(endpoint.clone());
+    let connect = <Inner as Yields<NetRead>>::take(connect).expect_err("a connect");
+    assert_eq!(
+        <Inner as Yields<NetConnect>>::take(connect).ok(),
+        Some(endpoint)
+    );
+}
+
 /// Connects, writes, reads one byte.
 async fn exchange<V>(io: Io<V>) -> u8
 where

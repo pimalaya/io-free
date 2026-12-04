@@ -693,3 +693,212 @@ fn a_peek_or_read_takes_a_view_or_a_read() {
 
     assert_eq!(byte, b'x');
 }
+
+vocab! {
+    Push, PushYield, PushReply {
+        Read(NetRead),
+        Wait(io_free::datagram::NetWait),
+    }
+}
+
+/// A wait on handle 0, seeing the bytes of the wake.
+fn wait_on_zero() -> impl Future<Output = Result<Vec<u8>, NetError>> {
+    use io_free::datagram::{NetWaitFor, NetWoken};
+
+    Io::<Push>::new().wait(NetWaitFor::one(Handle(0), None), |wake| match wake.woken {
+        NetWoken::Bytes { view, .. } | NetWoken::Datagram { view, .. } => view.data().to_vec(),
+        _ => Vec::new(),
+    })
+}
+
+/// Fills handle 0 of `buffer` with `bytes`.
+fn stream(buffer: &mut ReadBuffer, bytes: &[u8]) {
+    buffer.spare(Handle(0)).unwrap()[..bytes.len()].copy_from_slice(bytes);
+    buffer.filled(Handle(0), bytes.len());
+}
+
+/// Unread bytes handed where the coroutine peeks.
+#[test]
+#[should_panic(expected = "reply of another kind")]
+fn unread_bytes_handed_to_a_peek() {
+    let mut buffer = ReadBuffer::new(4, 4);
+    let mut peek = pin!(Io::<Push>::new().peek(Handle(0), |_| ()));
+    let mut driver = Driver::<Push, _>::new(peek.as_mut());
+
+    assert!(matches!(driver.resume(None), CoroutineState::Peeking(_)));
+    driver.wake(Handle(0), buffer.view(Handle(0)));
+}
+
+/// A peek's view lent where the coroutine waits.
+#[test]
+#[should_panic(expected = "reply of another kind")]
+fn view_lent_to_a_wait() {
+    let mut buffer = ReadBuffer::new(4, 4);
+    let mut wait = pin!(wait_on_zero());
+    let mut driver = Driver::<Push, _>::new(wait.as_mut());
+
+    assert!(matches!(driver.resume(None), CoroutineState::Yielded(_)));
+    driver.lend(buffer.view(Handle(0)));
+}
+
+/// A wait resumed with nothing.
+#[test]
+#[should_panic(expected = "resumed without a reply")]
+fn wait_resumed_without_a_reply() {
+    let mut wait = pin!(wait_on_zero());
+    let mut driver = Driver::<Push, _>::new(wait.as_mut());
+
+    assert!(matches!(driver.resume(None), CoroutineState::Yielded(_)));
+    driver.resume(None);
+}
+
+/// Unread bytes handed to a coroutine that completes without reading them.
+#[test]
+#[should_panic(expected = "a reply was never read")]
+fn unread_bytes_never_read() {
+    let mut buffer = ReadBuffer::new(4, 4);
+    let mut wait = pin!(wait_on_zero());
+    let mut polls = 0;
+
+    let mut coroutine = pin!(poll_fn(|cx| {
+        polls += 1;
+        match polls {
+            1 => wait.as_mut().poll(cx).map(|_| ()),
+            _ => Poll::Ready(()),
+        }
+    }));
+
+    let mut driver = Driver::<Push, _>::new(coroutine.as_mut());
+    assert!(matches!(driver.resume(None), CoroutineState::Yielded(_)));
+    driver.wake(Handle(0), buffer.view(Handle(0)));
+}
+
+/// A wait asked as a plain request through `Io::ask` takes unread bytes
+/// as `Io::wait` does: the generic leaf builds the reply with the
+/// request's own `wake`.
+#[test]
+fn a_wait_asked_through_ask_takes_unread_bytes() {
+    use io_free::datagram::{NetWait, NetWaitFor, NetWoken};
+
+    let mut buffer = ReadBuffer::new(4, 4);
+    stream(&mut buffer, b"ab");
+    let wait = NetWaitFor::one(Handle(0), None);
+    let coroutine = pin!(Io::<Push>::new().ask::<NetWait, _, _>(wait, |reply| {
+        let wake = reply.unwrap();
+
+        match wake.woken {
+            NetWoken::Bytes { handle, mut view } => {
+                let bytes = view.data().to_vec();
+                view.consume(1);
+                (wake.now, handle, bytes)
+            }
+            _ => panic!("not bytes"),
+        }
+    }));
+    let mut pump = Pump::<Push, _, _>::new(coroutine, &mut buffer);
+    assert!(pump.resume().is_none(), "the wait reached the host");
+    assert_eq!(pump.output(), (None, Handle(0), b"ab".to_vec()));
+    drop(pump);
+    assert_eq!(buffer.view(Handle(0)).data(), b"b");
+}
+
+/// A request naming unread handles without building its reply from them.
+pub enum Unwakeable {}
+
+impl io_free::vocab::Request for Unwakeable {
+    type Ask = Handle;
+    type Reply<'a> = ();
+
+    fn unread_handles(handle: &Handle) -> &[Handle] {
+        core::slice::from_ref(handle)
+    }
+}
+
+vocab! {
+    Half, HalfYield, HalfReply {
+        Unwakeable(Unwakeable),
+    }
+}
+
+/// The default `wake` panics, for a request overriding `unread_handles`
+/// alone.
+#[test]
+#[should_panic(expected = "a request with unread handles must implement wake")]
+fn a_request_with_unread_handles_and_no_wake() {
+    let mut buffer = ReadBuffer::new(4, 4);
+    stream(&mut buffer, b"ab");
+    let coroutine = pin!(Io::<Half>::new().ask::<Unwakeable, _, _>(Handle(0), |()| ()));
+    let mut pump = Pump::<Half, _, _>::new(coroutine, &mut buffer);
+    while pump.resume().is_some() {}
+}
+
+/// Waits answered by the pump from unread bytes, then by the host, the
+/// bytes consumed a piece at a time across both, directly and through a
+/// layer forwarding waits.
+#[test]
+fn waits_answered_from_unread_bytes_and_by_the_host() {
+    use io_free::datagram::{NetWait, NetWaitFor, NetWoken};
+
+    async fn take_two() -> Vec<Vec<u8>> {
+        let mut seen = Vec::new();
+
+        for _ in 0..4 {
+            let wait = NetWaitFor::one(Handle(0), None);
+            let bytes = Io::<Push>::new().wait(wait, |wake| match wake.woken {
+                NetWoken::Bytes { mut view, .. } => {
+                    let bytes = view.data()[..2].to_vec();
+                    view.consume(2);
+                    bytes
+                }
+                _ => Vec::new(),
+            });
+
+            seen.push(bytes.await.unwrap());
+        }
+
+        seen
+    }
+
+    async fn layer<F: Future>(inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output {
+        let mut pump = Pump::<Push, _, _>::new(inner, buffer);
+
+        while let Some((ask, answer)) = pump.resume() {
+            ask.forward(Io::<Push>::new(), answer).await;
+        }
+
+        pump.output()
+    }
+
+    let expected = [b"ab", b"cd", b"ef", b"gh"].map(|bytes| bytes.to_vec());
+
+    for layered in [false, true] {
+        let mut below = ReadBuffer::new(4, 8);
+        let mut above = ReadBuffer::new(2, 2);
+        let mut hosted = 0;
+
+        let seen = {
+            let inner = pin!(take_two());
+            let mut outer = pin!(layer(inner, &mut above));
+            let mut direct = pin!(take_two());
+
+            let coroutine: Pin<&mut dyn Future<Output = Vec<Vec<u8>>>> = match layered {
+                true => outer.as_mut(),
+                false => direct.as_mut(),
+            };
+
+            let mut pump = Pump::<Push, _, _>::new(coroutine, &mut below);
+
+            while let Some((ask, mut answer)) = pump.resume() {
+                assert!(<Push as Yields<NetWait>>::take(ask).is_ok());
+                hosted += 1;
+                let bytes: &[u8] = [b"abcd", b"efgh"][hosted - 1];
+                answer.spare(Handle(0)).unwrap()[..4].copy_from_slice(bytes);
+                answer.streamed(Handle(0), 4, std::time::Duration::ZERO);
+            }
+
+            pump.output()
+        };
+
+        assert_eq!((seen, hosted), (expected.to_vec(), 2), "layered: {layered}");
+    }
+}

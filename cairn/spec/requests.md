@@ -63,3 +63,45 @@ A TLS upgrade SHALL ask the stream, the name the server's certificate must carry
 - GIVEN a host shared by coroutines of two protocols
 - WHEN each opens a TLS session
 - THEN each request carries its own ALPN protocols, and the host offers those of the session that asked
+
+### Requirement: Datagrams keep their boundaries
+
+A datagram socket SHALL be bound with `NetBind` and SHALL send with `NetSendTo`, whose reply hands the emptied buffer back so that sending at packet rate allocates nothing. The host SHALL send a datagram whole or fail. A datagram received SHALL reach the coroutine whole and alone, in one wake carrying its peer: what the coroutine leaves unconsumed SHALL be dropped once the wake returns, so the next wake starts on the next datagram. A layer SHALL move a datagram up whole, or drop it and fail the inner wait with `NetError::BufferFull` when its buffer cannot hold it, never cut it.
+
+#### Scenario: A datagram half read
+- GIVEN a coroutine consuming 2 bytes of a 4-byte datagram
+- WHEN the next datagram, of 2 bytes, comes
+- THEN the coroutine sees those 2 bytes only, and the buffer holds nothing once it returns
+
+#### Scenario: A datagram larger than a layer's buffer
+- GIVEN a layer whose buffer holds at most 4 bytes
+- WHEN a 9-byte datagram comes below, then a 4-byte one
+- THEN the inner wait fails with `BufferFull`, and the next wait sees the 4-byte datagram alone
+
+#### Scenario: A send buffer handed back
+- GIVEN a coroutine sending a datagram from a buffer of its own
+- WHEN the host answers the send
+- THEN the coroutine gets that buffer back, emptied, its capacity kept
+
+### Requirement: A wait is asked again after every wake
+
+`NetWait` SHALL end at the first of a datagram or a stream's bytes on one of its handles (at most `NET_WAIT_HANDLES`), its deadline, or a notification. The deadline SHALL be absolute, on the host's clock (`TimeNow`). Each wake the host answers SHALL carry the host's clock, so a coroutine keeps its timers as values, asks the wait again after each wake with its earliest deadline, and leaves nothing in flight to cancel. A wake the pump answers itself SHALL carry no clock (`None`), the host not having been asked. A `NetFilter` SHALL describe the datagrams a wait takes as plain data (a peer compared by address and port, a first-byte range, bytes at an offset), which a host or a layer applies without running the coroutine; bytes of a stream SHALL never be filtered.
+
+#### Scenario: A retransmission timer
+- GIVEN a coroutine waiting for a response until a deadline it computed from the last wake's clock
+- WHEN the deadline passes with nothing received
+- THEN the host answers `Deadline` with its clock, and the coroutine retransmits and waits again with its next deadline
+
+#### Scenario: A peer's flow label changing
+- GIVEN a wait filtering datagrams from an IPv6 peer
+- WHEN a datagram comes from that address and port with another flow label
+- THEN the filter takes it
+
+### Requirement: A notification is not an interruption
+
+`NetWoken::Notified` SHALL mean that the application has something for the coroutine, to ask with a request of its own: the coroutine SHALL go on. Only `NetError::Interrupted` SHALL stop a waiting coroutine.
+
+#### Scenario: A notification while waiting
+- GIVEN a coroutine waiting on its socket
+- WHEN the host answers the wait `Notified`
+- THEN the coroutine asks what it was notified of and waits again

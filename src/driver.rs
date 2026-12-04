@@ -22,6 +22,10 @@ use crate::{
 #[derive(Debug)]
 pub enum CoroutineState<Y, R> {
     /// Intermediate yield; the caller reacts and resumes.
+    ///
+    /// A request whose handles ([`Vocab::unread_handles`]) hold unread
+    /// bytes, such as a wait, the caller answers itself with
+    /// [`Driver::wake`], the first such handle in order.
     Yielded(Y),
     /// The coroutine peeks at the unread bytes of a stream: the caller
     /// lends them with [`Driver::lend`], reading none.
@@ -45,6 +49,7 @@ enum SlotState<V: Vocab> {
     Peeked(Handle),
     PeekedOr(Handle, fn(Handle) -> V::Yield),
     Lent(ReadView<'static>),
+    Unread(Handle, ReadView<'static>),
 }
 
 /// What `slot_of` checks before trusting a slot, the same whatever `V`.
@@ -122,6 +127,18 @@ fn slot_of<'c, V: Vocab>(cx: &'c mut Context<'_>) -> &'c mut SlotState<V> {
     unsafe { &mut (*data).state }
 }
 
+/// Puts a request in the empty slot; panics when one is in flight.
+///
+/// Assigned in the arm that found the slot empty, so the compiler drops
+/// nothing: overwriting a slot of unknown state would run the drop of
+/// every request kind at each request.
+fn put<V: Vocab>(slot: &mut SlotState<V>, state: SlotState<V>) {
+    match slot {
+        SlotState::Empty => *slot = state,
+        _ => panic!("two requests in flight"),
+    }
+}
+
 /// The leaf future of a yielded request.
 ///
 /// Its first poll yields the request, its second hands the reply to `then`.
@@ -159,20 +176,34 @@ where
         let state = slot_of::<V>(cx);
 
         if let Some(ask) = this.ask.take() {
-            assert!(matches!(state, SlotState::Empty), "two requests in flight");
-            *state = SlotState::Asked(<V as Yields<Q>>::wrap(ask));
+            put(state, SlotState::Asked(<V as Yields<Q>>::wrap(ask)));
             return Poll::Pending;
         }
 
         let reply = match mem::replace(state, SlotState::Empty) {
             SlotState::Answered(reply) => reply,
-            SlotState::Lent(_) => panic!("reply of another kind"),
-            _ => panic!("resumed without a reply"),
+            state => unanswered::<V, Q>(state),
         };
 
         let reply = <V as Yields<Q>>::unwrap(reply).expect("reply of another kind");
+
         let then = this.then.take().expect("polled after completion");
         Poll::Ready(then(reply))
+    }
+}
+
+/// The reply of a request the host did not answer: built from unread
+/// bytes the pump lent ([`Request::wake`]), else a misuse.
+///
+/// Out of line and cold, so that the leaf of every request keeps the code
+/// of a host's answer alone.
+#[cold]
+#[inline(never)]
+fn unanswered<V: Yields<Q>, Q: Request>(state: SlotState<V>) -> V::Reply<'static> {
+    match state {
+        SlotState::Unread(handle, view) => <V as Yields<Q>>::reply(Q::wake(handle, view)),
+        SlotState::Answered(_) | SlotState::Lent(_) => panic!("reply of another kind"),
+        _ => panic!("resumed without a reply"),
     }
 }
 
@@ -213,14 +244,13 @@ where
         let state = slot_of::<V>(cx);
 
         if let Some(handle) = this.handle.take() {
-            assert!(matches!(state, SlotState::Empty), "two requests in flight");
-            *state = SlotState::Peeked(handle);
+            put(state, SlotState::Peeked(handle));
             return Poll::Pending;
         }
 
         let view = match mem::replace(state, SlotState::Empty) {
             SlotState::Lent(view) => view,
-            SlotState::Answered(_) => panic!("reply of another kind"),
+            SlotState::Answered(_) | SlotState::Unread(..) => panic!("reply of another kind"),
             _ => panic!("resumed without a reply"),
         };
 
@@ -272,8 +302,7 @@ where
         let state = slot_of::<V>(cx);
 
         if let Some(handle) = this.handle.take() {
-            assert!(matches!(state, SlotState::Empty), "two requests in flight");
-            *state = SlotState::PeekedOr(handle, read_of::<V>);
+            put(state, SlotState::PeekedOr(handle, read_of::<V>));
             return Poll::Pending;
         }
 
@@ -282,6 +311,7 @@ where
             SlotState::Answered(reply) => {
                 <V as Yields<NetRead>>::unwrap(reply).expect("reply of another kind")
             }
+            SlotState::Unread(..) => panic!("reply of another kind"),
             _ => panic!("resumed without a reply"),
         };
 
@@ -293,12 +323,12 @@ where
 /// Any future over a vocabulary, seen as a classic coroutine.
 ///
 /// The caller pins the future (`core::pin::pin!`), so nothing is allocated.
-pub struct Driver<'f, V: Vocab, F: Future> {
+pub struct Driver<'f, V: Vocab, F: Future + ?Sized> {
     future: Pin<&'f mut F>,
     vocab: PhantomData<fn() -> V>,
 }
 
-impl<'f, V: Vocab, F: Future> Driver<'f, V, F> {
+impl<'f, V: Vocab, F: Future + ?Sized> Driver<'f, V, F> {
     /// Wraps a pinned future.
     pub fn new(future: Pin<&'f mut F>) -> Self {
         Self {
@@ -329,8 +359,37 @@ impl<'f, V: Vocab, F: Future> Driver<'f, V, F> {
     ///
     /// The view borrows the caller's buffer for this call only.
     pub fn lend<'r>(&mut self, view: ReadView<'r>) -> CoroutineState<V::Yield, F::Output> {
+        self.lend_view(None, view)
+    }
+
+    /// Answers the request the coroutine yielded with the unread bytes of
+    /// `handle`, one of its [`Vocab::unread_handles`], and runs the
+    /// coroutine to its next request: the request builds its reply with
+    /// [`Request::wake`].
+    ///
+    /// The view borrows the caller's buffer for this call only.
+    pub fn wake<'r>(
+        &mut self,
+        handle: Handle,
+        view: ReadView<'r>,
+    ) -> CoroutineState<V::Yield, F::Output> {
+        self.lend_view(Some(handle), view)
+    }
+
+    /// Lends `view` to a peek, or to the request asked with `handle`
+    /// among its unread handles.
+    fn lend_view<'r>(
+        &mut self,
+        handle: Option<Handle>,
+        view: ReadView<'r>,
+    ) -> CoroutineState<V::Yield, F::Output> {
         // SAFETY: consumed during the poll below, or dropped after it.
-        self.poll(SlotState::Lent(unsafe { relife(view) }))
+        let view = unsafe { relife::<ReadView<'r>, ReadView<'static>>(view) };
+
+        self.poll(match handle {
+            None => SlotState::Lent(view),
+            Some(handle) => SlotState::Unread(handle, view),
+        })
     }
 
     fn poll(&mut self, state: SlotState<V>) -> CoroutineState<V::Yield, F::Output> {
@@ -360,7 +419,9 @@ impl<'f, V: Vocab, F: Future> Driver<'f, V, F> {
             (Poll::Pending, SlotState::Empty) => {
                 panic!("pending without a request: a foreign future")
             }
-            (_, SlotState::Answered(_) | SlotState::Lent(_)) => panic!("a reply was never read"),
+            (_, SlotState::Answered(_) | SlotState::Lent(_) | SlotState::Unread(..)) => {
+                panic!("a reply was never read")
+            }
             (
                 Poll::Ready(_),
                 SlotState::Asked(_) | SlotState::Peeked(_) | SlotState::PeekedOr(..),

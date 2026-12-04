@@ -2,11 +2,12 @@
 //!
 //! The vocabulary token coroutines ask through.
 
-use core::{future::Future, marker::PhantomData, mem, time::Duration};
+use core::{future::Future, marker::PhantomData, mem, net::SocketAddr, time::Duration};
 
 use alloc::{string::String, vec::Vec};
 
 use crate::{
+    datagram::{NetBind, NetSendTo, NetWait, NetWaitFor, NetWake},
     driver::{Ask, Peek, PeekOrRead},
     net::{
         Handle, NetClose, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite,
@@ -25,6 +26,9 @@ pub const WRITE_CHUNK: usize = 64 * 1024;
 
 /// The closure of a request whose reply is handed over as is.
 pub type AsIs<T> = fn(T) -> T;
+
+/// The reply of a bind: the socket's handle and its local address.
+type BindReply = Result<(Handle, SocketAddr), NetError>;
 
 /// A zero-sized token carrying the vocabulary, so callers infer it.
 pub struct Io<V>(PhantomData<fn() -> V>);
@@ -290,5 +294,47 @@ impl<V: Vocab> Io<V> {
         V: Yields<TimeSleep>,
     {
         Ask::new(duration, |reply| reply)
+    }
+
+    /// Binds a datagram socket on `local`; gives its handle and the address
+    /// it was bound to.
+    pub fn bind(self, local: SocketAddr) -> Ask<V, NetBind, AsIs<BindReply>>
+    where
+        V: Yields<NetBind>,
+    {
+        Ask::new(local, |reply| reply)
+    }
+
+    /// Sends `datagram` to `peer`, handed to the host as it is; the host
+    /// hands the emptied buffer back, for the next datagram.
+    pub fn send_to(
+        self,
+        handle: Handle,
+        peer: SocketAddr,
+        datagram: Vec<u8>,
+    ) -> Ask<V, NetSendTo, AsIs<Result<Vec<u8>, NetError>>>
+    where
+        V: Yields<NetSendTo>,
+    {
+        Ask::new((handle, peer, datagram), |reply| reply)
+    }
+
+    /// Waits for the first of a datagram or bytes on the watched handles,
+    /// the deadline, or a notification; `then` sees the wake.
+    ///
+    /// A watched stream already holding unread bytes ends the wait at once,
+    /// unseen by the host: the pump answers it, the first such handle in
+    /// order, with no clock ([`NetWake::now`] is `None`). A peer having
+    /// nothing more to send is never waited on.
+    ///
+    /// The wait asked through [`Self::ask`], with `then` mapped over the
+    /// reply's `Ok`.
+    pub fn wait<F, T>(self, wait: NetWaitFor, then: F) -> impl Future<Output = Result<T, NetError>>
+    where
+        V: Yields<NetWait>,
+        F: for<'r> FnOnce(NetWake<'r>) -> T,
+    {
+        let then = move |reply: Result<NetWake<'_>, NetError>| reply.map(then);
+        Ask::<V, NetWait, _>::new(wait, then)
     }
 }

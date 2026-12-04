@@ -1,7 +1,8 @@
 //! What the core allocates, counted per thread by a global allocator: no
 //! request but a write allocates, a write allocates each chunk once, at its
 //! final size, one chunk live at a time, a layer forwards without
-//! allocating, and a read buffer's capacity never exceeds its limit.
+//! allocating, a read buffer's capacity never exceeds its limit, and a
+//! datagram or a wait answered from unread bytes allocates nothing.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -353,4 +354,117 @@ fn a_read_buffer_holds_no_more_than_its_limit() {
             "{capacity} to {limit}: {heap:?}"
         );
     }
+}
+
+vocab! {
+    Push, PushYield, PushReply {
+        SendTo(io_free::datagram::NetSendTo),
+        Wait(io_free::datagram::NetWait),
+    }
+}
+
+/// Echoes `n` datagrams, its send buffer handed back each time.
+async fn echo_datagrams(io: Io<Push>, n: usize) {
+    use io_free::datagram::{NetWaitFor, NetWoken};
+
+    let peer = std::net::SocketAddr::from(([192, 0, 2, 1], 3478));
+    let mut buf = Vec::with_capacity(64);
+
+    for _ in 0..n {
+        let wake = io.wait(NetWaitFor::one(H, None), |wake| match wake.woken {
+            NetWoken::Datagram { view, .. } => view.data().len(),
+            _ => 0,
+        });
+        let len = wake.await.unwrap();
+        buf.resize(len, b'y');
+        buf = io.send_to(H, peer, buf).await.unwrap();
+    }
+}
+
+/// Answers every wait with a datagram of 20 bytes and every send with its
+/// buffer emptied; gives the sends.
+fn answer_datagrams(
+    coroutine: Pin<&mut dyn Future<Output = ()>>,
+    buffer: &mut ReadBuffer,
+) -> usize {
+    let peer = std::net::SocketAddr::from(([192, 0, 2, 1], 3478));
+    let mut pump = Pump::<Push, _, _>::new(coroutine, buffer);
+    let mut sent = 0;
+
+    while let Some((ask, mut answer)) = pump.resume() {
+        match ask {
+            PushYield::Wait(_) => {
+                answer.spare(H).unwrap()[..20].fill(b'x');
+                answer.received(H, peer, 20, Duration::ZERO);
+            }
+            PushYield::SendTo((_, _, mut data)) => {
+                sent += 1;
+                data.clear();
+                answer.reply(PushReply::SendTo(Ok(data)));
+            }
+        }
+    }
+
+    sent
+}
+
+/// A push coroutine answering a thousand datagrams allocates nothing per
+/// datagram once its buffers exist, directly or through a layer: its send
+/// buffer is handed back each time, and a layer copies each datagram into
+/// its own buffer.
+#[test]
+fn a_datagram_allocates_nothing() {
+    let io = Io::<Push>::new();
+    let mut below = ReadBuffer::new(64, 64);
+    let mut above = ReadBuffer::new(64, 64);
+
+    let (sent, heap) = count(|| answer_datagrams(pin!(echo_datagrams(io, 1000)), &mut below));
+    assert_eq!(sent, 1000);
+    assert_eq!((heap.allocs, heap.reallocs), (1, 0), "the send buffer only");
+
+    let (sent, heap) = count(|| {
+        let inner = pin!(echo_datagrams(io, 1000));
+
+        let layer = pin!(async {
+            let mut pump = Pump::<Push, _, _>::new(inner, &mut above);
+
+            while let Some((ask, answer)) = pump.resume() {
+                ask.forward(io, answer).await;
+            }
+        });
+
+        answer_datagrams(layer, &mut below)
+    });
+    assert_eq!(sent, 1000);
+    assert_eq!((heap.allocs, heap.reallocs), (1, 0), "the send buffer only");
+}
+
+/// A wait the pump answers from a stream's unread bytes allocates nothing.
+#[test]
+fn a_wait_on_unread_bytes_allocates_nothing() {
+    use io_free::datagram::{NetWaitFor, NetWoken};
+
+    let io = Io::<Push>::new();
+    let mut buffer = ReadBuffer::new(4096, 4096);
+    let n = buffer.spare(H).unwrap().len();
+    buffer.filled(H, n);
+
+    let ((), heap) = count(|| {
+        let coroutine = pin!(async move {
+            for _ in 0..n {
+                let wait = io.wait(NetWaitFor::one(H, None), |wake| {
+                    if let NetWoken::Bytes { mut view, .. } = wake.woken {
+                        view.consume(1);
+                    }
+                });
+
+                wait.await.unwrap();
+            }
+        });
+
+        let mut pump = Pump::<Push, _, _>::new(coroutine, &mut buffer);
+        assert!(pump.resume().is_none(), "a wait reached the host");
+    });
+
+    assert_eq!((heap.allocs, heap.reallocs), (0, 0), "{heap:?}");
 }

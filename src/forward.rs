@@ -2,14 +2,15 @@
 //!
 //! Passing a request one level down, for layers.
 
-use core::future::Future;
+use core::{future::Future, net::SocketAddr, time::Duration};
 
 use crate::{
     buffer::{HostBuffers, ReadBufferFull},
+    datagram::{NetBind, NetSendTo, NetWait, NetWake, NetWoken},
     io::Io,
     net::{Handle, NetClose, NetConnect, NetError, NetRead, NetTlsUpgrade, NetWrite, ReadView},
     process::ProcessExec,
-    pump::Answer,
+    pump::{self, Answer},
     time::{TimeNow, TimeSleep},
     vocab::{Request, Vocab, Yields},
 };
@@ -190,7 +191,95 @@ macro_rules! forward_owned {
     };
 }
 
-forward_owned!(NetWrite, NetConnect, ProcessExec, TimeNow, TimeSleep);
+forward_owned!(
+    NetWrite,
+    NetConnect,
+    ProcessExec,
+    TimeNow,
+    TimeSleep,
+    NetBind,
+    NetSendTo,
+);
+
+/// Waits below. A stream's bytes are moved into the layer's buffer as for a
+/// forwarded read, as many as it takes, the rest waiting below; a datagram
+/// is moved whole, or dropped and the inner wait failed with
+/// [`NetError::BufferFull`] when the layer's buffer cannot hold it. A
+/// deadline or a notification goes up as is.
+///
+/// Bytes already unread below end the wait there, unseen by the host, as
+/// they would for the coroutine below.
+impl Forward for NetWait {
+    async fn forward<V, W, B>(io: Io<V>, ask: Self::Ask, mut answer: Answer<'_, W, B>)
+    where
+        V: Yields<Self>,
+        W: Yields<Self>,
+        B: HostBuffers,
+    {
+        let then = |wake: NetWake<'_>| {
+            let now = wake.now;
+
+            match wake.woken {
+                NetWoken::Datagram {
+                    handle,
+                    from,
+                    mut view,
+                } => {
+                    let copied = copy(&mut view, handle, &mut answer).and_then(|()| {
+                        match view.data().is_empty() {
+                            true => Ok(()),
+                            false => {
+                                let held = answer.buffers().view(handle).data().len();
+                                Err(ReadBufferFull(held))
+                            }
+                        }
+                    });
+
+                    Woke::Bytes(handle, Some(from), now, copied)
+                }
+                NetWoken::Bytes { handle, mut view } => {
+                    let copied = copy(&mut view, handle, &mut answer);
+                    Woke::Bytes(handle, None, now, copied)
+                }
+                NetWoken::Deadline => Woke::Owned(NetWake {
+                    now,
+                    woken: NetWoken::Deadline,
+                }),
+                NetWoken::Notified => Woke::Owned(NetWake {
+                    now,
+                    woken: NetWoken::Notified,
+                }),
+            }
+        };
+
+        match io.wait(ask, then).await {
+            Err(err) => answer.fail::<NetWait>(err),
+            Ok(Woke::Owned(wake)) => answer.reply(W::reply(Ok(wake))),
+            Ok(Woke::Bytes(handle, from, now, Ok(()))) => answer.woken(handle, from, now),
+            Ok(Woke::Bytes(handle, from, _, Err(full))) => {
+                if from.is_some() {
+                    pump::drain(answer.buffers(), handle);
+                }
+
+                answer.fail::<NetWait>(full.into())
+            }
+        }
+    }
+}
+
+/// What a forwarded wait brought up.
+enum Woke {
+    /// Bytes moved into the layer's buffer: the handle, the peer of a
+    /// datagram, the host's clock and whether they all fit.
+    Bytes(
+        Handle,
+        Option<SocketAddr>,
+        Option<Duration>,
+        Result<(), ReadBufferFull>,
+    ),
+    /// A wake holding no bytes.
+    Owned(NetWake<'static>),
+}
 
 /// A vocabulary able to pass `Q` down: [`Forward`] seen from the vocabulary.
 ///

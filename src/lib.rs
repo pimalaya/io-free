@@ -112,10 +112,44 @@
 //! it lives as long as the stream, lent to each pump with `&mut`. A buffer
 //! owned by a pump dies with its coroutine, and the bytes it moved up with
 //! it.
+//!
+//! ## Push protocols
+//!
+//! A protocol driven by events (unsolicited datagrams, many timers, several
+//! sub-protocols on one socket, as in WebRTC) runs on the same pull core,
+//! one request at a time. [`datagram`] holds sockets keeping message
+//! boundaries and the one request such a coroutine loops on:
+//! [`Io::wait`](io::Io::wait) ends at the first of a datagram or a stream's
+//! bytes on up to [`NET_WAIT_HANDLES`](datagram::NET_WAIT_HANDLES) handles,
+//! a deadline on the host's clock, or a notification from the application,
+//! which is no interruption.
+//!
+//! Each wake the host answers carries its clock, so the coroutine keeps its
+//! timers as values and asks the wait again after every wake, with its
+//! earliest deadline: nothing stays in flight to cancel, and no clock
+//! request is needed per datagram. A datagram reaches the coroutine whole
+//! and alone, what it leaves unconsumed dropped with it. A stream's unread
+//! bytes end the next wait at once: the pump answers it, as it answers a
+//! peek, unseen by the host and so without its clock. The core names no
+//! request kind for it: a request opts in by naming its handles
+//! ([`Request::unread_handles`](vocab::Request::unread_handles)) and
+//! building its reply from their bytes
+//! ([`Request::wake`](vocab::Request::wake)). A
+//! [`NetFilter`](datagram::NetFilter) tells apart, as plain data, the
+//! datagrams of sub-protocols sharing a socket (peer, first-byte range as
+//! in RFC 7983, bytes at an offset such as a STUN transaction ID), for a
+//! host or a layer to apply without running the coroutine.
+//!
+//! A host may keep a request and answer it later, after resuming other
+//! pumps, through [`Pump::answer`](pump::Pump::answer), still once. A layer
+//! picks out the requests it answers itself with
+//! [`Yields::take`](vocab::Yields::take), and a pump runs a `dyn Future`,
+//! so that one layer runs coroutines of several types side by side.
 
 extern crate alloc;
 
 pub mod buffer;
+pub mod datagram;
 pub mod driver;
 pub mod forward;
 pub mod io;

@@ -33,7 +33,7 @@ An entry written `Name(group path)` SHALL embed a whole group of requests in one
 
 ### Requirement: Layers forward what they leave alone
 
-For a vocabulary without groups, `vocab!` SHALL generate a `forward` method on the request sum, asking the request one level down and handing the reply, error included, to the layer's own pump, and SHALL implement `Relay` so that a layer forwarding everything is written once for any vocabulary. `forward` SHALL take the answer of any vocabulary yielding its entries, so a group's sum forwards from a vocabulary embedding it. It SHALL hold entries gated by `#[cfg]`, and stay uncallable, not broken, when a request lacks `Forward`. A `Forward` SHALL be free to ask several requests below before answering once. A forwarded read SHALL take the bytes already unread below, or the end of the stream, before asking the host for more, SHALL copy as many as the layer's buffer grows to hold and leave the rest below, and SHALL answer `NetError::BufferFull` to the inner read when not a byte fits. A forwarded close SHALL forget the layer's buffer for that stream. `forward` SHALL NOT fail.
+For a vocabulary without groups, `vocab!` SHALL generate a `forward` method on the request sum, asking the request one level down and handing the reply, error included, to the layer's own pump, and SHALL implement `Relay` so that a layer forwarding everything is written once for any vocabulary. `forward` SHALL take the answer of any vocabulary yielding its entries, so a group's sum forwards from a vocabulary embedding it. It SHALL hold entries gated by `#[cfg]`, and stay uncallable, not broken, when a request lacks `Forward`. A `Forward` SHALL be free to ask several requests below before answering once. A forwarded read SHALL take the bytes already unread below, or the end of the stream, before asking the host for more, SHALL copy as many as the layer's buffer grows to hold and leave the rest below, and SHALL answer `NetError::BufferFull` to the inner read when not a byte fits. A forwarded wait SHALL move a stream's bytes up as a forwarded read does, a datagram whole or not at all, and SHALL pass a deadline or a notification up as is. A forwarded close SHALL forget the layer's buffer for that stream. `forward` SHALL NOT fail.
 
 #### Scenario: A layer over a session
 - GIVEN a layer running a coroutine in its own pump over a vocabulary with a gated entry
@@ -50,6 +50,11 @@ For a vocabulary without groups, `vocab!` SHALL generate a `forward` method on t
 - WHEN the inner coroutine reads the reply through the layer
 - THEN it gets the whole reply and the host receives one read
 
+#### Scenario: A wait across two layers
+- GIVEN two layers forwarding every request over a coroutine waiting on a socket
+- WHEN the host answers its wait with a datagram, then the next with its deadline
+- THEN the coroutine sees the datagram whole, then the deadline, each with the host's clock, and no layer keeps a byte of the datagram
+
 ### Requirement: A layer takes its coroutine pinned
 
 The crate SHALL document a layer as taking its inner coroutine pinned by its caller, `Pin<&mut F>`, and handing it to its pump as is, so that each level costs its own pump, forward and buffer and no copy of the coroutine below. Every layer the crate shows SHALL take this shape.
@@ -58,3 +63,17 @@ The crate SHALL document a layer as taking its inner coroutine pinned by its cal
 - GIVEN a coroutine holding 4 KiB across its requests
 - WHEN two layers forwarding everything run it, each given the level below pinned
 - THEN each layer's future stays under 1 KiB, and the coroutine completes as if driven directly
+
+### Requirement: A layer picks out the requests it answers
+
+`vocab!` SHALL implement `Yields::take` for every entry, a group's included, giving the request out of the sum or the sum back whole, and a gated entry SHALL have it under its gate only. `Driver` and `Pump` SHALL take an unsized future (`dyn Future`), so that one layer runs coroutines of several types side by side.
+
+#### Scenario: A layer answering binds itself
+- GIVEN a layer answering binds and passing every other request down
+- WHEN its inner coroutine binds, then sends
+- THEN `take` gives the layer the bind, and gives the send back whole to pass down
+
+#### Scenario: A pump over a boxed coroutine
+- GIVEN a coroutine boxed as `Pin<Box<dyn Future>>`
+- WHEN a pump runs it
+- THEN it completes as a sized one would

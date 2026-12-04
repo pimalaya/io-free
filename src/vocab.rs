@@ -3,13 +3,37 @@
 //! What a coroutine asks, and the sums of requests an application's host
 //! answers.
 
+use crate::net::{Handle, ReadView};
+
 /// A request kind: what is asked, what comes back.
+///
+/// A request the pump may answer from bytes it already holds (a wait) names
+/// the streams it looks at with [`Self::unread_handles`] and builds that
+/// answer with [`Self::wake`]; any other request keeps both defaults.
 pub trait Request: 'static {
     /// What the coroutine asks, owning its data: the host may keep it.
     type Ask: 'static;
 
     /// What comes back, possibly borrowing the host's buffers.
     type Reply<'a>;
+
+    /// The handles whose unread bytes answer `ask` at once: the pump looks
+    /// at them, in order, before handing it to the host. None by default.
+    fn unread_handles(ask: &Self::Ask) -> &[Handle] {
+        let _ = ask;
+        &[]
+    }
+
+    /// The reply to a request the pump answers from the unread bytes of
+    /// `handle`, one of its [`Self::unread_handles`].
+    ///
+    /// Called only for a handle `unread_handles` gave, so a request keeping
+    /// its default of none is never woken: the default panics, for a
+    /// request overriding `unread_handles` alone.
+    fn wake<'a>(handle: Handle, view: ReadView<'a>) -> Self::Reply<'a> {
+        let _ = (handle, view);
+        panic!("a request with unread handles must implement wake")
+    }
 }
 
 /// An application's whole vocabulary: its sums of requests and of replies.
@@ -19,6 +43,14 @@ pub trait Vocab: Sized + 'static {
 
     /// The sum of every reply of the host.
     type Reply<'a>;
+
+    /// The handles a pump looks at before handing `ask` to the host
+    /// ([`Request::unread_handles`] of the request it holds).
+    ///
+    /// `vocab!` generates it: for a vocabulary whose requests all keep the
+    /// default, it is empty whatever the request, and costs the pump
+    /// nothing.
+    fn unread_handles(ask: &Self::Yield) -> &[Handle];
 }
 
 /// The host answers `Q` itself: it travels in the vocabulary's sums.
@@ -31,13 +63,23 @@ pub trait Yields<Q: Request>: Vocab {
 
     /// Puts a reply in the sum.
     fn reply<'a>(reply: Q::Reply<'a>) -> Self::Reply<'a>;
+
+    /// Takes a request out of the sum, or gives the sum back: for a layer
+    /// answering some requests itself and passing the others on.
+    fn take(ask: Self::Yield) -> Result<Q::Ask, Self::Yield>;
 }
 
 /// Generates an application's vocabulary and its request and reply sums.
 ///
 /// Each entry is a request kind the host answers in its match, or
 /// `Name(group path)` embedding a group's sum in one variant, `path` being the
-/// group's macro ([`net_group!`](crate::net_group)).
+/// group's macro ([`net_group!`](crate::net_group),
+/// [`datagram_group!`](crate::datagram_group)), which names the group's
+/// sums (`@yield`, `@reply`) and embeds its requests (`@embed`).
+///
+/// It implements [`Yields`] for each request, `take` included, so that a
+/// layer picks out the requests it answers itself, through a group's
+/// variant too.
 ///
 /// A layer running others over this vocabulary in its own
 /// [`Pump`](crate::pump::Pump) answers the requests it handles (such as reads
@@ -97,6 +139,31 @@ macro_rules! vocab {
         impl $crate::vocab::Vocab for $name {
             type Yield = $y;
             type Reply<'a> = $r<'a>;
+
+            fn unread_handles(ask: &$y) -> &[$crate::net::Handle] {
+                ask.unread_handles()
+            }
+        }
+
+        impl $y {
+            /// The handles whose unread bytes answer this request at once,
+            /// its `Request::unread_handles`, looked at by the pump before
+            /// handing it to the host.
+            #[allow(unused_variables)]
+            pub fn unread_handles(&self) -> &[$crate::net::Handle] {
+                match *self {
+                    $(
+                        $(#[$ym])*
+                        $y::$yv(ref ask) => {
+                            <$yq as $crate::vocab::Request>::unread_handles(ask)
+                        }
+                    )*
+                    $(
+                        $(#[$gm])*
+                        $y::$gv(ref ask) => ask.unread_handles(),
+                    )*
+                }
+            }
         }
 
         $(
@@ -122,6 +189,19 @@ macro_rules! vocab {
                     reply: <$yq as $crate::vocab::Request>::Reply<'a>,
                 ) -> <$name as $crate::vocab::Vocab>::Reply<'a> {
                     $r::$yv(reply)
+                }
+
+                #[allow(unreachable_patterns)]
+                fn take(
+                    ask: <$name as $crate::vocab::Vocab>::Yield,
+                ) -> ::core::result::Result<
+                    <$yq as $crate::vocab::Request>::Ask,
+                    <$name as $crate::vocab::Vocab>::Yield,
+                > {
+                    match ask {
+                        $y::$yv(ask) => ::core::result::Result::Ok(ask),
+                        ask => ::core::result::Result::Err(ask),
+                    }
                 }
             }
         )*
@@ -250,6 +330,19 @@ macro_rules! vocab {
                 reply: <$q as $crate::vocab::Request>::Reply<'a>,
             ) -> <$name as $crate::vocab::Vocab>::Reply<'a> {
                 $r::$v(<$group as $crate::vocab::Yields<$q>>::reply(reply))
+            }
+
+            #[allow(unreachable_patterns)]
+            fn take(
+                ask: <$name as $crate::vocab::Vocab>::Yield,
+            ) -> ::core::result::Result<
+                <$q as $crate::vocab::Request>::Ask,
+                <$name as $crate::vocab::Vocab>::Yield,
+            > {
+                match ask {
+                    $y::$v(ask) => <$group as $crate::vocab::Yields<$q>>::take(ask).map_err($y::$v),
+                    ask => ::core::result::Result::Err(ask),
+                }
             }
         }
     };
