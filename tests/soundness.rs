@@ -11,6 +11,7 @@ use std::{
     future::{Future, poll_fn},
     panic::{self, AssertUnwindSafe},
     pin::{Pin, pin},
+    str,
     task::{Context, Poll, Waker},
     thread,
 };

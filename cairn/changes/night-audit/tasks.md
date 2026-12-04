@@ -42,3 +42,4 @@ change: night-audit
 - [ ] Each fuzz target run for its set time with no crash
 - [ ] clippy, docs, fmt; io-smtp and the IMAP port green; cairn conformant
 - [ ] report.md, with the family and app confidence
+- [ ] A shared MSRV job in pimalaya/nix building each crate with the toolchain its rust-version names (owner, 2026-12-04, later); io-free is at 1.85, checked so far only with clippy's incompatible_msrv
