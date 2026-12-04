@@ -1,6 +1,6 @@
 [package]
 name = "io-free"
-description = "I/O-free coroutine core for Pimalaya"
+description = "I/O-free, runtime-agnostic coroutine core for Rust"
 version = "0.1.0"
 authors = ["Clément DOUIN (soywod) <pimalaya.org@posteo.net>"]
 rust-version = "1.85"
