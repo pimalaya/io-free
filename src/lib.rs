@@ -20,14 +20,15 @@
 //! vocabulary with [`vocab!`], so that coroutines of several protocols share
 //! one host, one match and one set of streams.
 //!
-//! A group of requests (such as [`net_group!`]) embeds in a vocabulary as one
-//! variant holding the group's own sum, which the host can hand to a host
-//! shared by every application.
+//! A group of requests (such as [`net_group!`] or [`fs_group!`]) embeds in a
+//! vocabulary as one variant holding the group's own sum, which the host can
+//! hand to a host shared by every application.
 //!
 //! Coroutines bound their vocabulary by the requests they need
 //! ([`vocab::Yields`], or a capability trait such as [`net::NetIo`]), never by
-//! a concrete vocabulary. [`net`] holds the network requests, [`process`] the
-//! program runs.
+//! a concrete vocabulary. [`net`] holds the network requests, [`fs`] the
+//! filesystem ones (one path per request, shared by every filesystem crate),
+//! [`process`] the program runs.
 //!
 //! Each vocabulary a coroutine runs over compiles a copy of it, in the crate
 //! that picks the vocabulary: a protocol driven over two vocabularies in one
@@ -54,7 +55,9 @@
 //! A network reply is a `Result` over [`NetError`](net::NetError): the host
 //! answers an I/O failure, a timeout or an interruption to the coroutine that
 //! asked, instead of dropping it, and the host's own error travels whole as the
-//! error's source. The coroutine has no clock: it asks the host's ([`time`]).
+//! error's source. A filesystem reply is a `Result` over
+//! [`FsError`](fs::FsError) the same way. The coroutine has no clock: it asks
+//! the host's ([`time`]).
 //!
 //! ## The driver
 //!
@@ -153,6 +156,7 @@ pub mod buffer;
 pub mod datagram;
 pub mod driver;
 pub mod forward;
+pub mod fs;
 pub mod io;
 pub mod net;
 pub mod process;

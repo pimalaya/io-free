@@ -74,8 +74,9 @@ pub trait Yields<Q: Request>: Vocab {
 /// Each entry is a request kind the host answers in its match, or
 /// `Name(group path)` embedding a group's sum in one variant, `path` being the
 /// group's macro ([`net_group!`](crate::net_group),
-/// [`datagram_group!`](crate::datagram_group)), which names the group's
-/// sums (`@yield`, `@output`) and embeds its requests (`@embed`).
+/// [`datagram_group!`](crate::datagram_group),
+/// [`fs_group!`](crate::fs_group)), which names the group's sums (`@yield`,
+/// `@output`) and embeds its requests (`@embed`).
 ///
 /// It implements [`Yields`] for each request, `take` included, so that a
 /// layer picks out the requests it answers itself, through a group's

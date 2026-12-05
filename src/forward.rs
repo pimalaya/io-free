@@ -7,6 +7,11 @@ use core::{future::Future, net::SocketAddr, time::Duration};
 use crate::{
     buffer::{HostBuffers, ReadBufferFull},
     datagram::{NetBind, NetSendTo, NetWait, NetWake, NetWoken},
+    fs::{
+        FsDirCreate, FsDirRead, FsDirRemove, FsDirSync, FsFileCopy, FsFileRead, FsFileReadRange,
+        FsFileRemove, FsFileSync, FsFileTruncate, FsFileWrite, FsFileWriteRange,
+        FsPathCanonicalize, FsPathMeta, FsPathRename,
+    },
     io::Io,
     net::{Handle, NetClose, NetConnect, NetError, NetRead, NetTlsUpgrade, NetWrite, ReadView},
     process::ProcessExec,
@@ -199,6 +204,21 @@ forward_owned!(
     TimeSleep,
     NetBind,
     NetSendTo,
+    FsFileRead,
+    FsFileWrite,
+    FsFileReadRange,
+    FsFileWriteRange,
+    FsFileTruncate,
+    FsFileRemove,
+    FsFileCopy,
+    FsFileSync,
+    FsDirRead,
+    FsDirCreate,
+    FsDirRemove,
+    FsDirSync,
+    FsPathRename,
+    FsPathMeta,
+    FsPathCanonicalize,
 );
 
 /// Waits below. A stream's bytes are moved into the layer's buffer as for a
