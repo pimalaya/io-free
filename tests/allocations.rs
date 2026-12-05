@@ -16,7 +16,7 @@ use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBuffers},
     io::{Io, WRITE_CHUNK},
     net::*,
-    pump::Pump,
+    pump::{Pump, PumpState},
     time::*,
     vocab,
 };
@@ -92,7 +92,7 @@ fn count<T>(f: impl FnOnce() -> T) -> (T, Heap) {
 }
 
 vocab! {
-    App, AppYield, AppReply {
+    App, AppYield, AppOutput {
         Write(NetWrite),
     }
 }
@@ -112,20 +112,26 @@ fn host<F: Future>(coroutine: F, written: &mut Vec<Written>) -> F::Output {
     let mut buffers = ReadBuffers::new(0, 0);
     let mut pump = Pump::<App, _, _>::new(coroutine, &mut buffers);
 
-    while let Some((ask, answer)) = pump.resume() {
-        let AppYield::Write((_, bytes)) = ask;
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => {
+                let AppYield::Write((_, bytes)) = ask;
 
-        written.push(Written {
-            len: bytes.len(),
-            capacity: bytes.capacity(),
-            ptr: bytes.as_ptr() as usize,
-        });
+                written.push(Written {
+                    len: bytes.len(),
+                    capacity: bytes.capacity(),
+                    ptr: bytes.as_ptr() as usize,
+                });
 
-        drop(bytes);
-        answer.reply(AppReply::Write(Ok(())));
+                drop(bytes);
+                answer.reply(AppOutput::Write(Ok(())));
+            }
+            PumpState::Complete(output) => break output,
+        }
     }
-
-    pump.output()
 }
 
 /// However the bytes are split into pieces, each chunk is allocated once at
@@ -201,7 +207,7 @@ fn an_owned_write_hands_its_buffer_over() {
 }
 
 vocab! {
-    Every, EveryYield, EveryReply {
+    Every, EveryYield, EveryOutput {
         Read(NetRead),
         Write(NetWrite),
         Now(TimeNow),
@@ -219,22 +225,26 @@ fn answer_every<F: Future, B: HostBuffers>(
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<Every, _, _>::new(coroutine, buffers);
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            EveryYield::Read((handle, _)) => {
-                answer.spare(handle).unwrap()[0] = b'x';
-                answer.filled(handle, 1);
-            }
-            EveryYield::Write(_) => {
-                *writes += 1;
-                answer.reply(EveryReply::Write(Ok(())));
-            }
-            EveryYield::Now(()) => answer.reply(EveryReply::Now(Duration::ZERO)),
-            EveryYield::Sleep(_) => answer.reply(EveryReply::Sleep(Ok(()))),
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                EveryYield::Read((handle, _)) => {
+                    answer.spare(handle).unwrap()[0] = b'x';
+                    answer.filled(handle, 1);
+                }
+                EveryYield::Write(_) => {
+                    *writes += 1;
+                    answer.reply(EveryOutput::Write(Ok(())));
+                }
+                EveryYield::Now(()) => answer.reply(EveryOutput::Now(Duration::ZERO)),
+                EveryYield::Sleep(_) => answer.reply(EveryOutput::Sleep(Ok(()))),
+            },
+            PumpState::Complete(output) => break output,
         }
     }
-
-    pump.output()
 }
 
 /// A layer passing every request of `inner` down untouched, its reads
@@ -242,11 +252,17 @@ fn answer_every<F: Future, B: HostBuffers>(
 async fn relay<F: Future>(io: Io<Every>, inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output {
     let mut pump = Pump::<Every, _, _>::new(inner, buffer);
 
-    while let Some((ask, answer)) = pump.resume() {
-        ask.forward(io, answer).await;
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => {
+                ask.forward(io, answer).await;
+            }
+            PumpState::Complete(output) => break output,
+        }
     }
-
-    pump.output()
 }
 
 /// `n` rounds of every request but a write, then `writes` writes of a few
@@ -357,7 +373,7 @@ fn a_read_buffer_holds_no_more_than_its_limit() {
 }
 
 vocab! {
-    Push, PushYield, PushReply {
+    Push, PushYield, PushOutput {
         SendTo(io_free::datagram::NetSendTo),
         Wait(io_free::datagram::NetWait),
     }
@@ -391,7 +407,11 @@ fn answer_datagrams(
     let mut pump = Pump::<Push, _, _>::new(coroutine, buffer);
     let mut sent = 0;
 
-    while let Some((ask, mut answer)) = pump.resume() {
+    while let PumpState::Yielded {
+        request: ask,
+        mut answer,
+    } = pump.resume()
+    {
         match ask {
             PushYield::Wait(_) => {
                 answer.spare(H).unwrap()[..20].fill(b'x');
@@ -400,7 +420,7 @@ fn answer_datagrams(
             PushYield::SendTo((_, _, mut data)) => {
                 sent += 1;
                 data.clear();
-                answer.reply(PushReply::SendTo(Ok(data)));
+                answer.reply(PushOutput::SendTo(Ok(data)));
             }
         }
     }
@@ -428,7 +448,11 @@ fn a_datagram_allocates_nothing() {
         let layer = pin!(async {
             let mut pump = Pump::<Push, _, _>::new(inner, &mut above);
 
-            while let Some((ask, answer)) = pump.resume() {
+            while let PumpState::Yielded {
+                request: ask,
+                answer,
+            } = pump.resume()
+            {
                 ask.forward(io, answer).await;
             }
         });
@@ -463,7 +487,10 @@ fn a_wait_on_unread_bytes_allocates_nothing() {
         });
 
         let mut pump = Pump::<Push, _, _>::new(coroutine, &mut buffer);
-        assert!(pump.resume().is_none(), "a wait reached the host");
+        assert!(
+            matches!(pump.resume(), PumpState::Complete(_)),
+            "a wait reached the host"
+        );
     });
 
     assert_eq!((heap.allocs, heap.reallocs), (0, 0), "{heap:?}");

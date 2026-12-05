@@ -99,7 +99,7 @@ impl Error for TlsUpgradeUnread {}
 /// A network request, whose reply may be a [`NetError`].
 pub trait NetFallible: Request {
     /// The reply carrying `err`.
-    fn fail<'a>(err: NetError) -> Self::Reply<'a>;
+    fn fail<'a>(err: NetError) -> Self::Output<'a>;
 }
 
 /// The host's unread bytes for a stream, lent for one closure.
@@ -150,16 +150,16 @@ impl<'a> ReadView<'a> {
 pub enum NetRead {}
 
 impl Request for NetRead {
-    type Ask = (Handle, Option<Duration>);
-    type Reply<'a> = Result<ReadView<'a>, NetError>;
+    type Params = (Handle, Option<Duration>);
+    type Output<'a> = Result<ReadView<'a>, NetError>;
 }
 
 /// Writes bytes, a chunk of at most [`WRITE_CHUNK`](crate::io::WRITE_CHUNK).
 pub enum NetWrite {}
 
 impl Request for NetWrite {
-    type Ask = (Handle, Vec<u8>);
-    type Reply<'a> = Result<(), NetError>;
+    type Params = (Handle, Vec<u8>);
+    type Output<'a> = Result<(), NetError>;
 }
 
 /// Where a stream connects.
@@ -193,8 +193,8 @@ pub enum NetEndpoint {
 pub enum NetConnect {}
 
 impl Request for NetConnect {
-    type Ask = NetEndpoint;
-    type Reply<'a> = Result<Handle, NetError>;
+    type Params = NetEndpoint;
+    type Output<'a> = Result<Handle, NetError>;
 }
 
 /// Upgrades an open stream to TLS.
@@ -207,16 +207,16 @@ impl Request for NetConnect {
 pub enum NetTlsUpgrade {}
 
 impl Request for NetTlsUpgrade {
-    type Ask = (Handle, String, Vec<String>);
-    type Reply<'a> = Result<(), NetError>;
+    type Params = (Handle, String, Vec<String>);
+    type Output<'a> = Result<(), NetError>;
 }
 
 /// Closes a stream; its unread bytes go with it.
 pub enum NetClose {}
 
 impl Request for NetClose {
-    type Ask = Handle;
-    type Reply<'a> = Result<(), NetError>;
+    type Params = Handle;
+    type Output<'a> = Result<(), NetError>;
 }
 
 /// Every network request: what a host moving bytes answers.
@@ -235,7 +235,7 @@ impl<V> NetIo for V where
 }
 
 vocab! {
-    Net, NetYield, NetReply {
+    Net, NetYield, NetOutput {
         Read(NetRead),
         Write(NetWrite),
         Connect(NetConnect),
@@ -250,7 +250,7 @@ vocab! {
 #[macro_export]
 macro_rules! net_group {
     (@yield) => { $crate::net::NetYield };
-    (@reply $a:lifetime) => { $crate::net::NetReply<$a> };
+    (@output $a:lifetime) => { $crate::net::NetOutput<$a> };
     (@embed $($args:tt)*) => {
         $crate::vocab!(@embed $crate::net::Net, [
             $crate::net::NetRead,
@@ -266,7 +266,7 @@ macro_rules! net_fallible {
     ($($q:ty),* $(,)?) => {
         $(
             impl NetFallible for $q {
-                fn fail<'a>(err: NetError) -> Self::Reply<'a> {
+                fn fail<'a>(err: NetError) -> Self::Output<'a> {
                     Err(err)
                 }
             }

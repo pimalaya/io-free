@@ -67,7 +67,7 @@ Only the driver SHALL build a waker leading to a slot, valid for its own poll on
 
 ### Requirement: One answer per request
 
-`Pump::resume` SHALL return each request with the `Answer` answering it, the only means to answer. Answering SHALL consume the answer, so a request gets one answer at most. A host MAY keep a request and answer it later: `Pump::answer` SHALL give the answer of the last request while it is unanswered, and none before the first request, once answered or once the coroutine completed. A request left unanswered SHALL make the next resume panic.
+`Pump::resume` SHALL return `PumpState::Yielded` holding each request and the `Answer` answering it, the only means to answer, and `PumpState::Complete` holding the coroutine's output once it completed; resuming a completed coroutine SHALL panic. Answering SHALL consume the answer, so a request gets one answer at most. A host MAY keep a request and answer it later: `Pump::answer` SHALL give the answer of the last request while it is unanswered, and none before the first request, once answered or once the coroutine completed. A request left unanswered SHALL make the next resume panic.
 
 #### Scenario: A request dropped unanswered
 - GIVEN a host dropping the answer of a read
@@ -79,6 +79,11 @@ Only the driver SHALL build a waker leading to a slot, valid for its own poll on
 - WHEN it takes the answer back with `Pump::answer` and answers
 - THEN the coroutine gets the reply, and `Pump::answer` gives none until the next request
 
+
+#### Scenario: A completed coroutine resumed
+- GIVEN a pump whose coroutine completed, its output taken from `PumpState::Complete`
+- WHEN it is resumed again
+- THEN it panics with "resumed after completion"
 ### Requirement: No request but a write allocates
 
 Driving a request through the driver and the pump SHALL allocate nothing once the host's buffers exist, whatever the request: reads, peeks, waits, clock and sleep requests. A write SHALL allocate its chunks and nothing else; a datagram sent with its buffer handed back SHALL allocate nothing. A layer forwarding requests SHALL allocate nothing of its own: a forwarded read or datagram is copied into the layer's buffer, a forwarded write's chunk goes down as it is.

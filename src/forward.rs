@@ -21,11 +21,11 @@ use crate::{
 /// it. A forward may ask several requests below (a peek, then a read) and
 /// answers the layer's own pump once.
 pub trait Forward: Request + Sized {
-    /// Asks `ask` one level down with `io`, and hands the reply over to
+    /// Asks `r#yield` one level down with `io`, and hands the reply over to
     /// `answer`, the layer's own pump.
     fn forward<V, W, B>(
         io: Io<V>,
-        ask: Self::Ask,
+        ask: Self::Params,
         answer: Answer<'_, W, B>,
     ) -> impl Future<Output = ()>
     where
@@ -34,19 +34,19 @@ pub trait Forward: Request + Sized {
         B: HostBuffers;
 }
 
-/// Forwards `ask`, a request whose reply owns its data: the reply goes up
+/// Forwards `r#yield`, a request whose reply owns its data: the reply goes up
 /// as is.
 ///
 /// The whole body of [`Forward::forward`] for such a request, such as a
 /// protocol's own events.
-pub async fn owned<Q, T, V, W, B>(io: Io<V>, ask: Q::Ask, answer: Answer<'_, W, B>)
+pub async fn owned<Q, T, V, W, B>(io: Io<V>, ask: Q::Params, answer: Answer<'_, W, B>)
 where
-    Q: for<'r> Request<Reply<'r> = T>,
+    Q: for<'r> Request<Output<'r> = T>,
     V: Yields<Q>,
     W: Yields<Q>,
     B: HostBuffers,
 {
-    let reply = io.ask::<Q, _, _>(ask, |reply| reply).await;
+    let reply = io.r#yield::<Q, _, _>(ask, |reply| reply).await;
     answer.reply(W::reply(reply));
 }
 
@@ -62,7 +62,7 @@ where
 /// must live as long as the stream, lent to its pump, or the bytes its
 /// coroutine left unread die with it.
 impl Forward for NetRead {
-    async fn forward<V, W, B>(io: Io<V>, ask: Self::Ask, mut answer: Answer<'_, W, B>)
+    async fn forward<V, W, B>(io: Io<V>, ask: Self::Params, mut answer: Answer<'_, W, B>)
     where
         V: Yields<Self>,
         W: Yields<Self>,
@@ -84,7 +84,7 @@ impl Forward for NetRead {
                     reply.map(|mut view| copy(&mut view, handle, &mut answer))
                 };
 
-                match io.ask::<NetRead, _, _>(ask, then).await {
+                match io.r#yield::<NetRead, _, _>(ask, then).await {
                     Ok(copied) => copied,
                     Err(err) => return answer.fail::<NetRead>(err),
                 }
@@ -143,7 +143,7 @@ fn copy<W: Vocab, B: HostBuffers>(
 /// unread there: the coroutine asking it sees the layer's buffer only. The
 /// certificate name and the ALPN protocols go down as asked.
 impl Forward for NetTlsUpgrade {
-    async fn forward<V, W, B>(io: Io<V>, ask: Self::Ask, answer: Answer<'_, W, B>)
+    async fn forward<V, W, B>(io: Io<V>, ask: Self::Params, answer: Answer<'_, W, B>)
     where
         V: Yields<Self>,
         W: Yields<Self>,
@@ -176,7 +176,7 @@ macro_rules! forward_owned {
             impl Forward for $q {
                 fn forward<V, W, B>(
                     io: Io<V>,
-                    ask: Self::Ask,
+                    ask: Self::Params,
                     answer: Answer<'_, W, B>,
                 ) -> impl Future<Output = ()>
                 where
@@ -210,7 +210,7 @@ forward_owned!(
 /// Bytes already unread below end the wait there, unseen by the host, as
 /// they would for the coroutine below.
 impl Forward for NetWait {
-    async fn forward<V, W, B>(io: Io<V>, ask: Self::Ask, mut answer: Answer<'_, W, B>)
+    async fn forward<V, W, B>(io: Io<V>, ask: Self::Params, mut answer: Answer<'_, W, B>)
     where
         V: Yields<Self>,
         W: Yields<Self>,
@@ -286,10 +286,10 @@ enum Woke {
 /// So `forward` needs no bound on the request itself: a request without
 /// [`Forward`] leaves it uncallable, not broken.
 pub trait Forwards<Q: Request>: Yields<Q> {
-    /// Asks `ask` one level down and hands the reply over to `answer`.
+    /// Asks `r#yield` one level down and hands the reply over to `answer`.
     fn forward<W, B>(
         io: Io<Self>,
-        ask: Q::Ask,
+        ask: Q::Params,
         answer: Answer<'_, W, B>,
     ) -> impl Future<Output = ()>
     where
@@ -298,7 +298,11 @@ pub trait Forwards<Q: Request>: Yields<Q> {
 }
 
 impl<V: Yields<Q>, Q: Forward> Forwards<Q> for V {
-    fn forward<W, B>(io: Io<V>, ask: Q::Ask, answer: Answer<'_, W, B>) -> impl Future<Output = ()>
+    fn forward<W, B>(
+        io: Io<V>,
+        ask: Q::Params,
+        answer: Answer<'_, W, B>,
+    ) -> impl Future<Output = ()>
     where
         W: Yields<Q>,
         B: HostBuffers,
@@ -313,7 +317,7 @@ impl<V: Yields<Q>, Q: Forward> Forwards<Q> for V {
 /// callable, so a layer forwarding everything is written once, generic
 /// over the vocabulary it runs.
 pub trait Relay<V: Vocab>: Vocab {
-    /// Asks `ask` one level down with `io`, the reply to `answer`.
+    /// Asks `r#yield` one level down with `io`, the reply to `answer`.
     fn forward<B: HostBuffers>(
         ask: Self::Yield,
         io: Io<V>,

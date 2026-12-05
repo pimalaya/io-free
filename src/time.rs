@@ -25,16 +25,16 @@ impl Error for TimeInterrupted {}
 pub enum TimeNow {}
 
 impl Request for TimeNow {
-    type Ask = ();
-    type Reply<'a> = Duration;
+    type Params = ();
+    type Output<'a> = Duration;
 }
 
 /// Sleeps for a duration, which the host may interrupt.
 pub enum TimeSleep {}
 
 impl Request for TimeSleep {
-    type Ask = Duration;
-    type Reply<'a> = Result<(), TimeInterrupted>;
+    type Params = Duration;
+    type Output<'a> = Result<(), TimeInterrupted>;
 }
 
 /// Every time request: what a host with a clock answers.

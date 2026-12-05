@@ -15,14 +15,14 @@ use io_free::{
     datagram::*,
     io::Io,
     net::*,
-    pump::Pump,
+    pump::{Pump, PumpState},
     time::*,
     vocab,
     vocab::Yields,
 };
 
 vocab! {
-    Dg, DgYield, DgReply {
+    Dg, DgYield, DgOutput {
         Bind(NetBind),
         SendTo(NetSendTo),
         Wait(NetWait),
@@ -110,7 +110,13 @@ fn fill<F: Future + ?Sized, B: HostBuffers>(
 
 /// Takes the next request, keeping its answer for later.
 fn next_wait<F: Future + ?Sized, B: HostBuffers>(pump: &mut Pump<'_, Dg, F, B>) -> NetWaitFor {
-    let (ask, answer) = pump.resume().expect("a wait");
+    let PumpState::Yielded {
+        request: ask,
+        answer,
+    } = pump.resume()
+    else {
+        panic!("a wait");
+    };
     drop(answer);
 
     match <Dg as Yields<NetWait>>::take(ask) {
@@ -130,8 +136,10 @@ fn a_datagram_left_half_read_is_dropped_whole() {
         fill(&mut pump, datagram, true);
     }
 
-    assert!(pump.resume().is_none());
-    let (first, second) = pump.output();
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("coroutine still running");
+    };
+    let (first, second) = output;
     let datagram = |bytes: &[u8]| (Some(T), Seen::Datagram(bytes.to_vec()));
     assert_eq!(first.unwrap(), datagram(b"abcd"));
     assert_eq!(second.unwrap(), datagram(b"xy"));
@@ -156,8 +164,10 @@ fn unread_bytes_of_a_stream_end_the_next_wait_unseen_by_the_host() {
     next_wait(&mut pump);
     fill(&mut pump, b"xy", false);
 
-    assert!(pump.resume().is_none(), "two waits reached the host");
-    let (first, second, third, fourth) = pump.output();
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("two waits reached the host");
+    };
+    let (first, second, third, fourth) = output;
     assert_eq!(first.unwrap(), (Some(T), Seen::Bytes(b"abcd".to_vec())));
     assert_eq!(second.unwrap(), (None, Seen::Bytes(b"cd".to_vec())));
     assert_eq!(third.unwrap(), (None, Seen::Bytes(b"d".to_vec())));
@@ -183,8 +193,10 @@ fn a_wait_takes_the_first_watched_handle_holding_bytes() {
 
     let coroutine = pin!(wait_on(handles, 2));
     let mut pump = Pump::<Dg, _, _>::new(coroutine, &mut buffers);
-    assert!(pump.resume().is_none(), "the wait reached the host");
-    assert_eq!(pump.output().unwrap(), (None, Seen::Bytes(b"bb".to_vec())));
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("the wait reached the host");
+    };
+    assert_eq!(output.unwrap(), (None, Seen::Bytes(b"bb".to_vec())));
     assert_eq!(buffers.view(c).data(), b"cc");
 }
 
@@ -200,8 +212,10 @@ fn an_ended_stream_and_an_empty_datagram_reach_the_host() {
     next_wait(&mut pump);
     fill(&mut pump, b"", false);
 
-    assert!(pump.resume().is_none());
-    let (datagram, end) = pump.output();
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("coroutine still running");
+    };
+    let (datagram, end) = output;
     assert_eq!(datagram.unwrap(), (Some(T), Seen::Datagram(Vec::new())));
     assert_eq!(end.unwrap(), (Some(T), Seen::Bytes(Vec::new())));
 
@@ -218,7 +232,9 @@ fn a_kept_request_is_answered_once() {
     let mut pump = Pump::<Dg, _, _>::new(coroutine, ReadBuffer::new(8, 8));
     assert!(pump.answer().is_none(), "nothing asked yet");
 
-    let (_, answer) = pump.resume().expect("a wait");
+    let PumpState::Yielded { request: _, answer } = pump.resume() else {
+        panic!("a wait");
+    };
     drop(answer);
 
     let answer = pump.answer().expect("still unanswered");
@@ -226,11 +242,13 @@ fn a_kept_request_is_answered_once() {
         now: Some(T),
         woken: NetWoken::Notified,
     };
-    answer.reply(DgReply::Wait(Ok(wake)));
+    answer.reply(DgOutput::Wait(Ok(wake)));
     assert!(pump.answer().is_none(), "answered");
 
-    assert!(pump.resume().is_none());
-    assert_eq!(pump.output().unwrap(), (Some(T), Seen::Notified));
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("coroutine still running");
+    };
+    assert_eq!(output.unwrap(), (Some(T), Seen::Notified));
     assert!(pump.answer().is_none(), "completed");
 }
 
@@ -239,7 +257,9 @@ fn a_kept_request_is_answered_once() {
 fn a_kept_request_never_answered_still_panics() {
     let coroutine = pin!(wait_once(0));
     let mut pump = Pump::<Dg, _, _>::new(coroutine, ReadBuffer::new(8, 8));
-    let (_, answer) = pump.resume().expect("a wait");
+    let PumpState::Yielded { request: _, answer } = pump.resume() else {
+        panic!("a wait");
+    };
     drop(answer);
     let _ = pump.answer();
     let _ = pump.resume();
@@ -254,26 +274,34 @@ fn a_send_hands_its_buffer_back_and_take_sorts_requests() {
     });
     let mut pump = Pump::<Dg, _, _>::new(coroutine, ReadBuffer::new(8, 8));
 
-    while let Some((ask, answer)) = pump.resume() {
-        let ask = match <Dg as Yields<NetBind>>::take(ask) {
-            Ok(_) => {
-                answer.reply(DgReply::Bind(Ok((H, "10.0.0.1:4000".parse().unwrap()))));
-                continue;
-            }
-            Err(ask) => ask,
-        };
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => {
+                let ask = match <Dg as Yields<NetBind>>::take(ask) {
+                    Ok(_) => {
+                        answer.reply(DgOutput::Bind(Ok((H, "10.0.0.1:4000".parse().unwrap()))));
+                        continue;
+                    }
+                    Err(ask) => ask,
+                };
 
-        match <Dg as Yields<NetSendTo>>::take(ask) {
-            Ok((handle, to, mut data)) => {
-                assert_eq!((handle, to, &data[..]), (H, peer(), &b"ping"[..]));
-                data.clear();
-                answer.reply(DgReply::SendTo(Ok(data)));
+                match <Dg as Yields<NetSendTo>>::take(ask) {
+                    Ok((handle, to, mut data)) => {
+                        assert_eq!((handle, to, &data[..]), (H, peer(), &b"ping"[..]));
+                        data.clear();
+                        answer.reply(DgOutput::SendTo(Ok(data)));
+                    }
+                    Err(_) => panic!("only a bind and a send"),
+                }
             }
-            Err(_) => panic!("only a bind and a send"),
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    let (handle, local, capacity) = pump.output().unwrap();
+    let (handle, local, capacity) = output.unwrap();
     assert_eq!((handle, local.port(), capacity), (H, 4000, 4));
 }
 
@@ -333,11 +361,17 @@ fn handles_past_the_limit_panic() {
 async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::Output {
     let mut pump = Pump::<Dg, _, _>::new(inner, buffer);
 
-    while let Some((ask, answer)) = pump.resume() {
-        ask.forward(IO, answer).await;
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => {
+                ask.forward(IO, answer).await;
+            }
+            PumpState::Complete(output) => break output,
+        }
     }
-
-    pump.output()
 }
 
 #[test]
@@ -357,16 +391,24 @@ fn a_wait_crosses_two_layers() {
         next_wait(&mut pump);
         fill(&mut pump, b"hello", true);
 
-        let (ask, answer) = pump.resume().expect("a wait");
+        let PumpState::Yielded {
+            request: ask,
+            answer,
+        } = pump.resume()
+        else {
+            panic!("a wait");
+        };
         assert!(matches!(ask, DgYield::Wait(_)));
         let woken = NetWoken::Deadline;
-        answer.reply(DgReply::Wait(Ok(NetWake {
+        answer.reply(DgOutput::Wait(Ok(NetWake {
             now: Some(T),
             woken,
         })));
 
-        assert!(pump.resume().is_none());
-        pump.output()
+        let PumpState::Complete(output) = pump.resume() else {
+            panic!("coroutine still running");
+        };
+        output
     };
     let hello = (Some(T), Seen::Datagram(b"hello".to_vec()));
     assert_eq!(datagram.unwrap(), hello);
@@ -392,8 +434,10 @@ fn bytes_left_below_a_layer_never_reach_the_host() {
     next_wait(&mut pump);
     fill(&mut pump, b"abcdefghij", false);
 
-    assert!(pump.resume().is_none(), "a second wait reached the host");
-    let (first, second, third) = pump.output();
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("a second wait reached the host");
+    };
+    let (first, second, third) = output;
     assert_eq!(first.unwrap(), (Some(T), Seen::Bytes(b"abcd".to_vec())));
     assert_eq!(second.unwrap(), (None, Seen::Bytes(b"efgh".to_vec())));
     assert_eq!(third.unwrap(), (None, Seen::Bytes(b"ij".to_vec())));
@@ -413,8 +457,10 @@ fn a_datagram_too_large_for_a_layer_is_dropped_whole() {
     next_wait(&mut pump);
     fill(&mut pump, b"fits", true);
 
-    assert!(pump.resume().is_none());
-    let (large, fits) = pump.output();
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("coroutine still running");
+    };
+    let (large, fits) = output;
     assert!(matches!(
         large,
         Err(NetError::BufferFull(ReadBufferFull(_)))
@@ -429,16 +475,24 @@ fn a_pump_runs_a_dyn_future() {
         Box::pin(async { Ok(IO.now().await) });
     let mut pump = Pump::<Dg, _, _>::new(boxed.as_mut(), ReadBuffer::new(8, 8));
 
-    let (ask, answer) = pump.resume().expect("a clock request");
+    let PumpState::Yielded {
+        request: ask,
+        answer,
+    } = pump.resume()
+    else {
+        panic!("a clock request");
+    };
     assert!(matches!(ask, DgYield::Now(())));
-    answer.reply(DgReply::Now(T));
+    answer.reply(DgOutput::Now(T));
 
-    assert!(pump.resume().is_none());
-    assert_eq!(pump.output().unwrap(), T);
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("coroutine still running");
+    };
+    assert_eq!(output.unwrap(), T);
 }
 
 vocab! {
-    Grouped, GroupedYield, GroupedReply {
+    Grouped, GroupedYield, GroupedOutput {
         Net(group io_free::net_group),
         Datagram(group io_free::datagram_group),
     }
@@ -463,8 +517,10 @@ fn a_grouped_wait_takes_unread_bytes() {
     buffer.filled(H, 2);
     let mut pump = Pump::<Grouped, _, _>::new(coroutine, &mut buffer);
 
-    assert!(pump.resume().is_none(), "the wait reached the host");
-    assert_eq!(pump.output().unwrap(), (None, b"ok".to_vec()));
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("the wait reached the host");
+    };
+    assert_eq!(output.unwrap(), (None, b"ok".to_vec()));
 
     let ask = <Grouped as Yields<NetWait>>::wrap(NetWaitFor::one(H, None));
     let ask = <Grouped as Yields<NetRead>>::take(ask).expect_err("not a read");

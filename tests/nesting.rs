@@ -12,13 +12,13 @@ use io_free::{
     forward::Relay,
     io::Io,
     net::*,
-    pump::Pump,
+    pump::{Pump, PumpState},
     vocab,
     vocab::Vocab,
 };
 
 vocab! {
-    Lay, LayYield, LayReply {
+    Lay, LayYield, LayOutput {
         Read(NetRead),
         Write(NetWrite),
         TlsUpgrade(NetTlsUpgrade),
@@ -26,7 +26,7 @@ vocab! {
 }
 
 vocab! {
-    Lines, LinesYield, LinesReply {
+    Lines, LinesYield, LinesOutput {
         Read(NetRead),
         Write(NetWrite),
     }
@@ -46,11 +46,17 @@ where
 {
     let mut pump = Pump::<W, _, _>::new(inner, buffer);
 
-    while let Some((ask, answer)) = pump.resume() {
-        W::forward(ask, io, answer).await;
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => {
+                W::forward(ask, io, answer).await;
+            }
+            PumpState::Complete(output) => break output,
+        }
     }
-
-    pump.output()
 }
 
 /// A layer passing every request of `inner`, pinned by the caller, down,
@@ -80,37 +86,43 @@ fn peer<F: Future>(coroutine: F, incoming: &[u8], chunk: usize) -> (F::Output, P
     let mut incoming = incoming.to_vec();
     let mut peer = Peer::default();
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            LayYield::Read((handle, _)) if incoming.is_empty() => {
-                peer.asked.push("read");
-                peer.stalled += 1;
-                let _ = handle;
-                answer.fail::<NetRead>(NetError::Interrupted);
-            }
-            LayYield::Read((handle, _)) => {
-                peer.asked.push("read");
-                let spare = answer.spare(handle).unwrap();
-                let n = chunk.min(incoming.len()).min(spare.len());
-                spare[..n].copy_from_slice(&incoming[..n]);
-                incoming.drain(..n);
-                answer.filled(handle, n);
-            }
-            LayYield::Write((_, bytes)) => {
-                peer.asked.push("write");
-                peer.written.extend(bytes);
-                answer.reply(LayReply::Write(Ok(())));
-            }
-            LayYield::TlsUpgrade((_, host, alpn)) => {
-                assert_eq!(host, TARGET);
-                assert_eq!(alpn, [ALPN]);
-                peer.asked.push("upgrade");
-                answer.reply(LayReply::TlsUpgrade(Ok(())));
-            }
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                LayYield::Read((handle, _)) if incoming.is_empty() => {
+                    peer.asked.push("read");
+                    peer.stalled += 1;
+                    let _ = handle;
+                    answer.fail::<NetRead>(NetError::Interrupted);
+                }
+                LayYield::Read((handle, _)) => {
+                    peer.asked.push("read");
+                    let spare = answer.spare(handle).unwrap();
+                    let n = chunk.min(incoming.len()).min(spare.len());
+                    spare[..n].copy_from_slice(&incoming[..n]);
+                    incoming.drain(..n);
+                    answer.filled(handle, n);
+                }
+                LayYield::Write((_, bytes)) => {
+                    peer.asked.push("write");
+                    peer.written.extend(bytes);
+                    answer.reply(LayOutput::Write(Ok(())));
+                }
+                LayYield::TlsUpgrade((_, host, alpn)) => {
+                    assert_eq!(host, TARGET);
+                    assert_eq!(alpn, [ALPN]);
+                    peer.asked.push("upgrade");
+                    answer.reply(LayOutput::TlsUpgrade(Ok(())));
+                }
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    (pump.output(), peer)
+    (output, peer)
 }
 
 /// Reads one line through `read_until`.
@@ -256,18 +268,26 @@ fn the_end_of_the_stream_crosses_the_layers() {
     let mut pump = Pump::<Lay, _, _>::new(coroutine, ReadBuffer::new(64, 64));
     let mut reads = 0;
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        let LayYield::Read((handle, _)) = ask else {
-            panic!("unexpected request");
-        };
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => {
+                let LayYield::Read((handle, _)) = ask else {
+                    panic!("unexpected request");
+                };
 
-        reads += 1;
-        let bytes: &[u8] = if reads == 1 { b"one\ntw" } else { b"" };
-        answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
-        answer.filled(handle, bytes.len());
-    }
+                reads += 1;
+                let bytes: &[u8] = if reads == 1 { b"one\ntw" } else { b"" };
+                answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                answer.filled(handle, bytes.len());
+            }
+            PumpState::Complete(output) => break output,
+        }
+    };
 
-    let (first, second) = pump.output();
+    let (first, second) = output;
     assert_eq!(first.unwrap(), b"one");
     assert!(matches!(second, Err(NetError::Eof)), "{second:?}");
     assert_eq!(reads, 2);

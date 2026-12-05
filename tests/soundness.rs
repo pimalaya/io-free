@@ -21,13 +21,13 @@ use io_free::{
     driver::{CoroutineState, Driver},
     io::Io,
     net::*,
-    pump::Pump,
+    pump::{Pump, PumpState},
     vocab,
     vocab::Yields,
 };
 
 vocab! {
-    App, AppYield, AppReply {
+    App, AppYield, AppOutput {
         Read(NetRead),
         Write(NetWrite),
         Connect(NetConnect),
@@ -35,7 +35,7 @@ vocab! {
 }
 
 vocab! {
-    Wire, WireYield, WireReply {
+    Wire, WireYield, WireOutput {
         Read(NetRead),
         Write(NetWrite),
         Connect(NetConnect),
@@ -65,9 +65,11 @@ fn message(payload: Box<dyn Any + Send>) -> String {
 fn cloned_waker_outlives_the_pump() {
     let coroutine = pin!(poll_fn(|cx| Poll::Ready(cx.waker().clone())));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    assert!(pump.resume().is_none());
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("coroutine still running");
+    };
 
-    let waker = pump.output();
+    let waker = output;
     poll_read_with(&waker);
 }
 
@@ -83,7 +85,7 @@ fn borrowed_waker_in_another_context() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// A coroutine lends the pump's waker to two scoped threads, each polling
@@ -108,7 +110,7 @@ fn borrowed_waker_shared_by_two_threads() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// A future pending without asking anything, such as a runtime's timer:
@@ -118,7 +120,7 @@ fn borrowed_waker_shared_by_two_threads() {
 fn foreign_future() {
     let coroutine = pin!(std::future::pending::<()>());
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// A request asked through another vocabulary than the pump's.
@@ -127,7 +129,7 @@ fn foreign_future() {
 fn another_vocabulary() {
     let coroutine = pin!(Io::<Wire>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// Two requests polled within one poll: the slot holds one.
@@ -145,7 +147,7 @@ fn two_requests_in_flight() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// A peek polled while a read waits in the slot: the read must not be
@@ -164,7 +166,7 @@ fn peek_behind_a_request_in_flight() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// The same with the peek-or-read of `read_until`: the read waiting in the
@@ -183,7 +185,7 @@ fn peek_or_read_behind_a_request_in_flight() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// The host drops the pump and the coroutine while a write borrowing the
@@ -197,7 +199,11 @@ fn dropped_pump_mid_request() {
     });
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    let Some((AppYield::Write((_, pieces)), _)) = pump.resume() else {
+    let PumpState::Yielded {
+        request: AppYield::Write((_, pieces)),
+        answer: _,
+    } = pump.resume()
+    else {
         panic!("expected a write");
     };
 
@@ -221,9 +227,11 @@ fn reply_never_read() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    let (_, answer) = pump.resume().expect("a read");
+    let PumpState::Yielded { request: _, answer } = pump.resume() else {
+        panic!("a read");
+    };
     answer.filled(Handle(0), 0);
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// The host resumes without answering the request.
@@ -232,7 +240,9 @@ fn reply_never_read() {
 fn resume_without_reply() {
     let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    let (_, answer) = pump.resume().expect("a read");
+    let PumpState::Yielded { request: _, answer } = pump.resume() else {
+        panic!("a read");
+    };
     drop(answer);
     pump.resume();
 }
@@ -243,8 +253,10 @@ fn resume_without_reply() {
 fn reply_of_another_kind() {
     let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    let (_, answer) = pump.resume().expect("a read");
-    answer.reply(AppReply::Write(Ok(())));
+    let PumpState::Yielded { request: _, answer } = pump.resume() else {
+        panic!("a read");
+    };
+    answer.reply(AppOutput::Write(Ok(())));
     pump.resume();
 }
 
@@ -263,7 +275,11 @@ fn endless_peer_fills_the_buffer() {
     let mut total = 0;
 
     let full = loop {
-        let Some((AppYield::Read((handle, _)), mut answer)) = pump.resume() else {
+        let PumpState::Yielded {
+            request: AppYield::Read((handle, _)),
+            mut answer,
+        } = pump.resume()
+        else {
             panic!("expected a read");
         };
 
@@ -319,11 +335,17 @@ where
 {
     let mut pump = Pump::<App, _, _>::new(inner, buffer);
 
-    while let Some((ask, answer)) = pump.resume() {
-        ask.forward(io, answer).await;
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => {
+                ask.forward(io, answer).await;
+            }
+            PumpState::Complete(output) => break output,
+        }
     }
-
-    pump.output()
 }
 
 /// An echo server, one byte per read.
@@ -332,25 +354,29 @@ fn echo<F: Future>(coroutine: F) -> F::Output {
     let mut pump = Pump::<Wire, _, _>::new(coroutine, ReadBuffer::new(1, 1024));
     let mut outbox = Vec::new();
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            WireYield::Connect(_) => answer.reply(WireReply::Connect(Ok(Handle(0)))),
-            WireYield::Write((_, pieces)) => {
-                outbox.extend_from_slice(&pieces);
-                answer.reply(WireReply::Write(Ok(())));
-            }
-            WireYield::Read((handle, _)) => {
-                let mut answer = answer;
-                let spare = answer.spare(handle).unwrap();
-                let n = 1.min(outbox.len()).min(spare.len());
-                spare[..n].copy_from_slice(&outbox[..n]);
-                outbox.drain(..n);
-                answer.filled(handle, n);
-            }
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                WireYield::Connect(_) => answer.reply(WireOutput::Connect(Ok(Handle(0)))),
+                WireYield::Write((_, pieces)) => {
+                    outbox.extend_from_slice(&pieces);
+                    answer.reply(WireOutput::Write(Ok(())));
+                }
+                WireYield::Read((handle, _)) => {
+                    let mut answer = answer;
+                    let spare = answer.spare(handle).unwrap();
+                    let n = 1.min(outbox.len()).min(spare.len());
+                    spare[..n].copy_from_slice(&outbox[..n]);
+                    outbox.drain(..n);
+                    answer.filled(handle, n);
+                }
+            },
+            PumpState::Complete(output) => break output,
         }
     }
-
-    pump.output()
 }
 
 /// Borrowed writes and split reads, driven directly.
@@ -434,7 +460,11 @@ fn request_abandoned_within_its_poll() {
     });
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    let Some((AppYield::Write((_, bytes)), _)) = pump.resume() else {
+    let PumpState::Yielded {
+        request: AppYield::Write((_, bytes)),
+        answer: _,
+    } = pump.resume()
+    else {
         panic!("expected a write");
     };
 
@@ -484,7 +514,11 @@ fn request_leaked_within_its_poll() {
     });
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    let Some((AppYield::Write((_, bytes)), _)) = pump.resume() else {
+    let PumpState::Yielded {
+        request: AppYield::Write((_, bytes)),
+        answer: _,
+    } = pump.resume()
+    else {
         panic!("expected a write");
     };
 
@@ -516,7 +550,7 @@ fn reply_handed_to_a_peek() {
         driver.resume(None),
         CoroutineState::Peeking(Handle(0))
     ));
-    driver.resume(Some(AppReply::Write(Ok(()))));
+    driver.resume(Some(AppOutput::Write(Ok(()))));
 }
 
 /// A peek resumed with nothing.
@@ -574,7 +608,7 @@ fn completed_with_a_peek_in_flight() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// A coroutine completing while the peek-or-read of `read_until` is still
@@ -590,7 +624,7 @@ fn completed_with_a_peek_or_read_in_flight() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// A reply aligned wider than any reply of `App`.
@@ -601,12 +635,12 @@ pub struct Wide(u8);
 pub enum WideRequest {}
 
 impl io_free::vocab::Request for WideRequest {
-    type Ask = ();
-    type Reply<'a> = Wide;
+    type Params = ();
+    type Output<'a> = Wide;
 }
 
 vocab! {
-    Big, BigYield, BigReply {
+    Big, BigYield, BigOutput {
         Wide(WideRequest),
     }
 }
@@ -616,9 +650,9 @@ vocab! {
 #[test]
 #[should_panic(expected = "polled by another vocabulary")]
 fn another_vocabulary_aligned_wider() {
-    let coroutine = pin!(Io::<Big>::new().ask::<WideRequest, _, _>((), |Wide(n)| n));
+    let coroutine = pin!(Io::<Big>::new().r#yield::<WideRequest, _, _>((), |Wide(n)| n));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// Another thread reads the slot's header through the borrowed waker while
@@ -647,7 +681,11 @@ fn slot_written_while_another_thread_reads_its_header() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
-    let Some((AppYield::Read((Handle(7), None)), _)) = pump.resume() else {
+    let PumpState::Yielded {
+        request: AppYield::Read((Handle(7), None)),
+        answer: _,
+    } = pump.resume()
+    else {
         panic!("expected the driver's read");
     };
 }
@@ -664,7 +702,7 @@ fn reply_of_another_kind_handed_to_a_peek_or_read() {
     };
 
     assert!(matches!(read(Handle(0)), AppYield::Read((Handle(0), None))));
-    driver.resume(Some(AppReply::Write(Ok(()))));
+    driver.resume(Some(AppOutput::Write(Ok(()))));
 }
 
 /// A peek or read answers to a view lent and to a read replied alike: a
@@ -686,7 +724,7 @@ fn a_peek_or_read_takes_a_view_or_a_read() {
 
     buffer.spare(Handle(0)).unwrap()[0] = b'x';
     buffer.filled(Handle(0), 1);
-    let reply = AppReply::Read(Ok(buffer.view(Handle(0))));
+    let reply = AppOutput::Read(Ok(buffer.view(Handle(0))));
     let CoroutineState::Complete(Ok(byte)) = driver.resume(Some(reply)) else {
         panic!("expected the byte");
     };
@@ -695,7 +733,7 @@ fn a_peek_or_read_takes_a_view_or_a_read() {
 }
 
 vocab! {
-    Push, PushYield, PushReply {
+    Push, PushYield, PushOutput {
         Read(NetRead),
         Wait(io_free::datagram::NetWait),
     }
@@ -773,7 +811,7 @@ fn unread_bytes_never_read() {
     driver.wake(Handle(0), buffer.view(Handle(0)));
 }
 
-/// A wait asked as a plain request through `Io::ask` takes unread bytes
+/// A wait asked as a plain request through `Io::r#yield` takes unread bytes
 /// as `Io::wait` does: the generic leaf builds the reply with the
 /// request's own `wake`.
 #[test]
@@ -783,7 +821,7 @@ fn a_wait_asked_through_ask_takes_unread_bytes() {
     let mut buffer = ReadBuffer::new(4, 4);
     stream(&mut buffer, b"ab");
     let wait = NetWaitFor::one(Handle(0), None);
-    let coroutine = pin!(Io::<Push>::new().ask::<NetWait, _, _>(wait, |reply| {
+    let coroutine = pin!(Io::<Push>::new().r#yield::<NetWait, _, _>(wait, |reply| {
         let wake = reply.unwrap();
 
         match wake.woken {
@@ -796,8 +834,10 @@ fn a_wait_asked_through_ask_takes_unread_bytes() {
         }
     }));
     let mut pump = Pump::<Push, _, _>::new(coroutine, &mut buffer);
-    assert!(pump.resume().is_none(), "the wait reached the host");
-    assert_eq!(pump.output(), (None, Handle(0), b"ab".to_vec()));
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("the wait reached the host");
+    };
+    assert_eq!(output, (None, Handle(0), b"ab".to_vec()));
     drop(pump);
     assert_eq!(buffer.view(Handle(0)).data(), b"b");
 }
@@ -806,8 +846,8 @@ fn a_wait_asked_through_ask_takes_unread_bytes() {
 pub enum Unwakeable {}
 
 impl io_free::vocab::Request for Unwakeable {
-    type Ask = Handle;
-    type Reply<'a> = ();
+    type Params = Handle;
+    type Output<'a> = ();
 
     fn unread_handles(handle: &Handle) -> &[Handle] {
         core::slice::from_ref(handle)
@@ -815,7 +855,7 @@ impl io_free::vocab::Request for Unwakeable {
 }
 
 vocab! {
-    Half, HalfYield, HalfReply {
+    Half, HalfYield, HalfOutput {
         Unwakeable(Unwakeable),
     }
 }
@@ -827,9 +867,9 @@ vocab! {
 fn a_request_with_unread_handles_and_no_wake() {
     let mut buffer = ReadBuffer::new(4, 4);
     stream(&mut buffer, b"ab");
-    let coroutine = pin!(Io::<Half>::new().ask::<Unwakeable, _, _>(Handle(0), |()| ()));
+    let coroutine = pin!(Io::<Half>::new().r#yield::<Unwakeable, _, _>(Handle(0), |()| ()));
     let mut pump = Pump::<Half, _, _>::new(coroutine, &mut buffer);
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 /// Waits answered by the pump from unread bytes, then by the host, the
@@ -862,11 +902,17 @@ fn waits_answered_from_unread_bytes_and_by_the_host() {
     async fn layer<F: Future>(inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output {
         let mut pump = Pump::<Push, _, _>::new(inner, buffer);
 
-        while let Some((ask, answer)) = pump.resume() {
-            ask.forward(Io::<Push>::new(), answer).await;
+        loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    answer,
+                } => {
+                    ask.forward(Io::<Push>::new(), answer).await;
+                }
+                PumpState::Complete(output) => break output,
+            }
         }
-
-        pump.output()
     }
 
     let expected = [b"ab", b"cd", b"ef", b"gh"].map(|bytes| bytes.to_vec());
@@ -888,15 +934,21 @@ fn waits_answered_from_unread_bytes_and_by_the_host() {
 
             let mut pump = Pump::<Push, _, _>::new(coroutine, &mut below);
 
-            while let Some((ask, mut answer)) = pump.resume() {
-                assert!(<Push as Yields<NetWait>>::take(ask).is_ok());
-                hosted += 1;
-                let bytes: &[u8] = [b"abcd", b"efgh"][hosted - 1];
-                answer.spare(Handle(0)).unwrap()[..4].copy_from_slice(bytes);
-                answer.streamed(Handle(0), 4, std::time::Duration::ZERO);
+            loop {
+                match pump.resume() {
+                    PumpState::Yielded {
+                        request: ask,
+                        mut answer,
+                    } => {
+                        assert!(<Push as Yields<NetWait>>::take(ask).is_ok());
+                        hosted += 1;
+                        let bytes: &[u8] = [b"abcd", b"efgh"][hosted - 1];
+                        answer.spare(Handle(0)).unwrap()[..4].copy_from_slice(bytes);
+                        answer.streamed(Handle(0), 4, std::time::Duration::ZERO);
+                    }
+                    PumpState::Complete(output) => break output,
+                }
             }
-
-            pump.output()
         };
 
         assert_eq!((seen, hosted), (expected.to_vec(), 2), "layered: {layered}");

@@ -90,11 +90,12 @@
 //! ) -> F::Output {
 //!     let mut pump = Pump::<Inner, _, _>::new(inner, buffer);
 //!
-//!     while let Some((ask, answer)) = pump.resume() {
-//!         ask.forward(io, answer).await;
+//!     loop {
+//!         match pump.resume() {
+//!             PumpState::Yielded { request, answer } => request.forward(io, answer).await,
+//!             PumpState::Complete(output) => break output,
+//!         }
 //!     }
-//!
-//!     pump.output()
 //! }
 //!
 //! let mut buffer = ReadBuffer::new(8, 64);

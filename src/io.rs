@@ -8,7 +8,7 @@ use alloc::{string::String, vec::Vec};
 
 use crate::{
     datagram::{NetBind, NetSendTo, NetWait, NetWaitFor, NetWake},
-    driver::{Ask, Peek, PeekOrRead},
+    driver::{Peek, PeekOrRead, Yielding},
     net::{
         Handle, NetClose, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite,
         ReadView, TlsUpgradeUnread,
@@ -28,7 +28,7 @@ pub const WRITE_CHUNK: usize = 64 * 1024;
 pub type AsIs<T> = fn(T) -> T;
 
 /// The reply of a bind: the socket's handle and its local address.
-type BindReply = Result<(Handle, SocketAddr), NetError>;
+type BindOutput = Result<(Handle, SocketAddr), NetError>;
 
 /// A zero-sized token carrying the vocabulary, so callers infer it.
 pub struct Io<V>(PhantomData<fn() -> V>);
@@ -53,16 +53,16 @@ impl<V: Vocab> Io<V> {
         Self(PhantomData)
     }
 
-    /// Asks `ask`; `then` sees the reply and returns what outlives it.
+    /// Asks `r#yield`; `then` sees the reply and returns what outlives it.
     ///
     /// The reply may borrow the host's buffers, hence the closure.
-    pub fn ask<Q, F, T>(self, ask: Q::Ask, then: F) -> Ask<V, Q, F>
+    pub fn r#yield<Q, F, T>(self, ask: Q::Params, then: F) -> Yielding<V, Q, F>
     where
         V: Yields<Q>,
         Q: Request,
-        F: for<'r> FnOnce(Q::Reply<'r>) -> T,
+        F: for<'r> FnOnce(Q::Output<'r>) -> T,
     {
-        Ask::new(ask, then)
+        Yielding::new(ask, then)
     }
 
     /// Asks for more bytes.
@@ -151,7 +151,7 @@ impl<V: Vocab> Io<V> {
         F: for<'r> FnOnce(ReadView<'r>) -> T,
     {
         let then = move |reply: Result<ReadView<'_>, NetError>| reply.map(then);
-        Ask::<V, NetRead, _>::new((handle, timeout), then)
+        Yielding::<V, NetRead, _>::new((handle, timeout), then)
     }
 
     /// Writes every piece, in order, copied in chunks of [`WRITE_CHUNK`].
@@ -221,22 +221,22 @@ impl<V: Vocab> Io<V> {
         self,
         handle: Handle,
         chunk: Vec<u8>,
-    ) -> Ask<V, NetWrite, AsIs<Result<(), NetError>>>
+    ) -> Yielding<V, NetWrite, AsIs<Result<(), NetError>>>
     where
         V: Yields<NetWrite>,
     {
-        Ask::new((handle, chunk), |reply| reply)
+        Yielding::new((handle, chunk), |reply| reply)
     }
 
     /// Opens a stream.
     pub fn connect(
         self,
         endpoint: NetEndpoint,
-    ) -> Ask<V, NetConnect, AsIs<Result<Handle, NetError>>>
+    ) -> Yielding<V, NetConnect, AsIs<Result<Handle, NetError>>>
     where
         V: Yields<NetConnect>,
     {
-        Ask::new(endpoint, |reply| reply)
+        Yielding::new(endpoint, |reply| reply)
     }
 
     /// Upgrades an open stream to TLS, verifying the certificate against
@@ -261,48 +261,52 @@ impl<V: Vocab> Io<V> {
         }
 
         let ask = (handle, host, alpn);
-        self.ask::<NetTlsUpgrade, _, _>(ask, |reply| reply).await
+        self.r#yield::<NetTlsUpgrade, _, _>(ask, |reply| reply)
+            .await
     }
 
     /// Closes a stream.
-    pub fn close(self, handle: Handle) -> Ask<V, NetClose, AsIs<Result<(), NetError>>>
+    pub fn close(self, handle: Handle) -> Yielding<V, NetClose, AsIs<Result<(), NetError>>>
     where
         V: Yields<NetClose>,
     {
-        Ask::new(handle, |reply| reply)
+        Yielding::new(handle, |reply| reply)
     }
 
     /// Runs a program to its end.
-    pub fn exec(self, command: ProcessCommand) -> Ask<V, ProcessExec, AsIs<ProcessOutput>>
+    pub fn exec(self, command: ProcessCommand) -> Yielding<V, ProcessExec, AsIs<ProcessOutput>>
     where
         V: Yields<ProcessExec>,
     {
-        Ask::new(command, |output| output)
+        Yielding::new(command, |output| output)
     }
 
     /// Reads the host's monotonic clock.
-    pub fn now(self) -> Ask<V, TimeNow, AsIs<Duration>>
+    pub fn now(self) -> Yielding<V, TimeNow, AsIs<Duration>>
     where
         V: Yields<TimeNow>,
     {
-        Ask::new((), |now| now)
+        Yielding::new((), |now| now)
     }
 
     /// Sleeps for `duration`, unless the host interrupts it.
-    pub fn sleep(self, duration: Duration) -> Ask<V, TimeSleep, AsIs<Result<(), TimeInterrupted>>>
+    pub fn sleep(
+        self,
+        duration: Duration,
+    ) -> Yielding<V, TimeSleep, AsIs<Result<(), TimeInterrupted>>>
     where
         V: Yields<TimeSleep>,
     {
-        Ask::new(duration, |reply| reply)
+        Yielding::new(duration, |reply| reply)
     }
 
     /// Binds a datagram socket on `local`; gives its handle and the address
     /// it was bound to.
-    pub fn bind(self, local: SocketAddr) -> Ask<V, NetBind, AsIs<BindReply>>
+    pub fn bind(self, local: SocketAddr) -> Yielding<V, NetBind, AsIs<BindOutput>>
     where
         V: Yields<NetBind>,
     {
-        Ask::new(local, |reply| reply)
+        Yielding::new(local, |reply| reply)
     }
 
     /// Sends `datagram` to `peer`, handed to the host as it is; the host
@@ -312,11 +316,11 @@ impl<V: Vocab> Io<V> {
         handle: Handle,
         peer: SocketAddr,
         datagram: Vec<u8>,
-    ) -> Ask<V, NetSendTo, AsIs<Result<Vec<u8>, NetError>>>
+    ) -> Yielding<V, NetSendTo, AsIs<Result<Vec<u8>, NetError>>>
     where
         V: Yields<NetSendTo>,
     {
-        Ask::new((handle, peer, datagram), |reply| reply)
+        Yielding::new((handle, peer, datagram), |reply| reply)
     }
 
     /// Waits for the first of a datagram or bytes on the watched handles,
@@ -327,7 +331,7 @@ impl<V: Vocab> Io<V> {
     /// order, with no clock ([`NetWake::now`] is `None`). A peer having
     /// nothing more to send is never waited on.
     ///
-    /// The wait asked through [`Self::ask`], with `then` mapped over the
+    /// The wait asked through [`Self::r#yield`](#method.yield), with `then` mapped over the
     /// reply's `Ok`.
     pub fn wait<F, T>(self, wait: NetWaitFor, then: F) -> impl Future<Output = Result<T, NetError>>
     where
@@ -335,6 +339,6 @@ impl<V: Vocab> Io<V> {
         F: for<'r> FnOnce(NetWake<'r>) -> T,
     {
         let then = move |reply: Result<NetWake<'_>, NetError>| reply.map(then);
-        Ask::<V, NetWait, _>::new(wait, then)
+        Yielding::<V, NetWait, _>::new(wait, then)
     }
 }

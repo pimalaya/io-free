@@ -7,17 +7,24 @@ use std::{
     time::Duration,
 };
 
-use io_free::{buffer::ReadBuffer, io::Io, net::*, pump::Pump, time::*, vocab};
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::*,
+    pump::{Pump, PumpState},
+    time::*,
+    vocab,
+};
 
 vocab! {
-    App, AppYield, AppReply {
+    App, AppYield, AppOutput {
         Net(group io_free::net_group),
         Now(TimeNow),
     }
 }
 
 vocab! {
-    Bytes, BytesYield, BytesReply {
+    Bytes, BytesYield, BytesOutput {
         Net(group io_free::net_group),
     }
 }
@@ -28,14 +35,18 @@ vocab! {
 async fn frozen<F: Future>(inner: Pin<&mut F>) -> F::Output {
     let mut pump = Pump::<App, _, _>::new(inner, ReadBuffer::new(4, 64));
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            AppYield::Net(ask) => ask.forward(Io::<Bytes>::new(), answer).await,
-            AppYield::Now(()) => answer.reply(AppReply::Now(Duration::from_secs(42))),
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                AppYield::Net(ask) => ask.forward(Io::<Bytes>::new(), answer).await,
+                AppYield::Now(()) => answer.reply(AppOutput::Now(Duration::from_secs(42))),
+            },
+            PumpState::Complete(output) => break output,
         }
     }
-
-    pump.output()
 }
 
 #[test]
@@ -59,23 +70,29 @@ fn a_group_forwards_from_a_vocabulary_embedding_it() {
     let mut pump = Pump::<Bytes, _, _>::new(coroutine, ReadBuffer::new(64, 64));
     let mut written = Vec::new();
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            BytesYield::Net(NetYield::Connect(_)) => {
-                answer.reply(BytesReply::Net(NetReply::Connect(Ok(Handle(1)))));
-            }
-            BytesYield::Net(NetYield::Write((_, bytes))) => {
-                written.extend(bytes);
-                answer.reply(BytesReply::Net(NetReply::Write(Ok(()))));
-            }
-            BytesYield::Net(NetYield::Read((handle, _))) => {
-                answer.spare(handle).unwrap()[..5].copy_from_slice(b"pong\n");
-                answer.filled(handle, 5);
-            }
-            BytesYield::Net(_) => panic!("unexpected request"),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                BytesYield::Net(NetYield::Connect(_)) => {
+                    answer.reply(BytesOutput::Net(NetOutput::Connect(Ok(Handle(1)))));
+                }
+                BytesYield::Net(NetYield::Write((_, bytes))) => {
+                    written.extend(bytes);
+                    answer.reply(BytesOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                BytesYield::Net(NetYield::Read((handle, _))) => {
+                    answer.spare(handle).unwrap()[..5].copy_from_slice(b"pong\n");
+                    answer.filled(handle, 5);
+                }
+                BytesYield::Net(_) => panic!("unexpected request"),
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    assert_eq!(pump.output(), (b"pong".to_vec(), Duration::from_secs(42)));
+    assert_eq!(output, (b"pong".to_vec(), Duration::from_secs(42)));
     assert_eq!(written, b"ping\n");
 }

@@ -9,21 +9,21 @@ use io_free::{
     io::Io,
     net::*,
     process::*,
-    pump::Pump,
+    pump::{Pump, PumpState},
     time::*,
     vocab,
     vocab::Yields,
 };
 
 vocab! {
-    Grouped, GroupedYield, GroupedReply {
+    Grouped, GroupedYield, GroupedOutput {
         Net(group io_free::net_group),
         Exec(ProcessExec),
     }
 }
 
 vocab! {
-    Inner, InnerYield, InnerReply {
+    Inner, InnerYield, InnerOutput {
         /// Reads a stream.
         Read(NetRead),
         Write(NetWrite),
@@ -67,29 +67,35 @@ fn a_group_travels_in_one_variant() {
     let mut pump = Pump::<Grouped, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut asked = Vec::new();
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            GroupedYield::Net(NetYield::Connect(_)) => {
-                asked.push("connect");
-                answer.reply(GroupedReply::Net(NetReply::Connect(Ok(Handle(1)))));
-            }
-            GroupedYield::Net(NetYield::Close(_)) => {
-                asked.push("close");
-                answer.reply(<Grouped as Yields<NetClose>>::reply(Ok(())));
-            }
-            GroupedYield::Net(_) => panic!("unexpected network request"),
-            GroupedYield::Exec(_) => {
-                asked.push("exec");
-                let output = ProcessOutput {
-                    status: Some(3),
-                    ..Default::default()
-                };
-                answer.reply(GroupedReply::Exec(output));
-            }
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                GroupedYield::Net(NetYield::Connect(_)) => {
+                    asked.push("connect");
+                    answer.reply(GroupedOutput::Net(NetOutput::Connect(Ok(Handle(1)))));
+                }
+                GroupedYield::Net(NetYield::Close(_)) => {
+                    asked.push("close");
+                    answer.reply(<Grouped as Yields<NetClose>>::reply(Ok(())));
+                }
+                GroupedYield::Net(_) => panic!("unexpected network request"),
+                GroupedYield::Exec(_) => {
+                    asked.push("exec");
+                    let output = ProcessOutput {
+                        status: Some(3),
+                        ..Default::default()
+                    };
+                    answer.reply(GroupedOutput::Exec(output));
+                }
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    assert_eq!(pump.output(), Some(3));
+    assert_eq!(output, Some(3));
     assert_eq!(asked, ["connect", "close", "exec"]);
 }
 
@@ -136,7 +142,7 @@ where
 }
 
 vocab! {
-    Outer, OuterYield, OuterReply {
+    Outer, OuterYield, OuterOutput {
         Read(NetRead),
         Write(NetWrite),
         Connect(NetConnect),
@@ -154,11 +160,19 @@ macro_rules! relay {
         async {
             let mut pump = Pump::<$w, _, _>::new($inner, $buffer);
 
-            while let Some((ask, answer)) = pump.resume() {
-                ask.forward($io, answer).await;
-            }
+            let output = loop {
+                match pump.resume() {
+                    PumpState::Yielded {
+                        request: ask,
+                        answer,
+                    } => {
+                        ask.forward($io, answer).await;
+                    }
+                    PumpState::Complete(output) => break output,
+                }
+            };
 
-            (pump.output(), pump.buffers().is_empty())
+            (output, pump.buffers().is_empty())
         }
     };
 }
@@ -172,24 +186,30 @@ fn forward_skips_a_gated_out_entry() {
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut echo = Vec::new();
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            OuterYield::Connect(_) => answer.reply(OuterReply::Connect(Ok(Handle(2)))),
-            OuterYield::Write((_, pieces)) => {
-                echo.extend(pieces);
-                answer.reply(OuterReply::Write(Ok(())));
-            }
-            OuterYield::Read((handle, _)) => {
-                let mut answer = answer;
-                let spare = answer.spare(handle).unwrap();
-                spare[..echo.len()].copy_from_slice(&echo);
-                answer.filled(handle, echo.len());
-            }
-            OuterYield::Close(_) => panic!("unexpected close"),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                OuterYield::Connect(_) => answer.reply(OuterOutput::Connect(Ok(Handle(2)))),
+                OuterYield::Write((_, pieces)) => {
+                    echo.extend(pieces);
+                    answer.reply(OuterOutput::Write(Ok(())));
+                }
+                OuterYield::Read((handle, _)) => {
+                    let mut answer = answer;
+                    let spare = answer.spare(handle).unwrap();
+                    spare[..echo.len()].copy_from_slice(&echo);
+                    answer.filled(handle, echo.len());
+                }
+                OuterYield::Close(_) => panic!("unexpected close"),
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    assert_eq!(pump.output(), (b'!', true));
+    assert_eq!(output, (b'!', true));
 }
 
 /// The layer's buffer is full: the inner read fails, the bytes below stay.
@@ -207,16 +227,24 @@ fn forward_answers_buffer_full_to_the_inner_read() {
     let coroutine = pin!(layer);
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
 
-    while let Some((ask, answer)) = pump.resume() {
-        let OuterYield::Read((handle, _)) = ask else {
-            panic!("expected a read");
-        };
-        let mut answer = answer;
-        answer.spare(handle).unwrap()[..2].copy_from_slice(b"ab");
-        answer.filled(handle, 2);
-    }
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => {
+                let OuterYield::Read((handle, _)) = ask else {
+                    panic!("expected a read");
+                };
+                let mut answer = answer;
+                answer.spare(handle).unwrap()[..2].copy_from_slice(b"ab");
+                answer.filled(handle, 2);
+            }
+            PumpState::Complete(output) => break output,
+        }
+    };
 
-    let (read, _) = pump.output();
+    let (read, _) = output;
     assert!(matches!(read, Err(NetError::BufferFull(ReadBufferFull(2)))));
     assert_eq!(pump.buffers().view(Handle(0)).data(), b"ab");
 }
@@ -267,32 +295,46 @@ fn forward_takes_an_empty_spare_for_a_full_buffer() {
         let io = Io::<Outer>::new();
         let mut pump = Pump::<Inner, _, _>::new(inner, &mut buffer);
 
-        while let Some((ask, answer)) = pump.resume() {
-            ask.forward(io, answer).await;
+        loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    answer,
+                } => {
+                    ask.forward(io, answer).await;
+                }
+                PumpState::Complete(output) => break output,
+            }
         }
-
-        pump.output()
     };
 
     let coroutine = pin!(layer);
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
 
-    while let Some((ask, answer)) = pump.resume() {
-        let OuterYield::Read((handle, _)) = ask else {
-            panic!("expected a read");
-        };
-        let mut answer = answer;
-        answer.spare(handle).unwrap()[..2].copy_from_slice(b"ab");
-        answer.filled(handle, 2);
-    }
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => {
+                let OuterYield::Read((handle, _)) = ask else {
+                    panic!("expected a read");
+                };
+                let mut answer = answer;
+                answer.spare(handle).unwrap()[..2].copy_from_slice(b"ab");
+                answer.filled(handle, 2);
+            }
+            PumpState::Complete(output) => break output,
+        }
+    };
 
-    let read = pump.output();
+    let read = output;
     assert!(matches!(read, Err(NetError::BufferFull(ReadBufferFull(0)))));
     assert_eq!(pump.buffers().view(Handle(0)).data(), b"ab");
 }
 
 vocab! {
-    Closing, ClosingYield, ClosingReply {
+    Closing, ClosingYield, ClosingOutput {
         Read(NetRead),
         Close(NetClose),
     }
@@ -316,27 +358,33 @@ fn forward_closes_the_layer_buffer_and_passes_errors_up() {
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut reads = 0;
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            OuterYield::Read((handle, _)) if reads == 0 => {
-                reads += 1;
-                let mut answer = answer;
-                answer.spare(handle).unwrap()[0] = b'x';
-                answer.filled(handle, 1);
-            }
-            OuterYield::Read(_) => answer.fail::<NetRead>(NetError::Interrupted),
-            OuterYield::Close(_) => answer.reply(OuterReply::Close(Ok(()))),
-            _ => panic!("unexpected request"),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                OuterYield::Read((handle, _)) if reads == 0 => {
+                    reads += 1;
+                    let mut answer = answer;
+                    answer.spare(handle).unwrap()[0] = b'x';
+                    answer.filled(handle, 1);
+                }
+                OuterYield::Read(_) => answer.fail::<NetRead>(NetError::Interrupted),
+                OuterYield::Close(_) => answer.reply(OuterOutput::Close(Ok(()))),
+                _ => panic!("unexpected request"),
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    let (read, empty) = pump.output();
+    let (read, empty) = output;
     assert!(matches!(read, Err(NetError::Interrupted)));
     assert!(empty);
 }
 
 vocab! {
-    Clock, ClockYield, ClockReply {
+    Clock, ClockYield, ClockOutput {
         Now(TimeNow),
         Sleep(TimeSleep),
     }
@@ -356,14 +404,20 @@ fn forward_passes_time_down() {
     let coroutine = pin!(layer);
     let mut pump = Pump::<Clock, _, _>::new(coroutine, ReadBuffer::new(4, 4));
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            ClockYield::Sleep(_) => answer.reply(ClockReply::Sleep(Ok(()))),
-            ClockYield::Now(()) => answer.reply(ClockReply::Now(Duration::from_secs(5))),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                ClockYield::Sleep(_) => answer.reply(ClockOutput::Sleep(Ok(()))),
+                ClockYield::Now(()) => answer.reply(ClockOutput::Now(Duration::from_secs(5))),
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    assert_eq!(pump.output(), (Duration::from_secs(5), true));
+    assert_eq!(output, (Duration::from_secs(5), true));
 }
 
 /// A group request answered with the reply of another variant.
@@ -372,8 +426,10 @@ fn forward_passes_time_down() {
 fn a_group_request_answered_with_another_variant() {
     let coroutine = pin!(Io::<Grouped>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<Grouped, _, _>::new(coroutine, ReadBuffer::new(4, 4));
-    let (_, answer) = pump.resume().expect("a read");
-    answer.reply(GroupedReply::Exec(ProcessOutput::default()));
+    let PumpState::Yielded { request: _, answer } = pump.resume() else {
+        panic!("a read");
+    };
+    answer.reply(GroupedOutput::Exec(ProcessOutput::default()));
     pump.resume();
 }
 
@@ -402,16 +458,24 @@ fn a_layer_answers_its_inner_peeks() {
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
     let mut reads = 0;
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        let OuterYield::Read((handle, _)) = ask else {
-            panic!("expected a read");
-        };
-        reads += 1;
-        answer.spare(handle).unwrap()[..6].copy_from_slice(b"ab\ncd\n");
-        answer.filled(handle, 6);
-    }
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => {
+                let OuterYield::Read((handle, _)) = ask else {
+                    panic!("expected a read");
+                };
+                reads += 1;
+                answer.spare(handle).unwrap()[..6].copy_from_slice(b"ab\ncd\n");
+                answer.filled(handle, 6);
+            }
+            PumpState::Complete(output) => break output,
+        }
+    };
 
-    let ((first, second), _) = pump.output();
+    let ((first, second), _) = output;
     assert_eq!((first, second), (b"ab".to_vec(), b"cd".to_vec()));
     assert_eq!(reads, 1);
 }
@@ -446,17 +510,25 @@ fn layers_in_turn_keep_the_unread_bytes_of_their_stream() {
     let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(8, 8));
     let mut reads = 0;
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        let OuterYield::Read((handle, _)) = ask else {
-            panic!("expected a read");
-        };
-        reads += 1;
-        let bytes: &[u8] = if reads == 1 { b"a\nb\n" } else { b"" };
-        answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
-        answer.filled(handle, bytes.len());
-    }
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => {
+                let OuterYield::Read((handle, _)) = ask else {
+                    panic!("expected a read");
+                };
+                reads += 1;
+                let bytes: &[u8] = if reads == 1 { b"a\nb\n" } else { b"" };
+                answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                answer.filled(handle, bytes.len());
+            }
+            PumpState::Complete(output) => break output,
+        }
+    };
 
-    let (first, second, empty) = pump.output();
+    let (first, second, empty) = output;
     assert_eq!(first.unwrap(), b"a");
     assert_eq!(second.unwrap(), b"b");
     assert!(empty);

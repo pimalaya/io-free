@@ -21,13 +21,13 @@ use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
     io::Io,
     net::*,
-    pump::Pump,
+    pump::{Pump, PumpState},
     time::*,
     vocab,
 };
 
 vocab! {
-    Lay, LayYield, LayReply {
+    Lay, LayYield, LayOutput {
         Read(NetRead),
         Write(NetWrite),
         Close(NetClose),
@@ -44,11 +44,17 @@ const H: Handle = Handle(0);
 async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::Output {
     let mut pump = Pump::<Lay, _, _>::new(inner, buffer);
 
-    while let Some((ask, answer)) = pump.resume() {
-        ask.forward(IO, answer).await;
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => {
+                ask.forward(IO, answer).await;
+            }
+            PumpState::Complete(output) => break output,
+        }
     }
-
-    pump.output()
 }
 
 /// A layer ciphering what `inner` writes and deciphering what it reads
@@ -58,48 +64,52 @@ async fn relay<F: Future, B: HostBuffers>(inner: Pin<&mut F>, buffer: B) -> F::O
 async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
     let mut pump = Pump::<Lay, _, _>::new(inner, ReadBuffer::new(4, 64));
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        match ask {
-            LayYield::Write((handle, bytes)) => {
-                let bytes: Vec<u8> = bytes.iter().map(|byte| byte ^ key).collect();
-                let written = IO.write(handle, &[&bytes]).await;
-                answer.reply(LayReply::Write(written));
-            }
-            LayYield::Read((handle, timeout)) => {
-                let decipher = |mut view: ReadView<'_>| {
-                    let data = view.data();
-                    let spare = answer.spare(handle)?;
-                    let n = data.len().min(spare.len());
-
-                    for (to, from) in spare.iter_mut().zip(&data[..n]) {
-                        *to = from ^ key;
-                    }
-
-                    view.consume(n);
-                    Ok::<_, ReadBufferFull>(n)
-                };
-
-                let unread = IO.peek(handle, |view| !view.data().is_empty()).await;
-
-                let n = match unread {
-                    true => Ok(IO.peek(handle, decipher).await),
-                    false => {
-                        let then = |reply: Result<ReadView<'_>, NetError>| reply.map(decipher);
-                        IO.ask::<NetRead, _, _>((handle, timeout), then).await
-                    }
-                };
-
-                match n {
-                    Ok(Ok(n)) => answer.filled(handle, n),
-                    Ok(Err(full)) => answer.fail::<NetRead>(full.into()),
-                    Err(err) => answer.fail::<NetRead>(err),
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => match ask {
+                LayYield::Write((handle, bytes)) => {
+                    let bytes: Vec<u8> = bytes.iter().map(|byte| byte ^ key).collect();
+                    let written = IO.write(handle, &[&bytes]).await;
+                    answer.reply(LayOutput::Write(written));
                 }
-            }
-            ask => ask.forward(IO, answer).await,
+                LayYield::Read((handle, timeout)) => {
+                    let decipher = |mut view: ReadView<'_>| {
+                        let data = view.data();
+                        let spare = answer.spare(handle)?;
+                        let n = data.len().min(spare.len());
+
+                        for (to, from) in spare.iter_mut().zip(&data[..n]) {
+                            *to = from ^ key;
+                        }
+
+                        view.consume(n);
+                        Ok::<_, ReadBufferFull>(n)
+                    };
+
+                    let unread = IO.peek(handle, |view| !view.data().is_empty()).await;
+
+                    let n = match unread {
+                        true => Ok(IO.peek(handle, decipher).await),
+                        false => {
+                            let then = |reply: Result<ReadView<'_>, NetError>| reply.map(decipher);
+                            IO.r#yield::<NetRead, _, _>((handle, timeout), then).await
+                        }
+                    };
+
+                    match n {
+                        Ok(Ok(n)) => answer.filled(handle, n),
+                        Ok(Err(full)) => answer.fail::<NetRead>(full.into()),
+                        Err(err) => answer.fail::<NetRead>(err),
+                    }
+                }
+                ask => ask.forward(IO, answer).await,
+            },
+            PumpState::Complete(output) => break output,
         }
     }
-
-    pump.output()
 }
 
 /// What a peer did with a coroutine.
@@ -126,63 +136,71 @@ fn peer<F: Future>(
     let mut incoming = incoming.to_vec();
     let mut peer = Peer::default();
 
-    while let Some((ask, mut answer)) = pump.resume() {
-        let fault = match &fault {
-            Some((at, err)) if *at == peer.asked.len() => Some(err.clone()),
-            _ => None,
-        };
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                mut answer,
+            } => {
+                let fault = match &fault {
+                    Some((at, err)) if *at == peer.asked.len() => Some(err.clone()),
+                    _ => None,
+                };
 
-        match ask {
-            LayYield::Read((handle, _)) => {
-                peer.asked.push("read");
+                match ask {
+                    LayYield::Read((handle, _)) => {
+                        peer.asked.push("read");
 
-                if let Some(err) = fault {
-                    answer.fail::<NetRead>(err);
-                } else if incoming.is_empty() {
-                    peer.stalled += 1;
-                    answer.fail::<NetRead>(NetError::Interrupted);
-                } else {
-                    let spare = answer.spare(handle).unwrap();
-                    let n = chunk.min(incoming.len()).min(spare.len());
-                    spare[..n].copy_from_slice(&incoming[..n]);
-                    incoming.drain(..n);
-                    answer.filled(handle, n);
+                        if let Some(err) = fault {
+                            answer.fail::<NetRead>(err);
+                        } else if incoming.is_empty() {
+                            peer.stalled += 1;
+                            answer.fail::<NetRead>(NetError::Interrupted);
+                        } else {
+                            let spare = answer.spare(handle).unwrap();
+                            let n = chunk.min(incoming.len()).min(spare.len());
+                            spare[..n].copy_from_slice(&incoming[..n]);
+                            incoming.drain(..n);
+                            answer.filled(handle, n);
+                        }
+                    }
+                    LayYield::Write((_, bytes)) => {
+                        peer.asked.push("write");
+                        peer.written.extend(bytes);
+
+                        match fault {
+                            Some(err) => answer.fail::<NetWrite>(err),
+                            None => answer.reply(LayOutput::Write(Ok(()))),
+                        }
+                    }
+                    LayYield::Close(handle) => {
+                        peer.asked.push("close");
+                        answer.buffers().remove(handle);
+
+                        match fault {
+                            Some(err) => answer.fail::<NetClose>(err),
+                            None => answer.reply(LayOutput::Close(Ok(()))),
+                        }
+                    }
+                    LayYield::TlsUpgrade(_) => {
+                        peer.asked.push("upgrade");
+                        answer.reply(LayOutput::TlsUpgrade(Ok(())));
+                    }
+                    LayYield::Sleep(_) => {
+                        peer.asked.push("sleep");
+
+                        match fault {
+                            Some(_) => answer.reply(LayOutput::Sleep(Err(TimeInterrupted))),
+                            None => answer.reply(LayOutput::Sleep(Ok(()))),
+                        }
+                    }
                 }
             }
-            LayYield::Write((_, bytes)) => {
-                peer.asked.push("write");
-                peer.written.extend(bytes);
-
-                match fault {
-                    Some(err) => answer.fail::<NetWrite>(err),
-                    None => answer.reply(LayReply::Write(Ok(()))),
-                }
-            }
-            LayYield::Close(handle) => {
-                peer.asked.push("close");
-                answer.buffers().remove(handle);
-
-                match fault {
-                    Some(err) => answer.fail::<NetClose>(err),
-                    None => answer.reply(LayReply::Close(Ok(()))),
-                }
-            }
-            LayYield::TlsUpgrade(_) => {
-                peer.asked.push("upgrade");
-                answer.reply(LayReply::TlsUpgrade(Ok(())));
-            }
-            LayYield::Sleep(_) => {
-                peer.asked.push("sleep");
-
-                match fault {
-                    Some(_) => answer.reply(LayReply::Sleep(Err(TimeInterrupted))),
-                    None => answer.reply(LayReply::Sleep(Ok(()))),
-                }
-            }
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    (pump.output(), peer)
+    (output, peer)
 }
 
 /// Reads one line through `read_until`.

@@ -49,7 +49,7 @@ A datagram socket SHALL be bound with `NetBind` and SHALL send with `NetSendTo`,
 
 ### Requirement: A wait on unread bytes is answered by the pump
 
-A wait whose handles hold unread bytes SHALL be answered by the pump at once, from the first such handle in the order of the wait, and SHALL never reach the host, as `Io::read_until` peeks first: a peer having nothing more to send is never waited on. The end of a stream and an empty datagram hold no byte: their wait SHALL reach the host. Through a layer, the bytes left below SHALL end the forwarded wait there, unseen by the host. A request SHALL name the handles whose unread bytes answer it (`Request::unread_handles`, none by default) and build that answer (`Request::wake`), so the pump and the driver answer it whichever way it was asked, `Io::ask` included, and name no request kind; `vocab!` SHALL delegate to them, at no cost for a vocabulary whose requests keep the defaults.
+A wait whose handles hold unread bytes SHALL be answered by the pump at once, from the first such handle in the order of the wait, and SHALL never reach the host, as `Io::read_until` peeks first: a peer having nothing more to send is never waited on. The end of a stream and an empty datagram hold no byte: their wait SHALL reach the host. Through a layer, the bytes left below SHALL end the forwarded wait there, unseen by the host. A request SHALL name the handles whose unread bytes answer it (`Request::unread_handles`, none by default) and build that answer (`Request::wake`), so the pump and the driver answer it whichever way it was asked, `Io::r#yield` included, and name no request kind; `vocab!` SHALL delegate to them, at no cost for a vocabulary whose requests keep the defaults.
 
 #### Scenario: Two messages in one wake
 - GIVEN a wake on a stream bringing two messages, the coroutine consuming the first
@@ -62,7 +62,7 @@ A wait whose handles hold unread bytes SHALL be answered by the pump at once, fr
 - THEN it sees the 10 bytes in three wakes, and the host receives one wait
 
 #### Scenario: A wait asked as a plain request
-- GIVEN a stream holding unread bytes, and a coroutine asking a wait on it with `Io::ask`
+- GIVEN a stream holding unread bytes, and a coroutine asking a wait on it with `Io::r#yield`
 - WHEN the pump resumes it
 - THEN the coroutine gets the bytes from `NetWait::wake`, and the host receives no wait
 

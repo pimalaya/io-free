@@ -16,13 +16,13 @@ use io_free::{
     io::Io,
     net::*,
     process::*,
-    pump::Pump,
+    pump::{Pump, PumpState},
     time::*,
     vocab,
 };
 
 vocab! {
-    App, AppYield, AppReply {
+    App, AppYield, AppOutput {
         Read(NetRead),
         Write(NetWrite),
         Connect(NetConnect),
@@ -46,64 +46,70 @@ fn host<F: Future, B: HostBuffers>(
     let mut incoming = incoming.iter();
     let mut asked = Vec::new();
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            AppYield::Connect(endpoint) => {
-                asked.push(format!("connect {endpoint:?}"));
-                answer.reply(AppReply::Connect(Ok(Handle(7))));
-            }
-            AppYield::TlsUpgrade((handle, host, alpn)) => {
-                asked.push(format!("upgrade {} {host} {alpn:?}", handle.0));
-                answer.reply(AppReply::TlsUpgrade(Ok(())));
-            }
-            AppYield::Close(handle) => {
-                let mut answer = answer;
-                answer.buffers().remove(handle);
-                asked.push(format!("close {}", handle.0));
-                answer.reply(AppReply::Close(Ok(())));
-            }
-            AppYield::Exec(command) => {
-                asked.push(format!("exec {}", command.argv.join(" ")));
-                let output = ProcessOutput {
-                    status: Some(0),
-                    stdout: command.stdin.clone(),
-                    stderr: Vec::new(),
-                };
-                answer.reply(AppReply::Exec(output));
-            }
-            AppYield::Now(()) => {
-                asked.push(String::from("now"));
-                answer.reply(AppReply::Now(Duration::from_secs(asked.len() as u64)));
-            }
-            AppYield::Sleep(duration) => {
-                asked.push(format!("sleep {}", duration.as_secs()));
-                answer.reply(AppReply::Sleep(Ok(())));
-            }
-            AppYield::Write((handle, pieces)) => {
-                asked.push(format!("write {} {:?}", handle.0, pieces));
-                answer.reply(AppReply::Write(Ok(())));
-            }
-            AppYield::Read((handle, timeout)) => {
-                match timeout {
-                    Some(timeout) => asked.push(format!("read {} {timeout:?}", handle.0)),
-                    None => asked.push(format!("read {}", handle.0)),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                AppYield::Connect(endpoint) => {
+                    asked.push(format!("connect {endpoint:?}"));
+                    answer.reply(AppOutput::Connect(Ok(Handle(7))));
                 }
-
-                let mut answer = answer;
-                let spare = answer.spare(handle).unwrap();
-                let n = match incoming.next() {
-                    Some(byte) => {
-                        spare[0] = *byte;
-                        1
+                AppYield::TlsUpgrade((handle, host, alpn)) => {
+                    asked.push(format!("upgrade {} {host} {alpn:?}", handle.0));
+                    answer.reply(AppOutput::TlsUpgrade(Ok(())));
+                }
+                AppYield::Close(handle) => {
+                    let mut answer = answer;
+                    answer.buffers().remove(handle);
+                    asked.push(format!("close {}", handle.0));
+                    answer.reply(AppOutput::Close(Ok(())));
+                }
+                AppYield::Exec(command) => {
+                    asked.push(format!("exec {}", command.argv.join(" ")));
+                    let output = ProcessOutput {
+                        status: Some(0),
+                        stdout: command.stdin.clone(),
+                        stderr: Vec::new(),
+                    };
+                    answer.reply(AppOutput::Exec(output));
+                }
+                AppYield::Now(()) => {
+                    asked.push(String::from("now"));
+                    answer.reply(AppOutput::Now(Duration::from_secs(asked.len() as u64)));
+                }
+                AppYield::Sleep(duration) => {
+                    asked.push(format!("sleep {}", duration.as_secs()));
+                    answer.reply(AppOutput::Sleep(Ok(())));
+                }
+                AppYield::Write((handle, pieces)) => {
+                    asked.push(format!("write {} {:?}", handle.0, pieces));
+                    answer.reply(AppOutput::Write(Ok(())));
+                }
+                AppYield::Read((handle, timeout)) => {
+                    match timeout {
+                        Some(timeout) => asked.push(format!("read {} {timeout:?}", handle.0)),
+                        None => asked.push(format!("read {}", handle.0)),
                     }
-                    None => 0,
-                };
-                answer.filled(handle, n);
-            }
-        }
-    }
 
-    (pump.output(), asked)
+                    let mut answer = answer;
+                    let spare = answer.spare(handle).unwrap();
+                    let n = match incoming.next() {
+                        Some(byte) => {
+                            spare[0] = *byte;
+                            1
+                        }
+                        None => 0,
+                    };
+                    answer.filled(handle, n);
+                }
+            },
+            PumpState::Complete(output) => break output,
+        }
+    };
+
+    (output, asked)
 }
 
 /// Reads one line, EOF ending it early.
@@ -179,10 +185,10 @@ fn ask_takes_any_request_and_keeps_what_the_closure_returns() {
         let io = Io::<App>::new();
         let copy = io;
         let handle = copy
-            .ask::<NetConnect, _, _>(NetEndpoint::Unix("sock".into()), |h| h.unwrap())
+            .r#yield::<NetConnect, _, _>(NetEndpoint::Unix("sock".into()), |h| h.unwrap())
             .await;
         io.clone()
-            .ask::<NetClose, _, _>(handle, |r| r.map(|()| "closed"))
+            .r#yield::<NetClose, _, _>(handle, |r| r.map(|()| "closed"))
             .await
     };
 
@@ -342,20 +348,30 @@ fn the_pump_lends_its_buffers_and_answers_directly() {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 64));
 
-    let Some((AppYield::Connect(_), answer)) = pump.resume() else {
+    let PumpState::Yielded {
+        request: AppYield::Connect(_),
+        answer,
+    } = pump.resume()
+    else {
         panic!("expected a connect");
     };
-    answer.reply(AppReply::Connect(Ok(Handle(3))));
+    answer.reply(AppOutput::Connect(Ok(Handle(3))));
 
-    let Some((AppYield::Read((handle, None)), mut answer)) = pump.resume() else {
+    let PumpState::Yielded {
+        request: AppYield::Read((handle, None)),
+        mut answer,
+    } = pump.resume()
+    else {
         panic!("expected a read");
     };
     answer.spare(handle).unwrap()[..2].copy_from_slice(b"hi");
     answer.filled(handle, 2);
 
-    assert!(pump.resume().is_none());
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("coroutine still running");
+    };
     assert_eq!(pump.buffers().view(Handle(3)).data(), b"hi");
-    assert_eq!(pump.output(), (Handle(3), b"hi".to_vec()));
+    assert_eq!(output, (Handle(3), b"hi".to_vec()));
 }
 
 /// The host's own error survives whole: its message through the chain,
@@ -365,14 +381,20 @@ fn a_failed_read_keeps_the_host_error_whole() {
     let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
 
-    let Some((AppYield::Read(_), answer)) = pump.resume() else {
+    let PumpState::Yielded {
+        request: AppYield::Read(_),
+        answer,
+    } = pump.resume()
+    else {
         panic!("expected a read");
     };
     let reset = io::Error::new(io::ErrorKind::ConnectionReset, "peer reset");
     answer.fail::<NetRead>(NetError::failed(reset));
-    assert!(pump.resume().is_none());
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("coroutine still running");
+    };
 
-    let err = pump.output().unwrap_err();
+    let err = output.unwrap_err();
     assert_eq!(err.to_string(), "Network request failed");
 
     let source = err.clone().source().map(ToString::to_string);
@@ -399,19 +421,35 @@ fn an_interrupted_read_consumes_nothing() {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
 
-    let (_, mut answer) = pump.resume().expect("a read");
+    let PumpState::Yielded {
+        request: _,
+        mut answer,
+    } = pump.resume()
+    else {
+        panic!("a read");
+    };
     answer.spare(Handle(0)).unwrap()[..2].copy_from_slice(b"ab");
     answer.filled(Handle(0), 2);
 
-    let (_, answer) = pump.resume().expect("a read");
+    let PumpState::Yielded { request: _, answer } = pump.resume() else {
+        panic!("a read");
+    };
     answer.fail::<NetRead>(NetError::Interrupted);
 
-    let (_, mut answer) = pump.resume().expect("a read");
+    let PumpState::Yielded {
+        request: _,
+        mut answer,
+    } = pump.resume()
+    else {
+        panic!("a read");
+    };
     answer.spare(Handle(0)).unwrap()[..1].copy_from_slice(b"c");
     answer.filled(Handle(0), 1);
-    assert!(pump.resume().is_none());
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("coroutine still running");
+    };
 
-    let (interrupted, data) = pump.output();
+    let (interrupted, data) = output;
     let err = interrupted.unwrap_err();
     assert!(matches!(err, NetError::Interrupted));
     assert_eq!(err.to_string(), "Network request interrupted by the host");
@@ -426,17 +464,24 @@ fn a_full_buffer_fails_the_read() {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(2, 2));
 
-    while let Some((AppYield::Read((handle, _)), mut answer)) = pump.resume() {
-        match answer.spare(handle) {
-            Ok(spare) => {
-                spare[0] = b'x';
-                answer.filled(handle, 1);
-            }
-            Err(err) => answer.fail::<NetRead>(err.into()),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: AppYield::Read((handle, _)),
+                mut answer,
+            } => match answer.spare(handle) {
+                Ok(spare) => {
+                    spare[0] = b'x';
+                    answer.filled(handle, 1);
+                }
+                Err(err) => answer.fail::<NetRead>(err.into()),
+            },
+            PumpState::Yielded { .. } => panic!("a request other than a read"),
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    let err = pump.output().unwrap_err();
+    let err = output.unwrap_err();
     assert!(matches!(err, NetError::BufferFull(ReadBufferFull(2))));
     assert_eq!(err.to_string(), "Network read buffer full");
 
@@ -470,21 +515,29 @@ fn a_failed_write_stops_at_its_chunk() {
         let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
         let mut asked = Vec::new();
 
-        while let Some((ask, answer)) = pump.resume() {
-            let AppYield::Write((_, chunk)) = ask else {
-                panic!("expected a write");
-            };
-            asked.push(chunk.len());
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: ask,
+                    answer,
+                } => {
+                    let AppYield::Write((_, chunk)) = ask else {
+                        panic!("expected a write");
+                    };
+                    asked.push(chunk.len());
 
-            if asked.len() == failing + 1 {
-                answer.fail::<NetWrite>(NetError::Interrupted);
-            } else {
-                answer.reply(AppReply::Write(Ok(())));
+                    if asked.len() == failing + 1 {
+                        answer.fail::<NetWrite>(NetError::Interrupted);
+                    } else {
+                        answer.reply(AppOutput::Write(Ok(())));
+                    }
+                }
+                PumpState::Complete(output) => break output,
             }
-        }
+        };
 
         assert_eq!(asked, sizes[..=failing]);
-        assert!(matches!(pump.output(), Err(NetError::Interrupted)));
+        assert!(matches!(output, Err(NetError::Interrupted)));
     }
 }
 
@@ -502,17 +555,23 @@ fn a_refused_connect_and_an_interrupted_sleep_reach_the_coroutine() {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            AppYield::Connect(_) => answer.fail::<NetConnect>(NetError::TimedOut),
-            AppYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(NetError::TimedOut),
-            AppYield::Close(_) => answer.fail::<NetClose>(NetError::TimedOut),
-            AppYield::Sleep(_) => answer.reply(AppReply::Sleep(Err(TimeInterrupted))),
-            _ => panic!("unexpected request"),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                AppYield::Connect(_) => answer.fail::<NetConnect>(NetError::TimedOut),
+                AppYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(NetError::TimedOut),
+                AppYield::Close(_) => answer.fail::<NetClose>(NetError::TimedOut),
+                AppYield::Sleep(_) => answer.reply(AppOutput::Sleep(Err(TimeInterrupted))),
+                _ => panic!("unexpected request"),
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    let (connect, upgrade, close, sleep) = pump.output();
+    let (connect, upgrade, close, sleep) = output;
     assert!(matches!(connect, Err(NetError::TimedOut)));
     assert!(matches!(upgrade, Err(NetError::TimedOut)));
     assert!(matches!(close, Err(NetError::TimedOut)));
@@ -533,16 +592,16 @@ fn completed_with_a_request_in_flight() {
     }));
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
-    while pump.resume().is_some() {}
+    while let PumpState::Yielded { .. } = pump.resume() {}
 }
 
 #[test]
-#[should_panic(expected = "coroutine still running")]
-fn output_before_completion() {
-    let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
+#[should_panic(expected = "resumed after completion")]
+fn resume_after_completion() {
+    let coroutine = pin!(async {});
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+    assert!(matches!(pump.resume(), PumpState::Complete(())));
     let _ = pump.resume();
-    let _ = pump.output();
 }
 
 #[test]
@@ -575,12 +634,16 @@ fn a_large_write_is_split_in_chunks() {
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
     let mut chunks = Vec::new();
 
-    while let Some((ask, answer)) = pump.resume() {
+    while let PumpState::Yielded {
+        request: ask,
+        answer,
+    } = pump.resume()
+    {
         let AppYield::Write((_, bytes)) = ask else {
             panic!("expected a write");
         };
         chunks.push(bytes.len());
-        answer.reply(AppReply::Write(Ok(())));
+        answer.reply(AppOutput::Write(Ok(())));
     }
 
     assert_eq!(chunks, [WRITE_CHUNK, WRITE_CHUNK, 10]);

@@ -45,7 +45,7 @@ pub enum CoroutineState<Y, R> {
 enum SlotState<V: Vocab> {
     Empty,
     Asked(V::Yield),
-    Answered(V::Reply<'static>),
+    Answered(V::Output<'static>),
     Peeked(Handle),
     PeekedOr(Handle, fn(Handle) -> V::Yield),
     Lent(ReadView<'static>),
@@ -142,16 +142,16 @@ fn put<V: Vocab>(slot: &mut SlotState<V>, state: SlotState<V>) {
 /// The leaf future of a yielded request.
 ///
 /// Its first poll yields the request, its second hands the reply to `then`.
-pub struct Ask<V: Vocab, Q: Request, F> {
-    ask: Option<Q::Ask>,
+pub struct Yielding<V: Vocab, Q: Request, F> {
+    ask: Option<Q::Params>,
     then: Option<F>,
     vocab: PhantomData<fn() -> V>,
 }
 
-impl<V: Vocab, Q: Request, F> Ask<V, Q, F> {
+impl<V: Vocab, Q: Request, F> Yielding<V, Q, F> {
     /// Prepares the request, for `Io` and `vocab!`'s `forward` methods only.
     #[doc(hidden)]
-    pub fn new(ask: Q::Ask, then: F) -> Self {
+    pub fn new(ask: Q::Params, then: F) -> Self {
         Self {
             ask: Some(ask),
             then: Some(then),
@@ -161,13 +161,13 @@ impl<V: Vocab, Q: Request, F> Ask<V, Q, F> {
 }
 
 /// Nothing is pinned: the request and closure move out, never polled in place.
-impl<V: Vocab, Q: Request, F> Unpin for Ask<V, Q, F> {}
+impl<V: Vocab, Q: Request, F> Unpin for Yielding<V, Q, F> {}
 
-impl<V, Q, F, T> Future for Ask<V, Q, F>
+impl<V, Q, F, T> Future for Yielding<V, Q, F>
 where
     V: Yields<Q>,
     Q: Request,
-    F: for<'r> FnOnce(Q::Reply<'r>) -> T,
+    F: for<'r> FnOnce(Q::Output<'r>) -> T,
 {
     type Output = T;
 
@@ -199,7 +199,7 @@ where
 /// of a host's answer alone.
 #[cold]
 #[inline(never)]
-fn unanswered<V: Yields<Q>, Q: Request>(state: SlotState<V>) -> V::Reply<'static> {
+fn unanswered<V: Yields<Q>, Q: Request>(state: SlotState<V>) -> V::Output<'static> {
     match state {
         SlotState::Unread(handle, view) => <V as Yields<Q>>::reply(Q::wake(handle, view)),
         SlotState::Answered(_) | SlotState::Lent(_) => panic!("reply of another kind"),
@@ -343,7 +343,7 @@ impl<'f, V: Vocab, F: Future + ?Sized> Driver<'f, V, F> {
     /// only.
     pub fn resume<'r>(
         &mut self,
-        reply: Option<V::Reply<'r>>,
+        reply: Option<V::Output<'r>>,
     ) -> CoroutineState<V::Yield, F::Output> {
         let state = match reply {
             None => SlotState::Empty,

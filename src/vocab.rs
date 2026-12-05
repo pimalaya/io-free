@@ -11,15 +11,15 @@ use crate::net::{Handle, ReadView};
 /// the streams it looks at with [`Self::unread_handles`] and builds that
 /// answer with [`Self::wake`]; any other request keeps both defaults.
 pub trait Request: 'static {
-    /// What the coroutine asks, owning its data: the host may keep it.
-    type Ask: 'static;
+    /// What the coroutine yields, owning its data: the host may keep it.
+    type Params: 'static;
 
-    /// What comes back, possibly borrowing the host's buffers.
-    type Reply<'a>;
+    /// What the host replies with, possibly borrowing its buffers.
+    type Output<'a>;
 
-    /// The handles whose unread bytes answer `ask` at once: the pump looks
+    /// The handles whose unread bytes answer `r#yield` at once: the pump looks
     /// at them, in order, before handing it to the host. None by default.
-    fn unread_handles(ask: &Self::Ask) -> &[Handle] {
+    fn unread_handles(ask: &Self::Params) -> &[Handle] {
         let _ = ask;
         &[]
     }
@@ -30,7 +30,7 @@ pub trait Request: 'static {
     /// Called only for a handle `unread_handles` gave, so a request keeping
     /// its default of none is never woken: the default panics, for a
     /// request overriding `unread_handles` alone.
-    fn wake<'a>(handle: Handle, view: ReadView<'a>) -> Self::Reply<'a> {
+    fn wake<'a>(handle: Handle, view: ReadView<'a>) -> Self::Output<'a> {
         let _ = (handle, view);
         panic!("a request with unread handles must implement wake")
     }
@@ -42,9 +42,9 @@ pub trait Vocab: Sized + 'static {
     type Yield: 'static;
 
     /// The sum of every reply of the host.
-    type Reply<'a>;
+    type Output<'a>;
 
-    /// The handles a pump looks at before handing `ask` to the host
+    /// The handles a pump looks at before handing `r#yield` to the host
     /// ([`Request::unread_handles`] of the request it holds).
     ///
     /// `vocab!` generates it: for a vocabulary whose requests all keep the
@@ -56,26 +56,26 @@ pub trait Vocab: Sized + 'static {
 /// The host answers `Q` itself: it travels in the vocabulary's sums.
 pub trait Yields<Q: Request>: Vocab {
     /// Puts a request in the sum.
-    fn wrap(ask: Q::Ask) -> Self::Yield;
+    fn wrap(ask: Q::Params) -> Self::Yield;
 
-    /// Takes a reply out of the sum.
-    fn unwrap<'a>(reply: Self::Reply<'a>) -> Option<Q::Reply<'a>>;
+    /// Takes an output out of the sum.
+    fn unwrap<'a>(reply: Self::Output<'a>) -> Option<Q::Output<'a>>;
 
-    /// Puts a reply in the sum.
-    fn reply<'a>(reply: Q::Reply<'a>) -> Self::Reply<'a>;
+    /// Puts an output in the sum.
+    fn reply<'a>(reply: Q::Output<'a>) -> Self::Output<'a>;
 
     /// Takes a request out of the sum, or gives the sum back: for a layer
     /// answering some requests itself and passing the others on.
-    fn take(ask: Self::Yield) -> Result<Q::Ask, Self::Yield>;
+    fn take(ask: Self::Yield) -> Result<Q::Params, Self::Yield>;
 }
 
-/// Generates an application's vocabulary and its request and reply sums.
+/// Generates an application's vocabulary and its yield and output sums.
 ///
 /// Each entry is a request kind the host answers in its match, or
 /// `Name(group path)` embedding a group's sum in one variant, `path` being the
 /// group's macro ([`net_group!`](crate::net_group),
 /// [`datagram_group!`](crate::datagram_group)), which names the group's
-/// sums (`@yield`, `@reply`) and embeds its requests (`@embed`).
+/// sums (`@yield`, `@output`) and embeds its requests (`@embed`).
 ///
 /// It implements [`Yields`] for each request, `take` included, so that a
 /// layer picks out the requests it answers itself, through a group's
@@ -92,7 +92,7 @@ pub trait Yields<Q: Request>: Vocab {
 ///
 /// ```rust,ignore
 /// vocab! {
-///     App, AppYield, AppReply {
+///     App, AppYield, AppOutput {
 ///         #[cfg(feature = "smtp")]
 ///         Net(group io_free::net_group),
 ///         Exec(ProcessExec),
@@ -123,22 +123,22 @@ macro_rules! vocab {
         /// Every request the host answers.
         #[allow(missing_docs)]
         pub enum $y {
-            $($(#[$ym])* $yv(<$yq as $crate::vocab::Request>::Ask),)*
+            $($(#[$ym])* $yv(<$yq as $crate::vocab::Request>::Params),)*
             $($(#[$gm])* $gv($($g)::+!(@yield)),)*
         }
 
-        /// Every reply of the host.
+        /// Every output the host replies with.
         #[allow(missing_docs)]
         pub enum $r<'a> {
-            $($(#[$ym])* $yv(<$yq as $crate::vocab::Request>::Reply<'a>),)*
-            $($(#[$gm])* $gv($($g)::+!(@reply 'a)),)*
+            $($(#[$ym])* $yv(<$yq as $crate::vocab::Request>::Output<'a>),)*
+            $($(#[$gm])* $gv($($g)::+!(@output 'a)),)*
             #[doc(hidden)]
             __Never(::core::convert::Infallible, ::core::marker::PhantomData<&'a ()>),
         }
 
         impl $crate::vocab::Vocab for $name {
             type Yield = $y;
-            type Reply<'a> = $r<'a>;
+            type Output<'a> = $r<'a>;
 
             fn unread_handles(ask: &$y) -> &[$crate::net::Handle] {
                 ask.unread_handles()
@@ -170,15 +170,15 @@ macro_rules! vocab {
             $(#[$ym])*
             impl $crate::vocab::Yields<$yq> for $name {
                 fn wrap(
-                    ask: <$yq as $crate::vocab::Request>::Ask,
+                    ask: <$yq as $crate::vocab::Request>::Params,
                 ) -> <$name as $crate::vocab::Vocab>::Yield {
                     $y::$yv(ask)
                 }
 
                 #[allow(unreachable_patterns)]
                 fn unwrap<'a>(
-                    reply: <$name as $crate::vocab::Vocab>::Reply<'a>,
-                ) -> Option<<$yq as $crate::vocab::Request>::Reply<'a>> {
+                    reply: <$name as $crate::vocab::Vocab>::Output<'a>,
+                ) -> Option<<$yq as $crate::vocab::Request>::Output<'a>> {
                     match reply {
                         $r::$yv(reply) => Some(reply),
                         _ => None,
@@ -186,8 +186,8 @@ macro_rules! vocab {
                 }
 
                 fn reply<'a>(
-                    reply: <$yq as $crate::vocab::Request>::Reply<'a>,
-                ) -> <$name as $crate::vocab::Vocab>::Reply<'a> {
+                    reply: <$yq as $crate::vocab::Request>::Output<'a>,
+                ) -> <$name as $crate::vocab::Vocab>::Output<'a> {
                     $r::$yv(reply)
                 }
 
@@ -195,7 +195,7 @@ macro_rules! vocab {
                 fn take(
                     ask: <$name as $crate::vocab::Vocab>::Yield,
                 ) -> ::core::result::Result<
-                    <$yq as $crate::vocab::Request>::Ask,
+                    <$yq as $crate::vocab::Request>::Params,
                     <$name as $crate::vocab::Vocab>::Yield,
                 > {
                     match ask {
@@ -311,15 +311,15 @@ macro_rules! vocab {
         $(#[$m])*
         impl $crate::vocab::Yields<$q> for $name {
             fn wrap(
-                ask: <$q as $crate::vocab::Request>::Ask,
+                ask: <$q as $crate::vocab::Request>::Params,
             ) -> <$name as $crate::vocab::Vocab>::Yield {
                 $y::$v(<$group as $crate::vocab::Yields<$q>>::wrap(ask))
             }
 
             #[allow(unreachable_patterns)]
             fn unwrap<'a>(
-                reply: <$name as $crate::vocab::Vocab>::Reply<'a>,
-            ) -> Option<<$q as $crate::vocab::Request>::Reply<'a>> {
+                reply: <$name as $crate::vocab::Vocab>::Output<'a>,
+            ) -> Option<<$q as $crate::vocab::Request>::Output<'a>> {
                 match reply {
                     $r::$v(reply) => <$group as $crate::vocab::Yields<$q>>::unwrap(reply),
                     _ => None,
@@ -327,8 +327,8 @@ macro_rules! vocab {
             }
 
             fn reply<'a>(
-                reply: <$q as $crate::vocab::Request>::Reply<'a>,
-            ) -> <$name as $crate::vocab::Vocab>::Reply<'a> {
+                reply: <$q as $crate::vocab::Request>::Output<'a>,
+            ) -> <$name as $crate::vocab::Vocab>::Output<'a> {
                 $r::$v(<$group as $crate::vocab::Yields<$q>>::reply(reply))
             }
 
@@ -336,7 +336,7 @@ macro_rules! vocab {
             fn take(
                 ask: <$name as $crate::vocab::Vocab>::Yield,
             ) -> ::core::result::Result<
-                <$q as $crate::vocab::Request>::Ask,
+                <$q as $crate::vocab::Request>::Params,
                 <$name as $crate::vocab::Vocab>::Yield,
             > {
                 match ask {

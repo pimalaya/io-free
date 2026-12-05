@@ -30,6 +30,6 @@ pub struct ProcessOutput {
 pub enum ProcessExec {}
 
 impl Request for ProcessExec {
-    type Ask = ProcessCommand;
-    type Reply<'a> = ProcessOutput;
+    type Params = ProcessCommand;
+    type Output<'a> = ProcessOutput;
 }

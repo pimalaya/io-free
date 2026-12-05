@@ -11,14 +11,14 @@ use crate::{
     vocab::{Vocab, Yields},
 };
 
-/// Puts a view in the vocabulary's reply sum.
-type ReadReply<V> = for<'b> fn(ReadView<'b>) -> <V as Vocab>::Reply<'b>;
+/// Puts a view in the vocabulary's output sum.
+type ReadOutput<V> = for<'b> fn(ReadView<'b>) -> <V as Vocab>::Output<'b>;
 
 /// Puts a view, and what the host recorded with it, in the vocabulary's
-/// reply sum.
-pub(crate) type ViewedReply<V> = for<'b> fn(Viewed, ReadView<'b>) -> <V as Vocab>::Reply<'b>;
+/// output sum.
+pub(crate) type ViewedOutput<V> = for<'b> fn(Viewed, ReadView<'b>) -> <V as Vocab>::Output<'b>;
 
-fn read_reply<'b, V: Yields<NetRead>>(view: ReadView<'b>) -> V::Reply<'b> {
+fn read_output<'b, V: Yields<NetRead>>(view: ReadView<'b>) -> V::Output<'b> {
     V::reply(Ok(view))
 }
 
@@ -36,13 +36,15 @@ pub(crate) struct Viewed {
 }
 
 enum Pending<V: Vocab> {
-    /// Nothing asked yet, or the coroutine completed.
+    /// Nothing asked yet.
     Nothing,
+    /// The coroutine completed.
+    Done,
     /// A request handed to the host, unanswered.
     Asked,
-    Reply(V::Reply<'static>),
-    Read(Handle, ReadReply<V>),
-    Viewed(Viewed, ViewedReply<V>),
+    Output(V::Output<'static>),
+    Read(Handle, ReadOutput<V>),
+    Viewed(Viewed, ViewedOutput<V>),
     Peek(Handle),
     /// A wait the pump answers with the unread bytes of a stream.
     Unread(Handle),
@@ -50,10 +52,10 @@ enum Pending<V: Vocab> {
 
 /// A [`Driver`] plus the host's read buffers and the reply in waiting.
 ///
-/// [`Pump::resume`] runs the coroutine to its next request, handed with the
-/// [`Answer`] that answers it, and gives `None` once done, the output waiting
-/// in [`Pump::output`]. A request owns its data: the host may keep it, and
-/// answer it later through [`Pump::answer`].
+/// [`Pump::resume`] runs the coroutine to its next request, yielded with the
+/// [`Answer`] that answers it, or to its output once complete. A request
+/// owns its data: the host may keep it, and answer it later through
+/// [`Pump::answer`].
 ///
 /// The future may be unsized (`dyn Future`), so a pump runs coroutines of
 /// several types behind one pointer type.
@@ -61,7 +63,31 @@ pub struct Pump<'f, V: Vocab, F: Future + ?Sized, B: HostBuffers> {
     driver: Driver<'f, V, F>,
     buffers: B,
     pending: Pending<V>,
-    output: Option<F::Output>,
+}
+
+/// Where a resume left the coroutine: at a request yielded to the host, or
+/// complete with its output.
+///
+/// ```rust,ignore
+/// let output = loop {
+///     match pump.resume() {
+///         PumpState::Yielded { request, answer } => match request {
+///             AppYield::Exec(command) => answer.reply(AppOutput::Exec(run(command))),
+///         },
+///         PumpState::Complete(output) => break output,
+///     }
+/// };
+/// ```
+pub enum PumpState<'p, V: Vocab, B, T> {
+    /// The coroutine yielded a request, which `answer` answers.
+    Yielded {
+        /// The request, owning its data.
+        request: V::Yield,
+        /// What answers it.
+        answer: Answer<'p, V, B>,
+    },
+    /// The coroutine completed with its output: resuming it again panics.
+    Complete(T),
 }
 
 impl<'f, V, F, B> Pump<'f, V, F, B>
@@ -79,29 +105,28 @@ where
             driver: Driver::new(future),
             buffers,
             pending: Pending::Nothing,
-            output: None,
         }
     }
 
-    /// Hands the last answer over and runs to the next request, returned
-    /// with its [`Answer`]; `None` once completed.
+    /// Hands the last answer over and runs to the next request, yielded
+    /// with its [`Answer`], or to the coroutine's output.
     ///
     /// Peeks never reach the host: the pump lends its own buffer and
     /// resumes. A peek falling back on a read reaches it as that read, only
     /// when nothing is unread and the stream did not end. A wait reaches it
     /// only when none of its handles holds unread bytes.
-    pub fn resume(&mut self) -> Option<(V::Yield, Answer<'_, V, B>)> {
+    pub fn resume(&mut self) -> PumpState<'_, V, B, F::Output> {
         let Self {
             driver,
             buffers,
             pending,
-            output,
         } = self;
 
         loop {
             let state = match mem::replace(pending, Pending::Nothing) {
+                Pending::Done => panic!("resumed after completion"),
                 Pending::Nothing | Pending::Asked => driver.resume(None),
-                Pending::Reply(reply) => driver.resume(Some(reply)),
+                Pending::Output(reply) => driver.resume(Some(reply)),
                 Pending::Read(handle, reply) => {
                     let state = driver.resume(Some(reply(buffers.view(handle))));
                     buffers.consume(handle);
@@ -137,13 +162,17 @@ where
 
                     if view.data().is_empty() && !view.eof() {
                         *pending = Pending::Asked;
-                        return Some((read(handle), Answer { buffers, pending }));
+                        let answer = Answer { buffers, pending };
+                        return PumpState::Yielded {
+                            request: read(handle),
+                            answer,
+                        };
                     }
 
                     *pending = Pending::Peek(handle);
                 }
-                CoroutineState::Yielded(ask) => {
-                    let unread = V::unread_handles(&ask)
+                CoroutineState::Yielded(request) => {
+                    let unread = V::unread_handles(&request)
                         .iter()
                         .copied()
                         .find(|handle| !buffers.view(*handle).data().is_empty());
@@ -152,13 +181,14 @@ where
                         Some(handle) => *pending = Pending::Unread(handle),
                         None => {
                             *pending = Pending::Asked;
-                            return Some((ask, Answer { buffers, pending }));
+                            let answer = Answer { buffers, pending };
+                            return PumpState::Yielded { request, answer };
                         }
                     }
                 }
-                CoroutineState::Complete(done) => {
-                    *output = Some(done);
-                    return None;
+                CoroutineState::Complete(output) => {
+                    *pending = Pending::Done;
+                    return PumpState::Complete(output);
                 }
             }
         }
@@ -178,11 +208,6 @@ where
             }),
             _ => None,
         }
-    }
-
-    /// The output, once [`Self::resume`] returned `None`.
-    pub fn output(&mut self) -> F::Output {
-        self.output.take().expect("coroutine still running")
     }
 
     /// The read buffers.
@@ -232,12 +257,12 @@ impl<V: Vocab, B: HostBuffers> Answer<'_, V, B> {
         V: Yields<NetRead>,
     {
         self.buffers.filled(handle, n);
-        *self.pending = Pending::Read(handle, read_reply::<V>);
+        *self.pending = Pending::Read(handle, read_output::<V>);
     }
 
     /// Answers the request with the bytes `viewed.handle`'s buffer already
     /// recorded, the reply built from its view at the next resume.
-    pub(crate) fn viewed(self, viewed: Viewed, reply: ViewedReply<V>) {
+    pub(crate) fn viewed(self, viewed: Viewed, reply: ViewedOutput<V>) {
         *self.pending = Pending::Viewed(viewed, reply);
     }
 
@@ -247,12 +272,12 @@ impl<V: Vocab, B: HostBuffers> Answer<'_, V, B> {
     where
         V: Yields<NetRead>,
     {
-        *self.pending = Pending::Read(handle, read_reply::<V>);
+        *self.pending = Pending::Read(handle, read_output::<V>);
     }
 
     /// Records the answer.
-    pub fn reply(self, reply: V::Reply<'static>) {
-        *self.pending = Pending::Reply(reply);
+    pub fn reply(self, reply: V::Output<'static>) {
+        *self.pending = Pending::Output(reply);
     }
 
     /// Records the failure of the request, a network one.
@@ -260,7 +285,7 @@ impl<V: Vocab, B: HostBuffers> Answer<'_, V, B> {
     where
         V: Yields<Q>,
     {
-        *self.pending = Pending::Reply(V::reply(Q::fail(err)));
+        *self.pending = Pending::Output(V::reply(Q::fail(err)));
     }
 
     /// The read buffers.

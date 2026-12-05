@@ -171,15 +171,15 @@ pub struct NetWake<'a> {
 pub enum NetWait {}
 
 impl Request for NetWait {
-    type Ask = NetWaitFor;
-    type Reply<'a> = Result<NetWake<'a>, NetError>;
+    type Params = NetWaitFor;
+    type Output<'a> = Result<NetWake<'a>, NetError>;
 
     fn unread_handles(wait: &NetWaitFor) -> &[Handle] {
         wait.handles.as_slice()
     }
 
     /// A stream's unread bytes, with no clock: the host was not asked.
-    fn wake<'a>(handle: Handle, view: ReadView<'a>) -> Self::Reply<'a> {
+    fn wake<'a>(handle: Handle, view: ReadView<'a>) -> Self::Output<'a> {
         Ok(NetWake {
             now: None,
             woken: NetWoken::Bytes { handle, view },
@@ -187,8 +187,8 @@ impl Request for NetWait {
     }
 }
 
-/// Puts the wake the host recorded in the vocabulary's reply sum.
-fn wake_reply<'b, V: Yields<NetWait>>(viewed: Viewed, view: ReadView<'b>) -> V::Reply<'b> {
+/// Puts the wake the host recorded in the vocabulary's output sum.
+fn wake_reply<'b, V: Yields<NetWait>>(viewed: Viewed, view: ReadView<'b>) -> V::Output<'b> {
     let handle = viewed.handle;
 
     let woken = match viewed.from {
@@ -235,8 +235,8 @@ impl<V: Yields<NetWait>, B: HostBuffers> Answer<'_, V, B> {
 pub enum NetBind {}
 
 impl Request for NetBind {
-    type Ask = SocketAddr;
-    type Reply<'a> = Result<(Handle, SocketAddr), NetError>;
+    type Params = SocketAddr;
+    type Output<'a> = Result<(Handle, SocketAddr), NetError>;
 }
 
 /// Sends one datagram to a peer.
@@ -247,8 +247,8 @@ impl Request for NetBind {
 pub enum NetSendTo {}
 
 impl Request for NetSendTo {
-    type Ask = (Handle, SocketAddr, Vec<u8>);
-    type Reply<'a> = Result<Vec<u8>, NetError>;
+    type Params = (Handle, SocketAddr, Vec<u8>);
+    type Output<'a> = Result<Vec<u8>, NetError>;
 }
 
 /// Every datagram request: what a host with datagram sockets answers.
@@ -257,7 +257,7 @@ pub trait DatagramIo: Yields<NetBind> + Yields<NetSendTo> + Yields<NetWait> {}
 impl<V> DatagramIo for V where V: Yields<NetBind> + Yields<NetSendTo> + Yields<NetWait> {}
 
 vocab! {
-    Datagram, DatagramYield, DatagramReply {
+    Datagram, DatagramYield, DatagramOutput {
         Bind(NetBind),
         SendTo(NetSendTo),
         Wait(NetWait),
@@ -270,7 +270,7 @@ vocab! {
 #[macro_export]
 macro_rules! datagram_group {
     (@yield) => { $crate::datagram::DatagramYield };
-    (@reply $a:lifetime) => { $crate::datagram::DatagramReply<$a> };
+    (@output $a:lifetime) => { $crate::datagram::DatagramOutput<$a> };
     (@embed $($args:tt)*) => {
         $crate::vocab!(@embed $crate::datagram::Datagram, [
             $crate::datagram::NetBind,
@@ -284,7 +284,7 @@ macro_rules! net_fallible {
     ($($q:ty),* $(,)?) => {
         $(
             impl NetFallible for $q {
-                fn fail<'a>(err: NetError) -> Self::Reply<'a> {
+                fn fail<'a>(err: NetError) -> Self::Output<'a> {
                     Err(err)
                 }
             }
