@@ -56,7 +56,10 @@ where
                 request: ask,
                 answer,
             } => {
-                let SessionYield::Connect((NetEndpoint::Tls { host, port, alpn }, profile)) = ask
+                let SessionYield::Connect(NetConnectTo {
+                    endpoint: NetEndpoint::Tls { host, port, alpn },
+                    profile,
+                }) = ask
                 else {
                     ask.forward(io, answer).await;
                     continue;
@@ -98,7 +101,7 @@ fn a_tls_upgrade_through_a_proxy_names_the_target() {
                 request: ask,
                 answer,
             } => match ask {
-                WireYield::Connect((endpoint, _)) => {
+                WireYield::Connect(NetConnectTo { endpoint, .. }) => {
                     assert!(matches!(endpoint, NetEndpoint::Tcp { port: 3128, .. }));
                     answer.reply(WireOutput::Connect(Ok(Handle(1))));
                 }

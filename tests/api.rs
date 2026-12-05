@@ -52,7 +52,7 @@ fn host<F: Future, B: HostBuffers>(
                 request: ask,
                 answer,
             } => match ask {
-                AppYield::Connect((endpoint, _)) => {
+                AppYield::Connect(NetConnectTo { endpoint, .. }) => {
                     asked.push(format!("connect {endpoint:?}"));
                     answer.reply(AppOutput::Connect(Ok(Handle(7))));
                 }
@@ -186,7 +186,10 @@ fn ask_takes_any_request_and_keeps_what_the_closure_returns() {
         let copy = io;
         let handle = copy
             .r#yield::<NetConnect, _, _>(
-                (NetEndpoint::Unix("sock".into()), NetProfile::default()),
+                NetConnectTo {
+                    endpoint: NetEndpoint::Unix("sock".into()),
+                    profile: NetProfile::default(),
+                },
                 |h| h.unwrap(),
             )
             .await;

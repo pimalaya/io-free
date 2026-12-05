@@ -119,7 +119,10 @@ fn take_picks_plain_grouped_and_gated_entries() {
         Some(Handle(4))
     );
 
-    let endpoint = (NetEndpoint::Unix("x".into()), NetProfile(1));
+    let endpoint = NetConnectTo {
+        endpoint: NetEndpoint::Unix("x".into()),
+        profile: NetProfile(1),
+    };
     let connect = <Inner as Yields<NetConnect>>::wrap(endpoint.clone());
     let connect = <Inner as Yields<NetRead>>::take(connect).expect_err("a connect");
     assert_eq!(

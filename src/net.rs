@@ -203,11 +203,20 @@ pub struct NetProfile(
     pub u32,
 );
 
+/// Where a stream connects, and with which settings.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetConnectTo {
+    /// Where the stream connects.
+    pub endpoint: NetEndpoint,
+    /// The network settings it opens with.
+    pub profile: NetProfile,
+}
+
 /// Opens a stream with the settings of a profile; replies with its handle.
 pub enum NetConnect {}
 
 impl Request for NetConnect {
-    type Params = (NetEndpoint, NetProfile);
+    type Params = NetConnectTo;
     type Output<'a> = Result<Handle, NetError>;
 }
 
