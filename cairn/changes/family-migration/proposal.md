@@ -79,3 +79,18 @@ Totals [E]: about 5.9 units for waves 1 to 3, 0.6 for io-pimdir, plus wave 4; co
 13. Active changes to settle or park first: io-webdav the-multistatus-second-pass, io-managesieve local-server-testing, io-oauth live-provider-tests, io-gpeople the-live-night-findings, io-sasl gssapi-protocol-framing, and nine in io-pimdir.
 14. Existing `//` comments (806 in io-pimdir, 147 in io-gcal): kept on surviving code, or dropped in the rewrite.
 15. Build contention: one controller per crate, fan-out only inside a crate.
+
+## Owner rulings, 2026-12-05 evening
+
+Accepted as recommended, all at once ("Oui à tout"):
+
+1. P1: io-http defines an exchange request `HttpSend` (the request and its `NetProfile`, an owned response) and a layer answering it over the network requests, one connection per origin kept alive; a redirect comes back as a value, never followed by the layer.
+2. P2: a shared filesystem group in io-free, one request per path, answered by an `FsHost` in pimalaya-stream; locks stay io-mbox's own requests.
+3. P3: the wall clock, randomness and identity are parameters given before the call; no `TimeWall` request.
+4. P5: every port adds the `XClient`/`XClientAsync` trait pair with `run`.
+5. P6: nothing is published; every crate takes the others by git pins on their `coroutine-v2` branches.
+6. io-sasl stays as it is.
+7. Git: branches `coroutine-v2` in io-http, io-oauth, io-managesieve, io-jmap, io-msgraph, io-gmail, io-maildir and io-mbox, commits signed, pushes with `--no-follow-tags`, never master.
+8. Live tests through CI only (the crates' existing live jobs, Himalaya's `live` job by `workflow_dispatch`), on the Fastmail, Google and Microsoft test accounts, each night.
+
+The first night aims at Himalaya's own dependencies, one crate finished (green, reviewed, committed, pushed) before the next: wave 0, io-http, io-managesieve, io-oauth, then io-jmap; a stop criterion ends the night on a clean point, reported in the morning.

@@ -3,7 +3,7 @@ cairn: tasks
 change: family-migration
 ---
 
-- [ ] Owner's rulings on the open questions (P1 to P7, section 4)
+- [x] Owner's rulings (2026-12-05 evening, section "Owner rulings")
 - [ ] Wave 0: shared prerequisites as ruled
 - [ ] Wave 1: io-http, io-proxy, io-managesieve
 - [ ] Wave 2: io-jmap, then io-webdav, io-msgraph, io-gmail, io-oauth, then io-gtasks, io-gcal, io-gpeople, io-pim-discovery
