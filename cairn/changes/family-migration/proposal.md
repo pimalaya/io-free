@@ -1,0 +1,81 @@
+---
+cairn: change
+id: family-migration
+status: active
+created: 2026-12-05
+---
+
+# The other io-* crates onto io-free
+
+## Why
+
+io-smtp and io-imap run on io-free (their `coroutine-v2` branches), and the owner ruled on 2026-12-05 that applications are io-free hosts using no std client (io-pim cairn/changes/backends-with-their-own-network). Every other io-* crate still has a coroutine model of its own. This plan, a read-only survey of 2026-12-05 (no build, no git), says crate by crate what the move is, in which order, what it needs first, and how each step is checked. It is a draft awaiting the owner's rulings (section 4); nothing in it is started.
+
+Counting: "prod" is src/**/*.rs without the inline test modules, docs and blanks included (io-imap's report method). [M] is measured, [E] estimated. One unit is one io-imap-sized port: 17,839 lines of client code plus 10,768 of unit tests, done in a day with one controller and parallel agents, code −16.6 %, tests −25 %, 14 of 457 tests renamed or removed with reasons, 7 defects found by the fresh review.
+
+Out of scope: io-time (retired), io-sasl (no I/O: io-imap and io-smtp use its `SaslCoroutine` unchanged), the server sides of io-imap, io-smtp and io-webdav (own state machines), journal (stale pins), linux-old and m2m (dormant).
+
+## 1. The crates [M]
+
+| Crate | Model today | Prod | Tests (inline + tests/) | Std client | I/O | Family deps | Consumers | Capabilities it could serve |
+|---|---|---|---|---|---|---|---|---|
+| io-http 0.9 | `HttpCoroutine`, `WantsRedirect`, 8 coroutines | 3,692 | 1,614 + 1,835 | `HttpClient`/`HttpClientAsync` pair, `HttpClientStd` | net | none | 24 files in 9 io crates embed `Http11Send`; neverest, cardamum, calendula, unfog drive it; carillon; Android | none |
+| io-proxy 0.3 | `ProxyCoroutine`, exact-length reads | 1,228 | 467 + 125 | `connect_http`, `connect_socks5` | net | none | pimalaya-stream src/proxy.rs | none |
+| io-managesieve 0.6 | own trait, 21 coroutines | 5,751 | 2,572 + 795 | macro pair `ManagesieveClient`/`Async` with `run` | net, connect, STARTTLS | io-sasl | Himalaya src/sieve (1,182), sirup | none |
+| io-oauth 0.8 | inherent `resume` per coroutine | 4,739 | 1,261 | `Oauth20ClientStd` (listener, clock, randomness, sleep) | HTTP | io-http | ortie, himalaya, neverest, cardamum, calendula, carillon, Android | none |
+| io-webdav 0.14 | `WebdavCoroutine`, 40 | 14,130 | 1,345 + 9,659 | `WebdavClientStd` | HTTP | io-http | neverest, cardamum, calendula, unfog, carillon, Android | calendar, contacts, collections |
+| io-jmap 0.11 | `JmapCoroutine`, 49, SSE | 16,258 | 3,730 + 3,224 | `JmapClientStd` | HTTP, several authorities, SSE | io-http | Himalaya src/jmap (7,286), cardamum, calendula, carillon, Android | `mail.submit`, `mail.submit.copy`, `mail.message.add`, then the rest |
+| io-msgraph 0.11 | `MsgraphCoroutine`, 72, `$batch` | 13,928 | 2,913 + 4,345 | `MsgraphClientStd` | HTTP | io-http | Himalaya src/msgraph (4,519), neverest, cardamum, calendula, carillon, Android | `mail.submit`, copy in Sent only, `mail.message.add`, more |
+| io-gmail 0.10 | `GmailCoroutine`, 67, history poll | 7,488 | 40 + 2,877 | `GmailClientStd` | HTTP | io-http | Himalaya src/gmail (8,119), neverest, carillon, Android | `mail.submit`, copy by labels, `mail.message.add`, more |
+| io-gcal 0.6 | own trait, 40 | 8,043 | 1,919 + 5,435 | `GcalClientStd` | HTTP | io-http | neverest, calendula, carillon, Android | calendar, collections |
+| io-gpeople 0.9 | own trait, 26 | 6,491 | 1,157 + 1,726 | `GpeopleClientStd` | HTTP | io-http | neverest, cardamum, carillon, Android | contacts |
+| io-gtasks 0.3 | own trait, 16 | 3,234 | 309 + 2,229 | `GtasksClientStd` | HTTP | io-http | Android | tasks (VTODO), collections |
+| io-pim-discovery 0.15 | `DiscoveryCoroutine`, 23, a stream pool | 9,257 | 2,626 | five std clients | DNS over TCP, DoH, HTTPS | io-http | Android, linux, its CLI | none |
+| io-maildir 0.5 | own trait, 17, batched fs yields, time, pid, hostname | 5,992 | 2,970 + 2,363 | `MaildirClient` | filesystem | none | Himalaya src/maildir (2,468), carillon | `mail.message.add`, more |
+| io-mbox 0.2 | own trait, 14, ranged fs, locks, `WantsTime` mid-coroutine, sleep | 6,179 | 3,150 + 1,091 | `MboxClient` | filesystem, locks, clock | none | Himalaya src/mbox (2,934) | `mail.message.add`, more |
+| io-vdir 0.3 | own trait, 14, batched fs, randomness | 3,721 | 1,264 + 447 | `VdirClient` | filesystem | none | cardamum, calendula, unfog, journal | contacts, calendar, collections |
+| io-pimdir 1.0 | `PimdirCoroutine`, remote and storage seams | 57,868 (engine about 10.2k) | 15,656 + 54,765 | rusqlite client | trade-level seams | none | ten apps; neverest and Android drive its coroutines | none yet |
+
+Backlog bounding the plan: neverest, carillon, sirup and the Android app are still on io-imap 0.12 and io-smtp 0.10; only Himalaya follows `coroutine-v2`. io-http has no cairn/.
+
+## 2. Shared prerequisites (wave 0)
+
+- **P1. An HTTP layer in io-http.** 24 files embed `Http11Send`, five provider send.rs files of 518 to 591 lines differ by 156 to 658 lines, and each HTTP crate names the same byte yields its own way. Proposal [E]: an exchange request `HttpSend` (the request and its `NetProfile`; an owned response), `async fn` HTTP/1.1 and 1.0 sends over the net requests, and an `HttpLayer` answering `HttpSend` with one connection per origin (keep-alive, reconnect) and the redirect policy; the API crates bind `Yields<HttpSend>` only, a host answering HTTP once for all. Streamed bodies (JMAP SSE, blobs up to 256 MiB) need chunk requests on the model of io-imap's `ImapMessageBodyChunk`. Redirects: a value returned, or asked of the host.
+- **P2. Filesystem requests.** io-free has no filesystem group; io-maildir and io-vdir share 9 batched variant names, io-mbox uses single paths with offsets, locks and temp files. Option (a): a shared `fs` group in io-free (single-path read, write, ranged read and write, truncate, dir read and create, remove, rename, copy, meta, sync), answered by an `FsHost` in pimalaya-stream, locks staying mbox requests. Option (b): per-crate requests, as today. (a) reverses the earlier ruling that each filesystem crate spells its own requests.
+- **P3. Clock, randomness and identity as parameters**, as Himalaya now draws the SCRAM nonce where it builds the credentials: `MaildirUnique { time, pid, counter, hostname }`, vdir names, OAuth PKCE and state, the JWT `iat`. io-mbox asks the wall clock mid-coroutine to judge a dotlock stale (src/lock/acquire.rs, `WantsTime`): a parameter plus io-free's `TimeNow`, or a `TimeWall` request.
+- **P4. Host code in pimalaya-stream**: a `TimeHost` (`TimeNow`, `TimeSleep`, interruptible; io-imap's std client answers time itself), an `FsHost` under P2 (a), and a read deadline in `NetHost` (io-imap and Himalaya each add their own).
+- **P5. A client trait pair per crate**: io-imap's `ImapClient` let Himalaya keep its adapter on its own host in 22 lines added and 13 deleted. Every port adds the `XClient`/`XClientAsync` pair (io-managesieve's shape).
+- **P6. Releases** of io-free, pimalaya-stream and io-pim before wave 2, so ports stop stacking git pins (cargo-deny refuses git sources not allowed).
+- **P7. Step E capped**: io-pim's domain coroutines cover the three mail capabilities only, and its size criterion already tripped (986 lines against 900); contacts and calendar `pim` features wait for an io-pim round.
+
+## 3. Waves
+
+Each port follows io-imap's steps: A (read, snapshot tests, clippy, feature builds, the primary consumer's `--json` on a fixed command list), B (core: bounds, exchange, session connect and start), C (the other coroutines, one agent per disjoint set), D (std client on `NetHost` with the trait pair, tests on scripts and loopback, examples, fuzz, docs), E (`pim` feature), F (primary consumer), G (live on the owner's word, fold, log, fresh review per area).
+
+Stop criteria for every crate: S1 a test of master dropped without a written reason; S2 a consumer's suite, `--json` or exit codes differ; S3 client code over +15 % of master, `pim` apart (io-http's layer apart, capped near 800 lines [E]); S4 a behaviour change missing from delta.md, each fix with a test failing on master; S5 io-free's allocation rule broken where a crate has tests/alloc.rs (io-http, io-jmap).
+
+- **Wave 1, in parallel**: io-http (0.25 unit; create its cairn/spec first; the layer; `HttpSendOutput::remaining` goes), io-proxy (0.06; preferably a layer over `NetConnect`, serving hosts that answer only bytes), io-managesieve (0.32; closest to io-imap: session split, STARTTLS injection, AUTHENTICATE through io-sasl, literals framed in the host buffer; Himalaya src/sieve then on its one host).
+- **Wave 2, after io-http, libraries only**: io-jmap first as the template (0.81; redirects, several authorities, SSE; a `JmapPimBackend` stating all three mail capabilities, proving the no-roles ruling); then in parallel io-webdav (0.75), io-msgraph (0.74), io-gmail (0.36; history poll on borrowed state and the host clock, as io-imap's watch), io-oauth (0.21; PKCE, state, `iat` as parameters); then io-gtasks as the Google template (0.20), io-gcal (0.54), io-gpeople (0.33), io-pim-discovery (0.38; its stream pool goes).
+- **Wave 3, after P2, beside wave 2**: io-maildir (0.40), io-vdir (0.19), io-mbox (0.36).
+- **Wave 4, applications as hosts, one at a time** once every crate they use is ported, so a binary never holds two versions: Himalaya, then cardamum, calendula and unfog, then neverest, then carillon, ortie and sirup, then the Android app as its own round.
+- **Wave 5, io-pimdir** on the owner's call: its engine (about 0.64 unit) onto io-free requests for both seams; a 2.0, its 1.x API frozen on 2026-11-26.
+
+Totals [E]: about 5.9 units for waves 1 to 3, 0.6 for io-pimdir, plus wave 4; code shrinking 5 to 20 % per crate.
+
+## 4. Open questions for the owner
+
+1. P1: the HTTP layer's shape, the reply's ownership (a copy of each body), streaming requests, the redirect policy.
+2. P2: a shared filesystem group (reversing the earlier ruling), batched or single-path.
+3. The wall clock: a parameter or a `TimeWall` request.
+4. P5: the trait pair added to twelve crates.
+5. Two io-http versions in one binary during wave 2 (cardamum uses four HTTP crates): libraries first, applications in wave 4.
+6. io-pimdir: port at all, and when; its spec requires `#[non_exhaustive]` on `PimdirPushOutcome`, against the family rule.
+7. io-sasl stays on `SaslCoroutine` (no I/O): to confirm the full-port ruling does not cover it.
+8. io-proxy: a layer over `NetConnect`, or a coroutine run inside `NetHost`.
+9. Whether io-pimdir states capabilities itself (an offline queue as a backend).
+10. Step E capped at three capabilities until io-pim grows.
+11. Live tests only on the Google, Microsoft and Fastmail test accounts, on the owner's word; io-webdav's tests/icloud.rs targets none of them; no ManageSieve test account is known.
+12. Defect classes to expect, from io-imap's review: bytes past a response answering the next exchange, missing read deadlines, a connection lost mid-response, interruption semantics; HTTP's remaining bytes and keep-alive reuse are the exposed spots. A fresh review per area after C.
+13. Active changes to settle or park first: io-webdav the-multistatus-second-pass, io-managesieve local-server-testing, io-oauth live-provider-tests, io-gpeople the-live-night-findings, io-sasl gssapi-protocol-framing, and nine in io-pimdir.
+14. Existing `//` comments (806 in io-pimdir, 147 in io-gcal): kept on surviving code, or dropped in the rewrite.
+15. Build contention: one controller per crate, fan-out only inside a crate.
