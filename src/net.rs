@@ -189,11 +189,25 @@ pub enum NetEndpoint {
     ),
 }
 
-/// Opens a stream; replies with its handle.
+/// The network settings a stream opens with, as the application numbers
+/// them: its TLS (trusted certificates, client certificate, provider) and
+/// its proxy.
+///
+/// io-free names no such setting: the host maps each profile to its own,
+/// and keeps the profile of each stream it opened for a later TLS
+/// upgrade. An application with one set of settings uses the default,
+/// `NetProfile(0)`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct NetProfile(
+    /// The application's own number for the settings.
+    pub u32,
+);
+
+/// Opens a stream with the settings of a profile; replies with its handle.
 pub enum NetConnect {}
 
 impl Request for NetConnect {
-    type Params = NetEndpoint;
+    type Params = (NetEndpoint, NetProfile);
     type Output<'a> = Result<Handle, NetError>;
 }
 

@@ -53,7 +53,10 @@ async fn frozen<F: Future>(inner: Pin<&mut F>) -> F::Output {
 fn a_group_forwards_from_a_vocabulary_embedding_it() {
     let inner = async {
         let io = Io::<App>::new();
-        let handle = io.connect(NetEndpoint::Unix("x".into())).await.unwrap();
+        let handle = io
+            .connect(NetEndpoint::Unix("x".into()), NetProfile::default())
+            .await
+            .unwrap();
         io.write(handle, &[b"ping\n"]).await.unwrap();
         let line = io.read_until(handle, |mut view| {
             let data = view.data();

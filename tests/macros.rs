@@ -51,7 +51,10 @@ async fn run<V>(io: Io<V>) -> Option<i32>
 where
     V: Yields<NetConnect> + Yields<NetClose> + ExecIo + NeverIo,
 {
-    let handle = io.connect(NetEndpoint::Unix("sock".into())).await.unwrap();
+    let handle = io
+        .connect(NetEndpoint::Unix("sock".into()), NetProfile::default())
+        .await
+        .unwrap();
     io.close(handle).await.unwrap();
     let argv = [String::from("true")];
     let command = ProcessCommand {
@@ -116,7 +119,7 @@ fn take_picks_plain_grouped_and_gated_entries() {
         Some(Handle(4))
     );
 
-    let endpoint = NetEndpoint::Unix("x".into());
+    let endpoint = (NetEndpoint::Unix("x".into()), NetProfile(1));
     let connect = <Inner as Yields<NetConnect>>::wrap(endpoint.clone());
     let connect = <Inner as Yields<NetRead>>::take(connect).expect_err("a connect");
     assert_eq!(
@@ -130,7 +133,10 @@ async fn exchange<V>(io: Io<V>) -> u8
 where
     V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
 {
-    let handle = io.connect(NetEndpoint::Unix("echo".into())).await.unwrap();
+    let handle = io
+        .connect(NetEndpoint::Unix("echo".into()), NetProfile::default())
+        .await
+        .unwrap();
     io.write(handle, &[b"!"]).await.unwrap();
     let byte = io.read(handle, |mut view| {
         let byte = view.data()[0];

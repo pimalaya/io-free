@@ -52,7 +52,7 @@ fn host<F: Future, B: HostBuffers>(
                 request: ask,
                 answer,
             } => match ask {
-                AppYield::Connect(endpoint) => {
+                AppYield::Connect((endpoint, _)) => {
                     asked.push(format!("connect {endpoint:?}"));
                     answer.reply(AppOutput::Connect(Ok(Handle(7))));
                 }
@@ -140,7 +140,7 @@ fn every_request_reaches_the_host() {
             host: "localhost".into(),
             port: 25,
         };
-        let handle = io.connect(endpoint).await.unwrap();
+        let handle = io.connect(endpoint, NetProfile::default()).await.unwrap();
         let alpn = vec![String::from("smtp")];
         io.tls_upgrade(handle, "localhost".into(), alpn)
             .await
@@ -185,7 +185,10 @@ fn ask_takes_any_request_and_keeps_what_the_closure_returns() {
         let io = Io::<App>::new();
         let copy = io;
         let handle = copy
-            .r#yield::<NetConnect, _, _>(NetEndpoint::Unix("sock".into()), |h| h.unwrap())
+            .r#yield::<NetConnect, _, _>(
+                (NetEndpoint::Unix("sock".into()), NetProfile::default()),
+                |h| h.unwrap(),
+            )
             .await;
         io.clone()
             .r#yield::<NetClose, _, _>(handle, |r| r.map(|()| "closed"))
@@ -340,7 +343,10 @@ fn a_removed_stream_starts_over() {
 fn the_pump_lends_its_buffers_and_answers_directly() {
     let coroutine = async {
         let io = Io::<App>::new();
-        let handle = io.connect(NetEndpoint::Unix("x".into())).await.unwrap();
+        let handle = io
+            .connect(NetEndpoint::Unix("x".into()), NetProfile::default())
+            .await
+            .unwrap();
         let data = io.read(handle, |view| view.data().to_vec()).await;
         (handle, data.unwrap())
     };
@@ -545,7 +551,9 @@ fn a_failed_write_stops_at_its_chunk() {
 fn a_refused_connect_and_an_interrupted_sleep_reach_the_coroutine() {
     let coroutine = async {
         let io = Io::<App>::new();
-        let connect = io.connect(NetEndpoint::Unix("x".into())).await;
+        let connect = io
+            .connect(NetEndpoint::Unix("x".into()), NetProfile::default())
+            .await;
         let upgrade = io.tls_upgrade(Handle(0), "x".into(), Vec::new()).await;
         let close = io.close(Handle(0)).await;
         let sleep = io.sleep(Duration::from_secs(1)).await;

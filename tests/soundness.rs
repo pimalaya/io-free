@@ -304,7 +304,10 @@ async fn ping<V>(io: Io<V>) -> String
 where
     V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
 {
-    let handle = io.connect(NetEndpoint::Unix("echo".into())).await.unwrap();
+    let handle = io
+        .connect(NetEndpoint::Unix("echo".into()), NetProfile::default())
+        .await
+        .unwrap();
     let line = String::from("ping\n");
     let (first, second) = line.as_bytes().split_at(2);
     io.write(handle, &[first, second]).await.unwrap();
@@ -428,7 +431,9 @@ fn panic_inside_the_poll() {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         echo(async {
             let io = Io::<Wire>::new();
-            let _ = io.connect(NetEndpoint::Unix("x".into())).await;
+            let _ = io
+                .connect(NetEndpoint::Unix("x".into()), NetProfile::default())
+                .await;
             panic!("inside the poll");
         })
     }));

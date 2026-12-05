@@ -37,7 +37,7 @@ async fn session(io: Io<Session>) -> Result<(), NetError> {
         port: 993,
         alpn: vec!["imap".into()],
     };
-    let handle = io.connect(endpoint).await?;
+    let handle = io.connect(endpoint, NetProfile::default()).await?;
     io.write(handle, &[b"A1 NOOP\r\n"]).await
 }
 
@@ -56,7 +56,8 @@ where
                 request: ask,
                 answer,
             } => {
-                let SessionYield::Connect(NetEndpoint::Tls { host, port, alpn }) = ask else {
+                let SessionYield::Connect((NetEndpoint::Tls { host, port, alpn }, profile)) = ask
+                else {
                     ask.forward(io, answer).await;
                     continue;
                 };
@@ -65,7 +66,7 @@ where
                     host: "proxy.example.net".into(),
                     port: 3128,
                 };
-                let handle = io.connect(endpoint).await?;
+                let handle = io.connect(endpoint, profile).await?;
                 let tunnel = format!("CONNECT {host}:{port} HTTP/1.1\r\n\r\n");
                 io.write(handle, &[tunnel.as_bytes()]).await?;
                 let established = io.read_until(handle, |mut view| {
@@ -97,7 +98,7 @@ fn a_tls_upgrade_through_a_proxy_names_the_target() {
                 request: ask,
                 answer,
             } => match ask {
-                WireYield::Connect(endpoint) => {
+                WireYield::Connect((endpoint, _)) => {
                     assert!(matches!(endpoint, NetEndpoint::Tcp { port: 3128, .. }));
                     answer.reply(WireOutput::Connect(Ok(Handle(1))));
                 }

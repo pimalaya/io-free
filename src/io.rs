@@ -10,8 +10,8 @@ use crate::{
     datagram::{NetBind, NetSendTo, NetWait, NetWaitFor, NetWake},
     driver::{Peek, PeekOrRead, Yielding},
     net::{
-        Handle, NetClose, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite,
-        ReadView, TlsUpgradeUnread,
+        Handle, NetClose, NetConnect, NetEndpoint, NetError, NetProfile, NetRead, NetTlsUpgrade,
+        NetWrite, ReadView, TlsUpgradeUnread,
     },
     process::{ProcessCommand, ProcessExec, ProcessOutput},
     time::{TimeInterrupted, TimeNow, TimeSleep},
@@ -228,15 +228,16 @@ impl<V: Vocab> Io<V> {
         Yielding::new((handle, chunk), |reply| reply)
     }
 
-    /// Opens a stream.
+    /// Opens a stream with the settings of `profile`.
     pub fn connect(
         self,
         endpoint: NetEndpoint,
+        profile: NetProfile,
     ) -> Yielding<V, NetConnect, AsIs<Result<Handle, NetError>>>
     where
         V: Yields<NetConnect>,
     {
-        Yielding::new(endpoint, |reply| reply)
+        Yielding::new((endpoint, profile), |reply| reply)
     }
 
     /// Upgrades an open stream to TLS, verifying the certificate against

@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   A TLS session names its target and its ALPN protocols: `NetTlsUpgrade` asks the stream, the certificate name and the protocols (`Io::tls_upgrade(handle, host, alpn)`), and `NetEndpoint::Tls` carries `alpn`, so a layer tunnelling through a proxy names its target and one host shared by several protocols offers each session its own.
 
+  A connection names its network profile: `NetConnect` asks the endpoint and a `NetProfile` (`Io::connect(endpoint, profile)`), a number the application gives a set of network settings (TLS, proxy), so one host serving several backends opens each stream, and upgrades it, with the settings of its own.
+
 - Added `NetError`, the failure of a network request.
 
   Every network reply is a `Result`: the host answers a failure, a timeout or an interruption to the coroutine with `Answer::fail` instead of dropping it, and its own error travels whole as the error's source. An interruption stops the coroutine at once; whether its stream stays usable is the protocol's to say.
