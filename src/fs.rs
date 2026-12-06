@@ -13,8 +13,10 @@
 //! then reaches any host: Unix names are bytes, Windows ones UTF-16, and a
 //! remote or in-memory filesystem has its own. The cost is that a file whose
 //! name is not valid UTF-8 cannot be named: [`FsDirRead`] gives such an
-//! entry with the invalid sequences replaced by U+FFFD, so a request naming
-//! it fails with [`FsError::NotFound`] instead of passing unseen.
+//! entry with the invalid sequences replaced by U+FFFD, and a request naming
+//! that lossy name reaches the file which has it, if any (two entries may
+//! even share it), never the entry listed: [`FsError::NotFound`] when no
+//! file has it.
 //!
 //! ## What is not here
 //!
@@ -45,7 +47,10 @@ use crate::{
 /// Why a filesystem request failed.
 #[derive(Clone, Debug)]
 pub enum FsError {
-    /// Nothing is at the path, or one of its parents is missing.
+    /// Nothing is at the path, or one of its parents is missing: a file
+    /// standing where a directory is expected counts as missing. A
+    /// directory renamed over a file is no missing path: it fails with
+    /// [`FsError::Failed`].
     NotFound,
     /// Something is at the path already: a file created new, a directory
     /// over a file.
@@ -277,6 +282,10 @@ impl Request for FsFileRemove {
 
 /// Copies a file's bytes to another path, replacing a file there; replies
 /// with how many bytes were copied.
+///
+/// A copy onto the file itself (both paths leading to one file, however
+/// spelled) is refused with [`FsError::Failed`], the file left whole:
+/// emptying the target first would empty the source.
 pub enum FsFileCopy {}
 
 impl Request for FsFileCopy {

@@ -64,21 +64,24 @@ Totals [E]: about 5.9 units for waves 1 to 3, 0.6 for io-pimdir, plus wave 4; co
 
 ## 4. Open questions for the owner
 
-1. P1: the HTTP layer's shape, the reply's ownership (a copy of each body), streaming requests, the redirect policy.
-2. P2: a shared filesystem group (reversing the earlier ruling), batched or single-path.
-3. The wall clock: a parameter or a `TimeWall` request.
-4. P5: the trait pair added to twelve crates.
-5. Two io-http versions in one binary during wave 2 (cardamum uses four HTTP crates): libraries first, applications in wave 4.
+The rulings of the next section answer 1 to 5, 7 and most of 11, each marked; 6, 8 to 10 and 12 to 16 stay open (16 was added on 2026-12-06, after the rulings).
+
+1. P1: the HTTP layer's shape, the reply's ownership (a copy of each body), streaming requests, the redirect policy. Answered by ruling 1 below; the streaming requests were left to the io-http port, which added them (io-http cairn/log/2026-12-05-coroutine-v2.md).
+2. P2: a shared filesystem group (reversing the earlier ruling), batched or single-path. Answered by ruling 2: shared, one request per path.
+3. The wall clock: a parameter or a `TimeWall` request. Answered by ruling 3: a parameter.
+4. P5: the trait pair added to twelve crates. Answered by ruling 4.
+5. Two io-http versions in one binary during wave 2 (cardamum uses four HTTP crates): libraries first, applications in wave 4. Answered by ruling 5 (git pins, nothing published); Himalaya took io-http, io-jmap, io-gmail, io-msgraph and io-oauth together on 2026-12-06, one io-http in its graph.
 6. io-pimdir: port at all, and when; its spec requires `#[non_exhaustive]` on `PimdirPushOutcome`, against the family rule.
-7. io-sasl stays on `SaslCoroutine` (no I/O): to confirm the full-port ruling does not cover it.
+7. io-sasl stays on `SaslCoroutine` (no I/O): to confirm the full-port ruling does not cover it. Answered by ruling 6.
 8. io-proxy: a layer over `NetConnect`, or a coroutine run inside `NetHost`.
 9. Whether io-pimdir states capabilities itself (an offline queue as a backend).
 10. Step E capped at three capabilities until io-pim grows.
-11. Live tests only on the Google, Microsoft and Fastmail test accounts, on the owner's word; io-webdav's tests/icloud.rs targets none of them; no ManageSieve test account is known.
+11. Live tests only on the Google, Microsoft and Fastmail test accounts, on the owner's word; io-webdav's tests/icloud.rs targets none of them; no ManageSieve test account is known. Answered by ruling 8 for the three accounts (through CI only); still open: no ManageSieve test account, and io-webdav's tests/icloud.rs.
 12. Defect classes to expect, from io-imap's review: bytes past a response answering the next exchange, missing read deadlines, a connection lost mid-response, interruption semantics; HTTP's remaining bytes and keep-alive reuse are the exposed spots. A fresh review per area after C.
 13. Active changes to settle or park first: io-webdav the-multistatus-second-pass, io-managesieve local-server-testing, io-oauth live-provider-tests, io-gpeople the-live-night-findings, io-sasl gssapi-protocol-framing, and nine in io-pimdir.
 14. Existing `//` comments (806 in io-pimdir, 147 in io-gcal): kept on surviving code, or dropped in the rewrite.
 15. Build contention: one controller per crate, fan-out only inside a crate.
+16. The TLS name a host verifies, raised by the coherence review of 2026-12-06. io-free cairn/spec/requests.md, "A TLS session names its target and its protocols", says the host SHALL verify the name the upgrade asks, never the one it connected to, and its scenario has a layer tunnel through an HTTP CONNECT proxy itself, then upgrade asking the target's name. pimalaya-stream's `NetHost::tls_upgrade` refuses any name but the host the stream connected to (stream src/net.rs, the `stream.host != host` check; test tests/net.rs `an_upgrade_naming_another_host_is_refused`), so that scenario fails on it: the stream connected to the proxy. For io-free's rule: the certificate is checked against the asked name either way, so verifying it loses no safety, and a layer tunnelling itself (question 8, io-proxy as a layer over `NetConnect`) needs it. For stream's refusal: a coroutine cannot point the verification at a name unrelated to the socket by mistake, and `NetHost` runs its proxies inside `connect`, so its own streams never need another name. Recommended: stream gives way (verify the asked name, whatever the stream connected to) and its test becomes one upgrading a tunnelled stream; io-free's spec stays. Until ruled, a layer tunnelling a proxy itself cannot run on `NetHost`.
 
 ## Owner rulings, 2026-12-05 evening
 

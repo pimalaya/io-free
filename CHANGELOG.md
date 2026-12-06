@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Every network reply is a `Result`: the host answers a failure, a timeout or an interruption to the coroutine with `Answer::fail` instead of dropping it, and its own error travels whole as the error's source. An interruption stops the coroutine at once; whether its stream stays usable is the protocol's to say.
 
 - Added `Io::read_timeout`, a read with a timeout, and `Io::read_until`, which reads until a closure completes and fails at the end of the stream.
+
+  A zero timeout reads only what is already there on the stream: the host answers `TimedOut` at once when nothing came, arming no timer, so a coroutine checks a connection at no cost. Bytes an earlier read left unread in the buffer do not count: a coroutine peeks first.
+
 - Added `Io::peek`, which lends the unread bytes of a stream without reading any; the pump answers it, unseen by the host.
 
   `Io::read_until` peeks or reads in one request (`CoroutineState::PeekingOr`): the pump lends the unread bytes when there are some or the stream ended, and hands the read to the host otherwise, so an empty buffer costs no extra resume.
@@ -70,7 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added unsized futures to `Driver` and `Pump`, so a pump runs a `dyn Future`.
 - Added the filesystem requests, `FsIo` and the `fs_group!` macro, shared by every filesystem crate (Maildir, vdir, mbox), one path per request.
 
-  Whole files read and written (`FsFileWriteMode::Create`, `CreateNew` or `Truncate`, optionally private to their owner), ranges read and written at an offset, files truncated, removed, copied and synced, directories read, created with their parents, removed (empty or recursively) and synced, paths renamed, their metadata read (kind, length, modification time, inode) and canonicalized. A path is a `/`-separated `String`. Every reply is a `Result` over `FsError` (`NotFound`, `AlreadyExists`, `PermissionDenied`, `Interrupted`, `Failed` keeping the host's error whole), and `FsFallible` fails any of them generically. Each request has a method on `Io` (`file_read`, `dir_read`, `path_meta` and the others) and a `Forward` impl, so the group forwards from any vocabulary embedding it. Locks, the clock, randomness and the process identity are no filesystem requests.
+  Whole files read and written (`FsFileWriteMode::Create`, `CreateNew` or `Truncate`, optionally private to their owner), ranges read and written at an offset, files truncated, removed, copied (a copy onto the file itself refused) and synced, directories read (a name that is not valid UTF-8 given lossily, which may name another file), created with their parents, removed (empty or recursively) and synced, paths renamed, their metadata read (kind, length, modification time, inode) and canonicalized. A path is a `/`-separated `String`. Every reply is a `Result` over `FsError` (`NotFound`, a file where a directory is expected included, `AlreadyExists`, `PermissionDenied`, `Interrupted`, `Failed` keeping the host's error whole), and `FsFallible` fails any of them generically. Each request has a method on `Io` (`file_read`, `dir_read`, `path_meta` and the others) and a `Forward` impl, so the group forwards from any vocabulary embedding it. Locks, the clock, randomness and the process identity are no filesystem requests.
 
 ### Changed
 
@@ -80,6 +83,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Renamed the request words after std's coroutines: `Request::Ask` is `Request::Params`, `Request::Reply` and `Vocab::Reply` are `Output`, `Io::ask` is `Io::r#yield` and its future `Yielding`.
 
-  A vocabulary's sums read `AppYield` and `AppOutput`; `Answer` keeps its name and answers through `reply`.
+  A vocabulary's sums read `AppYield` and `AppOutput`; `Answer` keeps its name and answers through `reply`. The groups follow: `NetReply` is `NetOutput`, `DatagramReply` is `DatagramOutput`, and a group macro's `@reply` arm is `@output`, which a hand-written group renames.
 
 - `Pump::resume` returns a `PumpState`, `Yielded { request, answer }` or `Complete(output)`, in place of an optional tuple then `Pump::output`, which is gone: the output exists only once the coroutine completed, and resuming it again panics.

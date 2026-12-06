@@ -78,6 +78,13 @@ impl<V: Vocab> Io<V> {
 
     /// Asks for more bytes, failing with [`NetError::TimedOut`] when none
     /// came within `timeout`.
+    ///
+    /// A zero `timeout` reads only what is already there on the stream,
+    /// failing with [`NetError::TimedOut`] at once otherwise: the host
+    /// waits for no byte and arms no timer. Bytes an earlier read left
+    /// unread in the buffer do not count, the host answering from the
+    /// stream, not from the buffer it lent: a coroutine asking whether any
+    /// byte is there [`Self::peek`]s first.
     pub fn read_timeout<F, T>(
         self,
         handle: Handle,
@@ -332,8 +339,10 @@ impl<V: Vocab> Io<V> {
     /// order, with no clock ([`NetWake::now`] is `None`). A peer having
     /// nothing more to send is never waited on.
     ///
-    /// The wait asked through [`Self::r#yield`](#method.yield), with `then` mapped over the
-    /// reply's `Ok`.
+    /// The wait asked through [`Self::r#yield`][yield], with `then` mapped
+    /// over the reply's `Ok`.
+    ///
+    /// [yield]: #method.yield
     pub fn wait<F, T>(self, wait: NetWaitFor, then: F) -> impl Future<Output = Result<T, NetError>>
     where
         V: Yields<NetWait>,

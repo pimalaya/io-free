@@ -25,7 +25,8 @@ pub struct Handle(
 /// [`Io::read_until`](crate::io::Io::read_until) raises.
 #[derive(Clone, Debug)]
 pub enum NetError {
-    /// The read's timeout passed before any byte came.
+    /// A deadline the host holds passed: a read's timeout before any byte
+    /// came, or the connect, TLS upgrade or write deadline a host may set.
     TimedOut,
     /// The host interrupted the request (a cancellation, a shutdown): the
     /// coroutine stops at once.
@@ -147,6 +148,17 @@ impl<'a> ReadView<'a> {
 ///
 /// Asks the stream and a timeout: past it with no byte read, the host
 /// answers [`NetError::TimedOut`].
+///
+/// A zero timeout ([`Duration::ZERO`]) reads only what is already there on
+/// the stream: the host takes the bytes, or the end of the stream, that
+/// came without waiting for any, and answers [`NetError::TimedOut`] at
+/// once otherwise. A coroutine asks it to learn whether a peer sent
+/// something or closed the stream, at the cost of no timer. The bytes an
+/// earlier read left unread in the buffer do not count, the host
+/// answering from the stream, not from the buffer it lent: with nothing
+/// new on the stream it answers [`NetError::TimedOut`] even then,
+/// so a coroutine peeks first ([`Io::peek`](crate::io::Io::peek)), as
+/// io-http's reuse probe does.
 pub enum NetRead {}
 
 impl Request for NetRead {

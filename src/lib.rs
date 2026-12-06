@@ -42,13 +42,13 @@
 //! ## Requests own, replies borrow
 //!
 //! A request owns its data, so the host may keep it: a write carries its bytes
-//! in chunks of at most [`io::WRITE_CHUNK`]. A reply borrows the host's buffers,
-//! seen by the coroutine inside one closure, and the host owns every buffer
-//! ([`buffer`]), growing up to a limit it sets. A coroutine looks at the bytes
-//! it already holds with [`Io::peek`](io::Io::peek), which the pump answers
-//! itself, unseen by the host. [`Io::read_until`](io::Io::read_until) folds
-//! that peek into its first read: the host sees the read only when nothing
-//! is unread.
+//! in chunks of at most [`io::WRITE_CHUNK`]. A reply borrows the host's
+//! buffers, seen by the coroutine inside one closure, and the host owns every
+//! buffer ([`buffer`]), growing up to a limit it sets. A coroutine looks at the
+//! bytes it already holds with [`Io::peek`](io::Io::peek), which the pump
+//! answers itself, unseen by the host. [`Io::read_until`](io::Io::read_until)
+//! folds that peek into its first read: the host sees the read only when
+//! nothing is unread.
 //!
 //! ## Failures and time
 //!
