@@ -23,8 +23,8 @@ change: family-alignment
 
 ## After the rulings
 
-- [ ] One task list per crate named by each ruling, written into that crate's cairn as its own change
-- [ ] Shared rules folded into io-free's spec, or each crate's spec, through this change's delta
+- [x] One task list per crate named by each ruling, written into that crate's cairn as its own change: family-alignment in io-imap, io-smtp, io-managesieve, io-http, io-oauth, io-jmap, io-gmail and io-msgraph, all landed on 2026-12-06; pimalaya-stream's `NetHost::set_read_timeout` (its connect-and-write-deadlines, archived); Himalaya's hosts in its one-io-free-host change
+- [x] Shared rules folded into io-free's spec, or each crate's spec, through this change's delta: none is io-free's to state, so the delta stays empty and every rule lives in the spec of the crate it binds (the log of 2026-12-06 maps them)
 
 ## Outside this change
 

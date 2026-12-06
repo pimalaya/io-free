@@ -1,7 +1,7 @@
 ---
 cairn: change
 id: family-alignment
-status: active
+status: landed
 created: 2026-12-06
 ---
 
