@@ -141,6 +141,7 @@ The owner accepted the controller's recommendation on every item ("go pour l'ali
 11. Trait methods Target_Verb but protocol verbs; `raw` for every passthrough; singular targets in list names (`gmail_message_list`); one `authenticate(Sasl, opts)` in the three socket crates; borrowed arguments; a sentence in io-msgraph's spec on `MsgraphSendOutput`.
 12. Done in this round.
 13. Done in this round, each crate's scripted host taking the shape of io-imap's (`script`, `run`, `Run`) and io-jmap's (`requests()`, `wire()`, `send_with`).
+14. Added by the owner later on 2026-12-06: an error shows its cause in its message or declares it as its source, never both (a `#[error("...: {0}")]` with `#[source]` or `#[from]` on the same field prints the cause twice in a chained report, as Himalaya's `account check` showed). Applied family-wide by the coherence pass before the merge to master.
 
 ## Already consistent (no action)
 
