@@ -11,7 +11,7 @@ created: 2026-12-06
 
 The night of 2026-12-05 to 2026-12-06 ported io-imap, io-smtp, io-managesieve, io-http, io-oauth, io-jmap, io-gmail and io-msgraph onto io-free, and Himalaya became a host for all of them (its src/imap/host.rs, src/sieve/host.rs, src/http.rs and src/pim.rs). A read-only cross-crate review of 2026-12-06 found the ports consistent where io-imap's template reached (the `XClient`/`XClientAsync` pair with `run`, `Send`-only async twins, `XClientError` with `Transport`, the socket crates' connect shape, crate-prefixed Target_Verb coroutines, git pins on `coroutine-v2`), and drifting elsewhere. Each drift costs an application implementing several trait pairs on its own host: one more rule to learn per crate, or one more copy of the same glue.
 
-This change gathers the drifts for the owner to rule on, ranked as the review ranked them: what an application host pays first. Nothing is decided; each item says what exists (paths are relative to ~/code/pimalaya), the alignment the review suggests, and the question a ruling needs. Once ruled, an item becomes tasks in the crates it names, and the rules shared by every crate fold into io-free's spec or into each crate's.
+This change gathers the drifts for the owner to rule on, ranked as the review ranked them: what an application host pays first. Each item says what exists (paths are relative to ~/code/pimalaya), the alignment the review suggests, and the question a ruling needs. Once ruled, an item becomes tasks in the crates it names, and the rules shared by every crate fold into io-free's spec or into each crate's. The owner ruled on 2026-12-06 (section "Owner rulings, 2026-12-06").
 
 ## Being fixed on the night of 2026-12-06 (not part of this change)
 
@@ -66,6 +66,13 @@ This change gathers the drifts for the owner to rule on, ranked as the review ra
 - Suggested: copy io-oauth's paragraph into the JMAP, Gmail and Graph trait docs, io-jmap's adding its same-origin exception.
 - Question: docs only, or also a requirement in each crate's spec?
 
+**7b. A host may decide a redirect, the coroutine deciding by default.** Raised by the owner on 2026-12-06. A redirect is part of some protocols: `jmap_session_get` (io-jmap), `http_well_known` (io-http) and the OAuth discoveries. `https://fastmail.com/.well-known/jmap` answers 302 to `https://www.fastmail.com/.well-known/jmap`, another origin, so `jmap_session_get` fails today with `UnexpectedRedirect` on a legitimate discovery. Whether to follow there, and whether the credential goes along, is a decision an application may want (a GUI asking the user, a CLI reading a list of trusted origins).
+
+- io-http adds a request `HttpRedirectDecide`, its params `{ status, method, from, to, same_origin, proposed }`, its output an `HttpRedirectDecision { Stop, FollowWithoutAuth, FollowWithAuth }`. The coroutine puts its own policy in `proposed`; `HttpLayer::answer` replies `proposed`, so a host delegating to the layer sees nothing, and a host matching the request before the layer decides (a middleware).
+- The host decides, the coroutine executes: it alone builds the next request, sends `Authorization` only on `FollowWithAuth`, and keeps its own bounds (five hops in io-jmap) whatever the host answers.
+- Only GET and HEAD ask: a 307 or 308 on any other method fails without asking, so a non-idempotent call is never replayed.
+- Only where a redirect belongs to the protocol (the session, the well-known URIs, the OAuth discoveries); an API call's 3xx stays an `UnexpectedRedirect`.
+
 **8. URL redaction: one job, four helpers.**
 
 - io-http's `UrlDebug` (src/rfc9110/request.rs:115) is `pub(crate)` and Debug-only: userinfo marked `[REDACTED]@`, query keys kept with redacted values. `JmapUrlLog` (io-jmap src/rfc8620.rs:75) and `MsgraphUrlLog` (io-msgraph src/v1/send.rs:87) are byte-identical: on `&str`, Display and Debug, the whole query dropped, userinfo dropped silently. `GmailUrlLog` (io-gmail src/v1/send.rs:90) is on `&Url`, Display only, with a `pub` field.
@@ -116,6 +123,24 @@ This change gathers the drifts for the owner to rule on, ranked as the review ra
 - The HTTP crates' src/script.rs: io-http's `script` returns a Net-level `Run` (`AnyWrite`, `TimedOut`); io-jmap and io-gmail return `Run` with `requests()`/`wire()` and `send_with(status, headers)`; io-msgraph `Run` with `sends()` and a three-argument `send_with(status, headers, body)`; io-oauth a `(output, Vec<HttpSendParams>)` tuple. Himalaya keeps a fourth, Net-level script (src/http_script.rs).
 - Suggested: align `script`/`run`/`Run` and the helper names when each crate is next touched.
 - Question: none; a ruling is needed only if the owner wants it done as its own round.
+
+## Owner rulings, 2026-12-06
+
+The owner accepted the controller's recommendation on every item ("go pour l'alignement"), named the decision type of 7b `HttpRedirectDecision` with `FollowWithAuth` and `FollowWithoutAuth`, and kept the round for before any release:
+
+3. The profile stays where each protocol carries it: in the session options of the socket crates (one session, one profile), stamped by the host on HTTP (one `HttpSend` exchange shared by several backends). io-http adds a helper setting the profile of an `HttpYield` (its `Send` and `StreamOpen`), and every HTTP trait pair's docs say the host stamps it. A socket std client refuses a non-zero profile at connect, with an error naming it, instead of failing on an unknown profile.
+3a. Gmail and Graph read at 60 s like the family. The default read deadline lives in `NetHost::set_read_timeout` (pimalaya-stream, 2026-12-06); every std client and host uses it, and every trait pair's `run` doc says the coroutines read with no deadline of their own.
+4. `Imap`, `Smtp` and `Managesieve` embed `Net(group io_free::net_group)`; their pumps answer it with `NetHost::answer`.
+5. `http_auth() -> &SecretString` (the whole header value) in every HTTP API trait, `GmailClientStd` and `MsgraphClientStd` renaming `auth`; constructors take a secret, never `impl ToString`; `XClientStdOptions` for the HTTP crates, which have no `connect` (the socket crates keep `XClientStdConnectOptions`).
+6. io-http exports one walk returning the `HttpSendError` of an exchange that failed (refusals filtered out); every HTTP client error, io-oauth's and io-http's included, gets a one-line `http_send_error`. `send_error()` and `api()` go unless a consumer uses them.
+7. The redirect paragraph in the trait docs of io-http, io-jmap, io-gmail and io-msgraph (io-oauth's adapted), and a requirement in each crate's spec: a host hands a 3xx back unchanged and never follows it itself; it answers `HttpRedirectDecide` to decide one.
+7b. As written above.
+8. io-http's policy (keys kept, values redacted, userinfo marked) through its public `HttpUrlLog`; `JmapUrlLog`, `GmailUrlLog` and `MsgraphUrlLog` go.
+9. `http/1.1` offered by default everywhere; `HttpClientStd::close_connections`; `Oauth20ClientStd` wraps `HttpClientStd`; a redacting `Debug` on both.
+10. In every crate at once: the trait pair, `XClientError` (but io-imap's `Io` variant), `IO` and `HANDLE` under `client`; `XClientStd`, its options and `connect` under `std`.
+11. Trait methods Target_Verb but protocol verbs; `raw` for every passthrough; singular targets in list names (`gmail_message_list`); one `authenticate(Sasl, opts)` in the three socket crates; borrowed arguments; a sentence in io-msgraph's spec on `MsgraphSendOutput`.
+12. Done in this round.
+13. Done in this round, each crate's scripted host taking the shape of io-imap's (`script`, `run`, `Run`) and io-jmap's (`requests()`, `wire()`, `send_with`).
 
 ## Already consistent (no action)
 
