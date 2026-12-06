@@ -123,7 +123,8 @@ pub struct FsDirEntry {
     pub name: String,
     /// What the entry is, a symbolic link followed.
     pub kind: FsKind,
-    /// Whether the entry itself is a symbolic link.
+    /// Whether the entry itself is a symbolic link; unset for an entry gone
+    /// before its kind was read.
     pub link: bool,
 }
 
