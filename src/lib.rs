@@ -28,7 +28,7 @@
 //! ([`vocab::Yields`], or a capability trait such as [`net::NetIo`]), never by
 //! a concrete vocabulary. [`net`] holds the network requests, [`fs`] the
 //! filesystem ones (one path per request, shared by every filesystem crate),
-//! [`process`] the program runs.
+//! [`process`] the program runs, [`random`] the random bytes.
 //!
 //! Each vocabulary a coroutine runs over compiles a copy of it, in the crate
 //! that picks the vocabulary: a protocol driven over two vocabularies in one
@@ -54,14 +54,28 @@
 //! runs over [`ReadBufferNone`](buffer::ReadBufferNone), which allocates
 //! nothing, instead of a buffer no byte ever reaches.
 //!
-//! ## Failures and time
+//! ## Failures, time and randomness
 //!
 //! A network reply is a `Result` over [`NetError`](net::NetError): the host
 //! answers an I/O failure, a timeout or an interruption to the coroutine that
 //! asked, instead of dropping it, and the host's own error travels whole as the
 //! error's source. A filesystem reply is a `Result` over
-//! [`FsError`](fs::FsError) the same way. The coroutine has no clock: it asks
-//! the host's ([`time`]).
+//! [`FsError`](fs::FsError) the same way. Both enums may grow: a consumer
+//! matches them with a wildcard arm.
+//!
+//! The coroutine has no clock: it asks the host's ([`time`]). It has no
+//! source of randomness either: it asks the host a number of bytes
+//! ([`Io::random_bytes`](io::Io::random_bytes)), which the host draws from a
+//! cryptographically secure source or refuses with a
+//! [`RandomError`](random::RandomError).
+//!
+//! ## A run dropped by an async host
+//!
+//! An async host dropping the future that runs a coroutine in the middle of
+//! a command (a timeout, a `select`) leaves that command's reply on the
+//! stream, where the next command would read it as its own. A host holding
+//! a [`RunGuard`](run::RunGuard) across each run refuses the run after a
+//! dropped one with [`RunDropped`](run::RunDropped), as a lost connection.
 //!
 //! ## The driver
 //!
@@ -165,5 +179,7 @@ pub mod io;
 pub mod net;
 pub mod process;
 pub mod pump;
+pub mod random;
+pub mod run;
 pub mod time;
 pub mod vocab;

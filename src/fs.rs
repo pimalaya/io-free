@@ -23,8 +23,8 @@
 //! Locks (a dotlock, an fcntl lock) are the protocol's own requests, as is
 //! anything only one format needs. The clock, randomness and the identity of
 //! the process (pid, host name) are parameters a coroutine is given before it
-//! runs, or the [`time`](crate::time) requests: no filesystem request asks
-//! them.
+//! runs, or the [`time`](crate::time) and [`random`](crate::random)
+//! requests: no filesystem request asks them.
 //!
 //! ## Failures
 //!
@@ -32,6 +32,11 @@
 //! [`FsError::NotFound`], never an empty reply, so a coroutine tells a
 //! missing directory from an empty one and decides itself what a missing
 //! path means (nothing to list, nothing to remove).
+//!
+//! A host keeping a file open across requests, for a lock taken on it,
+//! answers [`FsError::Replaced`] once the path it was held at leads
+//! elsewhere or nowhere: a coroutine tells it without the host's own error
+//! type.
 
 use core::{error::Error, fmt, time::Duration};
 
@@ -45,7 +50,10 @@ use crate::{
 };
 
 /// Why a filesystem request failed.
+///
+/// A release may add a variant: match it with a wildcard arm.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum FsError {
     /// Nothing is at the path, or one of its parents is missing: a file
     /// standing where a directory is expected counts as missing. A
@@ -57,6 +65,13 @@ pub enum FsError {
     AlreadyExists,
     /// The host may not read or change the path.
     PermissionDenied,
+    /// The path no longer leads to the file the host holds open at it:
+    /// another program renamed, removed or replaced it. The request read
+    /// and wrote nothing.
+    ///
+    /// Only a host keeping files open across requests, for a lock taken on
+    /// them, answers it: a write the lock no longer covers stops there.
+    Replaced,
     /// The host interrupted the request (a cancellation, a shutdown): the
     /// coroutine stops at once.
     Interrupted,
@@ -77,6 +92,7 @@ impl fmt::Display for FsError {
             Self::NotFound => f.write_str("Path not found"),
             Self::AlreadyExists => f.write_str("Path already exists"),
             Self::PermissionDenied => f.write_str("Permission denied on path"),
+            Self::Replaced => f.write_str("Path no longer leads to the file held at it"),
             Self::Interrupted => f.write_str("Filesystem request interrupted by the host"),
             Self::Failed(_) => f.write_str("Filesystem request failed"),
         }

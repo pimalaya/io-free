@@ -14,6 +14,7 @@ use crate::{
         NetTlsUpgrade, NetWrite, ReadView, TlsUpgradeUnread,
     },
     process::{ProcessCommand, ProcessExec, ProcessOutput},
+    random::{RandomBytes, RandomError},
     time::{TimeInterrupted, TimeNow, TimeSleep},
     vocab::{Request, Vocab, Yields},
 };
@@ -306,6 +307,27 @@ impl<V: Vocab> Io<V> {
         V: Yields<TimeSleep>,
     {
         Yielding::new(duration, |reply| reply)
+    }
+
+    /// Asks the host `len` random bytes, drawn from a cryptographically
+    /// secure source.
+    ///
+    /// Fails with [`RandomError::Length`] when the host gave another number
+    /// of bytes, so a short reply never passes for the bytes asked.
+    pub fn random_bytes(self, len: usize) -> impl Future<Output = Result<Vec<u8>, RandomError>>
+    where
+        V: Yields<RandomBytes>,
+    {
+        let then = move |reply: Result<Vec<u8>, RandomError>| {
+            let bytes = reply?;
+
+            match bytes.len() {
+                given if given == len => Ok(bytes),
+                given => Err(RandomError::Length { asked: len, given }),
+            }
+        };
+
+        Yielding::<V, RandomBytes, _>::new(len, then)
     }
 
     /// Binds a datagram socket on `local`; gives its handle and the address

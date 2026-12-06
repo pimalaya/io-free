@@ -6,7 +6,7 @@ status: current
 
 # Requests
 
-How the built-in requests fail and tell time: the network and filesystem ones answer a `Result` the host fills, and time comes from the host's clock, so coroutines stay `no_std` with no clock of their own.
+How the built-in requests fail, tell time and draw random bytes: the network and filesystem ones answer a `Result` the host fills, and time and randomness come from the host, so coroutines stay `no_std` with no clock and no source of randomness of their own.
 
 ### Requirement: Network requests fail without ending the coroutine
 
@@ -49,6 +49,25 @@ The `time` module SHALL offer `TimeNow`, a monotonic duration since an origin of
 - GIVEN a coroutine sleeping
 - WHEN the host interrupts it
 - THEN the coroutine gets `TimeInterrupted`
+
+### Requirement: Random bytes are asked of the host
+
+The `random` module SHALL offer `RandomBytes`, which asks a number of bytes: the host SHALL reply with exactly that many, drawn from a cryptographically secure source, or with a `RandomError`. A host without such a source SHALL answer `Unavailable`, never bytes from a weaker one, and a source failing SHALL be `Failed`, keeping the host's error whole as its source. `Io::random_bytes` SHALL fail with `Length` when the host gave another number of bytes than asked, so a short reply never reaches the coroutine as its bytes. `RandomError` SHALL be `#[non_exhaustive]`. Coroutines SHALL need no source of randomness of their own, and the core SHALL name the request only, depending on no crate to answer it. The request SHALL implement `Forward`, its reply going up as is.
+
+#### Scenario: A nonce drawn
+- GIVEN a coroutine needing an 18-byte nonce
+- WHEN it asks `Io::random_bytes(18)`
+- THEN the host is asked 18 bytes once, and the coroutine gets the 18 bytes it drew
+
+#### Scenario: A host without a source
+- GIVEN a host with no cryptographically secure source
+- WHEN a coroutine asks random bytes
+- THEN the host answers `RandomError::Unavailable`, and the coroutine fails its exchange instead of the host panicking
+
+#### Scenario: A short reply
+- GIVEN a coroutine asking 16 random bytes
+- WHEN the host answers 4
+- THEN the coroutine gets `RandomError::Length { asked: 16, given: 4 }`
 
 ### Requirement: An interruption stops the coroutine
 
@@ -145,7 +164,7 @@ The `fs` module SHALL offer one request per filesystem operation, each naming on
 
 ### Requirement: Filesystem requests fail without ending the coroutine
 
-Every filesystem reply SHALL be a `Result` over `FsError`: `NotFound` for a missing path or parent, a file standing where a directory is expected counting as missing (a directory renamed over a file is no missing path: it fails with `Failed`), `AlreadyExists` for a path taken, `PermissionDenied`, `Interrupted` when the host wants the coroutine to stop, and `Failed` keeping the host's error whole as its source. A missing path SHALL fail with `NotFound`, never be answered as an empty directory or a missing flag, so the coroutine decides what it means. `FsFallible` SHALL build the failed reply of any request of the group.
+Every filesystem reply SHALL be a `Result` over `FsError`: `NotFound` for a missing path or parent, a file standing where a directory is expected counting as missing (a directory renamed over a file is no missing path: it fails with `Failed`), `AlreadyExists` for a path taken, `PermissionDenied`, `Replaced` when the path no longer leads to the file the host holds open at it, `Interrupted` when the host wants the coroutine to stop, and `Failed` keeping the host's error whole as its source. A missing path SHALL fail with `NotFound`, never be answered as an empty directory or a missing flag, so the coroutine decides what it means. A host holding a file open across requests (for a lock taken on it) SHALL answer `Replaced` to a request on the path it was held at once that path leads elsewhere or nowhere, the request having read and written nothing, so a coroutine tells it without knowing the host's own error type. `FsFallible` SHALL build the failed reply of any request of the group.
 
 #### Scenario: A file read failing
 - GIVEN a coroutine reading a file
@@ -161,6 +180,20 @@ Every filesystem reply SHALL be a `Result` over `FsError`: `NotFound` for a miss
 - GIVEN a file `f`
 - WHEN a coroutine reads the metadata of `f/cur`
 - THEN it gets `FsError::NotFound`
+
+#### Scenario: A locked file replaced
+- GIVEN a host holding a file open at a path, and another program renaming a new file over that path
+- WHEN a coroutine writes a range at that path
+- THEN the host answers `FsError::Replaced` and writes nothing, and the coroutine stops its update, on a host without std too
+
+### Requirement: The error enums may grow
+
+`NetError` and `FsError` SHALL be `#[non_exhaustive]`: a variant MAY be added in a minor release, and a consumer matching one of them SHALL keep a wildcard arm.
+
+#### Scenario: A variant added
+- GIVEN a consumer matching `FsError` with a wildcard arm
+- WHEN a release adds a variant
+- THEN the consumer builds unchanged, the new failure taking its wildcard arm
 
 ### Requirement: A file is written whole or at a range
 

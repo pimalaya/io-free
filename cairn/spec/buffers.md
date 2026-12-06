@@ -31,6 +31,20 @@ Bytes a coroutine did not consume SHALL stay in the buffer for the next coroutin
 - WHEN the first coroutine consumes its reply and completes
 - THEN the next coroutine on that stream starts from the remaining bytes
 
+### Requirement: A run dropped mid-command is told
+
+`RunGuard` SHALL let an async host tell that a run did not complete: `RunGuard::arm` SHALL set a flag the host keeps beside its stream, and only `RunGuard::disarm` SHALL clear it, so a guard dropped still armed, with the future holding it, or leaked with it, leaves the flag set. Arming over a flag already set SHALL be refused with `RunDropped`, the stream being out of step, so the host fails its next command as a lost connection instead of reading the reply of the dropped one as its own. The guard SHALL be optional, and SHALL need no lock, no atomic and no allocation.
+
+#### Scenario: A command timed out by the host
+- GIVEN an async host holding a `RunGuard` across each run, and a command whose reply has not come
+- WHEN the host drops the future of that run, then the reply comes, then it runs another command
+- THEN the second run is refused with `RunDropped` before anything is written or read
+
+#### Scenario: A run completed
+- GIVEN an async host holding a `RunGuard` across each run
+- WHEN a run completes and its guard is disarmed
+- THEN the next run is armed and runs
+
 ### Requirement: A coroutine peeks at bytes it already holds
 
 `Io::peek` SHALL lend the unread bytes of a stream without reading any, and the request SHALL never reach the host: the pump answers it from its own buffers. `Io::read_until` SHALL look at the unread bytes before its first read, in the same request: the pump SHALL lend them when there are some or the stream ended, so it completes on bytes an earlier read left unread without asking for more, and SHALL otherwise hand the read to the host at once, with no resume spent on an empty buffer.

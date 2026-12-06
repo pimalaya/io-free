@@ -16,6 +16,7 @@ use crate::{
     net::{Handle, NetClose, NetConnect, NetError, NetRead, NetTlsUpgrade, NetWrite, ReadView},
     process::ProcessExec,
     pump::{self, Answer},
+    random::RandomBytes,
     time::{TimeNow, TimeSleep},
     vocab::{Request, Vocab, Yields},
 };
@@ -202,6 +203,7 @@ forward_owned!(
     ProcessExec,
     TimeNow,
     TimeSleep,
+    RandomBytes,
     NetBind,
     NetSendTo,
     FsFileRead,

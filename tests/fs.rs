@@ -237,6 +237,10 @@ fn an_error_of_the_group_says_what_failed() {
         (FsError::AlreadyExists, "Path already exists"),
         (FsError::PermissionDenied, "Permission denied on path"),
         (
+            FsError::Replaced,
+            "Path no longer leads to the file held at it",
+        ),
+        (
             FsError::Interrupted,
             "Filesystem request interrupted by the host",
         ),
@@ -296,4 +300,52 @@ fn the_group_forwards_from_a_vocabulary_embedding_it() {
 
     assert_eq!(asked, 15);
     assert_eq!(output, (expected(), Duration::from_secs(42)));
+}
+
+/// A path replaced behind the host is told from any other failure by its
+/// variant alone, through a layer too: the host's own error type is not
+/// needed.
+#[test]
+fn a_replaced_path_reaches_the_coroutine_as_such() {
+    let inner = async {
+        let io = Io::<App>::new();
+        let written = io.file_write_range("mbox", 5, b"x".to_vec()).await;
+        let synced = io.file_sync("mbox").await;
+        (written, synced)
+    };
+
+    let inner = pin!(inner);
+    let coroutine = pin!(frozen(inner));
+    let mut pump = Pump::<Files, _, _>::new(coroutine, ReadBuffer::new(4, 64));
+
+    let (written, synced) = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: FilesYield::Fs(FsYield::FileWriteRange(_)),
+                answer,
+            } => {
+                let reply = FsFileWriteRange::fail(FsError::Replaced);
+                answer.reply(FilesOutput::Fs(FsOutput::FileWriteRange(reply)));
+            }
+            PumpState::Yielded {
+                request: FilesYield::Fs(FsYield::FileSync(_)),
+                answer,
+            } => {
+                let err = io::Error::new(io::ErrorKind::StaleNetworkFileHandle, "stale");
+                let reply = FsFileSync::fail(FsError::failed(err));
+                answer.reply(FilesOutput::Fs(FsOutput::FileSync(reply)));
+            }
+            PumpState::Yielded { .. } => panic!("unexpected request"),
+            PumpState::Complete(output) => break output,
+        }
+    };
+
+    let replaced = written.unwrap_err();
+    assert!(matches!(replaced, FsError::Replaced));
+    assert_eq!(
+        replaced.to_string(),
+        "Path no longer leads to the file held at it"
+    );
+    assert!(replaced.source().is_none());
+    assert!(matches!(synced, Err(FsError::Failed(_))));
 }

@@ -22,8 +22,10 @@ pub struct Handle(
 /// Why a network request failed.
 ///
 /// The host answers every variant but [`NetError::Eof`], which
-/// [`Io::read_until`](crate::io::Io::read_until) raises.
+/// [`Io::read_until`](crate::io::Io::read_until) raises. A release may add
+/// a variant: match it with a wildcard arm.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum NetError {
     /// A deadline the host holds passed: a read's timeout before any byte
     /// came, or the connect, TLS upgrade or write deadline a host may set.
