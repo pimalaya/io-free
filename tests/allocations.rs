@@ -1,8 +1,9 @@
 //! What the core allocates, counted per thread by a global allocator: no
 //! request but a write allocates, a write allocates each chunk once, at its
 //! final size, one chunk live at a time, a layer forwards without
-//! allocating, a read buffer's capacity never exceeds its limit, and a
-//! datagram or a wait answered from unread bytes allocates nothing.
+//! allocating, a read buffer's capacity never exceeds its limit, a datagram
+//! or a wait answered from unread bytes allocates nothing, and a pump over
+//! no read buffer allocates nothing at all.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -13,7 +14,7 @@ use std::{
 };
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBuffers},
+    buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBufferNone, ReadBuffers},
     io::{Io, WRITE_CHUNK},
     net::*,
     pump::{Pump, PumpState},
@@ -310,6 +311,24 @@ fn no_request_but_a_write_allocates() {
     let ((), heap) = count(|| answer_every(rounds(io, 0, 1000), &mut buffer, &mut writes));
     assert_eq!((heap.allocs, heap.reallocs), (1000, 0), "{heap:?}");
     assert_eq!(writes, 1000);
+}
+
+/// A coroutine that never reads runs over no read buffer without a single
+/// allocation, its pump and its peeks included.
+#[test]
+fn no_read_buffer_allocates_nothing() {
+    let io = Io::<Every>::new();
+    let mut writes = 0;
+
+    let coroutine = async {
+        let _ = io.now().await;
+        io.sleep(Duration::ZERO).await.unwrap();
+        io.peek(H, |view| view.data().len()).await
+    };
+
+    let (unread, heap) = count(|| answer_every(coroutine, ReadBufferNone::default(), &mut writes));
+    assert_eq!(unread, 0);
+    assert_eq!((heap.allocs, heap.reallocs), (0, 0), "{heap:?}");
 }
 
 /// A layer copies what it reads below into its own buffer and hands a

@@ -1,4 +1,4 @@
-//! The public API driven end to end: every request of [`Io`], both kinds
+//! The public API driven end to end: every request of [`Io`], every kind
 //! of host buffers, lent or owned, and the pump's answering paths.
 
 use std::{
@@ -12,7 +12,7 @@ use std::{
 };
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBuffers},
+    buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBufferNone, ReadBuffers},
     io::Io,
     net::*,
     process::*,
@@ -738,4 +738,112 @@ fn read_until_on_an_empty_buffer_reads_at_once() {
     assert_eq!(out.unwrap(), b'x');
     assert_eq!(asked, ["read 0"]);
     assert_eq!(polls.get(), 2);
+}
+
+vocab! {
+    Local, LocalYield, LocalOutput {
+        Exec(ProcessExec),
+        Now(TimeNow),
+    }
+}
+
+/// A vocabulary with no read request runs over no buffer at all.
+#[test]
+fn a_vocabulary_without_reads_runs_over_no_buffer() {
+    let coroutine = async {
+        let io = Io::<Local>::new();
+        let now = io.now().await;
+        let command = ProcessCommand {
+            argv: vec!["cat".into()],
+            stdin: b"hi".to_vec(),
+        };
+        (now, io.exec(command).await.stdout)
+    };
+
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Local, _, _>::new(coroutine, ReadBufferNone::default());
+
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded { request, answer } => match request {
+                LocalYield::Now(()) => answer.reply(LocalOutput::Now(Duration::from_secs(3))),
+                LocalYield::Exec(command) => {
+                    let output = ProcessOutput {
+                        status: Some(0),
+                        stdout: command.stdin,
+                        stderr: Vec::new(),
+                    };
+                    answer.reply(LocalOutput::Exec(output));
+                }
+            },
+            PumpState::Complete(output) => break output,
+        }
+    };
+
+    assert_eq!(output, (Duration::from_secs(3), b"hi".to_vec()));
+}
+
+/// A peek over no buffer sees no byte, on a stream that did not end.
+#[test]
+fn a_peek_over_no_buffer_sees_an_empty_view() {
+    let peek = Io::<Local>::new().peek(Handle(0), |view| (view.data().to_vec(), view.eof()));
+
+    let coroutine = pin!(peek);
+    let mut pump = Pump::<Local, _, _>::new(coroutine, ReadBufferNone::default());
+
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("a peek reached the host");
+    };
+    assert_eq!(output, (Vec::new(), false));
+}
+
+/// A vocabulary that reads, run over no buffer by mistake, fails its read:
+/// the host finds no room for a single byte.
+#[test]
+fn a_read_over_no_buffer_fails_as_a_full_buffer() {
+    let coroutine = Io::<App>::new().read_until(Handle(0), |_| None::<()>);
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBufferNone::default());
+
+    let PumpState::Yielded {
+        request: AppYield::Read((handle, None)),
+        mut answer,
+    } = pump.resume()
+    else {
+        panic!("expected a read");
+    };
+    let err = answer.spare(handle).map(|spare| spare.len()).unwrap_err();
+    assert_eq!(err, ReadBufferFull(0));
+    answer.fail::<NetRead>(err.into());
+
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("coroutine still running");
+    };
+    assert!(matches!(
+        output,
+        Err(NetError::BufferFull(ReadBufferFull(0)))
+    ));
+}
+
+/// A host answering such a read with the end of the stream, asking for no
+/// space first, ends it: the read is not asked again for ever.
+#[test]
+fn an_end_of_stream_over_no_buffer_ends_the_read() {
+    let coroutine = Io::<App>::new().read_until(Handle(0), |_| None::<()>);
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBufferNone::default());
+
+    let PumpState::Yielded {
+        request: AppYield::Read((handle, None)),
+        answer,
+    } = pump.resume()
+    else {
+        panic!("expected a read");
+    };
+    answer.filled(handle, 0);
+
+    let PumpState::Complete(output) = pump.resume() else {
+        panic!("the read was asked again");
+    };
+    assert!(matches!(output, Err(NetError::Eof)));
 }

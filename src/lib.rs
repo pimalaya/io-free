@@ -50,6 +50,10 @@
 //! folds that peek into its first read: the host sees the read only when
 //! nothing is unread.
 //!
+//! A pump whose vocabulary has no read request (files, a clock, programs)
+//! runs over [`ReadBufferNone`](buffer::ReadBufferNone), which allocates
+//! nothing, instead of a buffer no byte ever reaches.
+//!
 //! ## Failures and time
 //!
 //! A network reply is a `Result` over [`NetError`](net::NetError): the host

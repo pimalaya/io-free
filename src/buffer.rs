@@ -228,6 +228,40 @@ impl HostBuffers for ReadBuffers {
     }
 }
 
+/// No read buffer, for a pump whose vocabulary has no read request.
+///
+/// It allocates nothing. A view is empty, its stream not ended, and
+/// [`HostBuffers::spare`] fails with a limit of zero, so a read asked over
+/// it by mistake fails as a full buffer. An end of stream a host records
+/// without asking for space is kept, so that such a read ends instead of
+/// being asked again for ever.
+#[derive(Debug, Default)]
+pub struct ReadBufferNone {
+    consumed: usize,
+    eof: bool,
+}
+
+/// No stream: the handle is not looked at.
+impl HostBuffers for ReadBufferNone {
+    fn spare(&mut self, _: Handle) -> Result<&mut [u8], ReadBufferFull> {
+        Err(ReadBufferFull(0))
+    }
+
+    fn filled(&mut self, _: Handle, n: usize) {
+        self.eof = n == 0;
+    }
+
+    fn view(&mut self, _: Handle) -> ReadView<'_> {
+        ReadView::new(&[], self.eof, &mut self.consumed)
+    }
+
+    fn consume(&mut self, _: Handle) {}
+
+    fn remove(&mut self, _: Handle) {
+        self.eof = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{buffer::*, net::Handle};

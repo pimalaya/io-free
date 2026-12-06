@@ -55,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Each grows up to a limit the host sets, its capacity never past it, then refuses with `ReadBufferFull`, and shrinks back to its initial capacity once its unread bytes fit in half of it or its stream is removed.
 
+- Added the `ReadBufferNone` host buffers, for a pump whose vocabulary has no read request.
+
+  It allocates nothing: a peek through it sees no byte, and a read asked over it fails with `ReadBufferFull(0)`.
+
 - Added the `Forward`, `Forwards` and `Relay` traits, `forward::owned` and the generated `forward` method, for layers.
 
   A forward is one async method that may ask several requests below. A forwarded read takes the bytes already unread below before asking the host for more, and copies as many as the layer's buffer grows to hold; a forwarded TLS upgrade is refused while bytes wait below. `forward` takes the answer of any vocabulary yielding its requests, so a group's sum forwards from a vocabulary embedding it, and `Relay` lets a layer forwarding everything be written once for any vocabulary. `forward::owned` is the whole forward of a request whose reply owns its data.
