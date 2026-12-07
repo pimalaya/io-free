@@ -287,6 +287,14 @@ impl HostBuffers for EmptySpare {
     fn remove(&mut self, handle: Handle) {
         self.buffer.remove(handle);
     }
+
+    fn out_of_step(&self) -> bool {
+        self.buffer.out_of_step()
+    }
+
+    fn set_out_of_step(&mut self, out_of_step: bool) {
+        self.buffer.set_out_of_step(out_of_step);
+    }
 }
 
 /// A layer buffer giving an empty free space counts as full: the inner

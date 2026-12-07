@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 
 use crate::{
     buffer::HostBuffers,
-    net::{Handle, NetError, NetFallible, ReadView},
+    net::{Handle, NetError, NetFallible, ReadView, out_of_step},
     pump::{Answer, Viewed},
     vocab,
     vocab::{Request, Yields},
@@ -185,6 +185,10 @@ impl Request for NetWait {
             woken: NetWoken::Bytes { handle, view },
         })
     }
+
+    fn refuse<'a>() -> Option<Self::Output<'a>> {
+        out_of_step()
+    }
 }
 
 /// Puts the wake the host recorded in the vocabulary's output sum.
@@ -237,6 +241,10 @@ pub enum NetBind {}
 impl Request for NetBind {
     type Params = SocketAddr;
     type Output<'a> = Result<(Handle, SocketAddr), NetError>;
+
+    fn refuse<'a>() -> Option<Self::Output<'a>> {
+        out_of_step()
+    }
 }
 
 /// Sends one datagram to a peer.
@@ -249,6 +257,10 @@ pub enum NetSendTo {}
 impl Request for NetSendTo {
     type Params = (Handle, SocketAddr, Vec<u8>);
     type Output<'a> = Result<Vec<u8>, NetError>;
+
+    fn refuse<'a>() -> Option<Self::Output<'a>> {
+        out_of_step()
+    }
 }
 
 /// Every datagram request: what a host with datagram sockets answers.

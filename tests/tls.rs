@@ -1,7 +1,9 @@
-//! What reaches the host of a TLS session through a proxy layer: the
-//! certificate name and the application protocols the session asked.
+//! What reaches the host of a TLS session: through a proxy layer, the
+//! certificate name and the application protocols the session asked; on a
+//! server, the protocols it accepts, never over plaintext left unread.
 
 use std::{
+    error::Error,
     future::Future,
     pin::{Pin, pin},
 };
@@ -12,6 +14,7 @@ use io_free::{
     net::*,
     pump::{Pump, PumpState},
     vocab,
+    vocab::Yields,
 };
 
 vocab! {
@@ -124,4 +127,141 @@ fn a_tls_upgrade_through_a_proxy_names_the_target() {
     output.unwrap();
     let alpn = vec![String::from("imap")];
     assert_eq!(upgrades, [(Handle(1), "imap.example.org".into(), alpn)]);
+}
+
+vocab! {
+    Server, ServerYield, ServerOutput {
+        Read(NetRead),
+        Write(NetWrite),
+        TlsAccept(NetTlsAccept),
+    }
+}
+
+vocab! {
+    Below, BelowYield, BelowOutput {
+        Read(NetRead),
+        Write(NetWrite),
+        TlsAccept(NetTlsAccept),
+    }
+}
+
+const H: Handle = Handle(0);
+
+/// An SMTP server answering STARTTLS: it reads the command, says it is
+/// ready, then accepts TLS, accepting `smtp` through ALPN.
+async fn starttls<V>(io: Io<V>) -> Result<(), NetError>
+where
+    V: Yields<NetRead> + Yields<NetWrite> + Yields<NetTlsAccept>,
+{
+    let line = io.read_until(H, |mut view| {
+        let data = view.data();
+        let end = data.iter().position(|byte| *byte == b'\n')?;
+        view.consume(end + 1);
+        Some(())
+    });
+
+    line.await?;
+    io.write(H, &[b"220 Ready to start TLS\r\n"]).await?;
+    io.tls_accept(H, vec!["smtp".into()]).await
+}
+
+/// What a host serving `starttls` saw: the accepts it was asked.
+#[derive(Debug, Default)]
+struct Seen {
+    accepts: Vec<(Handle, Vec<String>)>,
+}
+
+/// Drives `coroutine` over `Server`, the client sending `sent` at once.
+fn serve<F: Future<Output = Result<(), NetError>>>(coroutine: F, sent: &[u8]) -> (F::Output, Seen) {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Server, _, _>::new(coroutine, ReadBuffer::new(64, 64));
+    let mut seen = Seen::default();
+    let mut sent = Some(sent);
+
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded { request, answer } => match request {
+                ServerYield::Read((handle, _)) => {
+                    let mut answer = answer;
+                    let bytes = sent.take().unwrap_or_default();
+                    answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                    answer.filled(handle, bytes.len());
+                }
+                ServerYield::Write(_) => answer.reply(ServerOutput::Write(Ok(()))),
+                ServerYield::TlsAccept(ask) => {
+                    seen.accepts.push(ask);
+                    answer.reply(ServerOutput::TlsAccept(Ok(())));
+                }
+            },
+            PumpState::Complete(output) => break output,
+        }
+    };
+
+    (output, seen)
+}
+
+/// A server accepting TLS asks its handle and the ALPN protocols it
+/// accepts, nothing of a client's: no certificate name.
+#[test]
+fn a_server_accepts_tls_with_its_protocols() {
+    let (output, seen) = serve(starttls(Io::<Server>::new()), b"STARTTLS\r\n");
+
+    output.unwrap();
+    assert_eq!(seen.accepts, [(H, vec![String::from("smtp")])]);
+}
+
+/// A client pipelining plaintext past STARTTLS (CVE-2011-0411): those
+/// bytes would be read as if they came over TLS, so the accept is refused
+/// before the host sees it.
+#[test]
+fn an_accept_over_unread_bytes_is_refused() {
+    let sent = b"STARTTLS\r\nMAIL FROM:<evil@example.org>\r\n";
+    let (output, seen) = serve(starttls(Io::<Server>::new()), sent);
+
+    let err = output.unwrap_err();
+    let unread = err.source().unwrap().downcast_ref::<TlsUpgradeUnread>();
+    assert_eq!(unread, Some(&TlsUpgradeUnread(30)));
+    assert!(seen.accepts.is_empty());
+}
+
+/// A layer forwarding every request of a server below: the accept goes
+/// down with its protocols, and is refused there while plaintext waits
+/// below, out of the inner coroutine's sight.
+async fn relay<F: Future>(
+    io: Io<Server>,
+    inner: Pin<&mut F>,
+    buffer: &mut ReadBuffer,
+) -> F::Output {
+    let mut pump = Pump::<Below, _, _>::new(inner, buffer);
+
+    loop {
+        match pump.resume() {
+            PumpState::Yielded { request, answer } => request.forward(io, answer).await,
+            PumpState::Complete(output) => break output,
+        }
+    }
+}
+
+#[test]
+fn a_forwarded_accept_goes_down_as_asked() {
+    let mut buffer = ReadBuffer::new(64, 64);
+    let inner = pin!(starttls(Io::<Below>::new()));
+    let layer = relay(Io::new(), inner, &mut buffer);
+    let (output, seen) = serve(layer, b"STARTTLS\r\n");
+
+    output.unwrap();
+    assert_eq!(seen.accepts, [(H, vec![String::from("smtp")])]);
+}
+
+#[test]
+fn a_forwarded_accept_over_bytes_left_below_is_refused() {
+    let mut buffer = ReadBuffer::new(10, 10);
+    let inner = pin!(starttls(Io::<Below>::new()));
+    let layer = relay(Io::new(), inner, &mut buffer);
+    let (output, seen) = serve(layer, b"STARTTLS\r\nEVIL");
+
+    let err = output.unwrap_err();
+    let unread = err.source().unwrap().downcast_ref::<TlsUpgradeUnread>();
+    assert_eq!(unread, Some(&TlsUpgradeUnread(4)));
+    assert!(seen.accepts.is_empty());
 }

@@ -197,7 +197,7 @@ fn a_wait_takes_the_first_watched_handle_holding_bytes() {
         panic!("the wait reached the host");
     };
     assert_eq!(output.unwrap(), (None, Seen::Bytes(b"bb".to_vec())));
-    assert_eq!(buffers.view(c).data(), b"cc");
+    assert_eq!(pump.buffers().view(c).data(), b"cc");
 }
 
 /// Neither the end of a stream nor an empty datagram ends a wait at once:

@@ -1,0 +1,774 @@
+diff -ruN base-io-free/src/driver.rs proto-io-free/src/driver.rs
+--- base-io-free/src/driver.rs	2026-12-07 22:09:41.225133728 +0100
++++ proto-io-free/src/driver.rs	2026-12-07 22:10:37.497331613 +0100
+@@ -13,43 +13,21 @@
+     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+ };
+ 
+-use crate::{
+-    net::{Handle, NetError, NetRead, ReadView},
+-    vocab::{Request, Vocab, Yields},
+-};
++use crate::vocab::{Ask, Request, Vocab, Yields};
+ 
+ /// What a driven coroutine yields at each resume.
+ #[derive(Debug)]
+ pub enum CoroutineState<Y, R> {
+     /// Intermediate yield; the caller reacts and resumes.
+-    ///
+-    /// A request whose handles ([`Vocab::unread_handles`]) hold unread
+-    /// bytes, such as a wait, the caller answers itself with
+-    /// [`Driver::wake`], the first such handle in order.
+     Yielded(Y),
+-    /// The coroutine peeks at the unread bytes of a stream: the caller
+-    /// lends them with [`Driver::lend`], reading none.
+-    Peeking(Handle),
+-    /// The coroutine peeks at the unread bytes of a stream, or reads it
+-    /// when there are none: the caller lends them with [`Driver::lend`] when
+-    /// some are unread or the stream ended, else answers with
+-    /// [`Driver::resume`] the read the function builds from the handle.
+-    ///
+-    /// The read is built only when needed, so that this state stays as
+-    /// small as the others.
+-    PeekingOr(Handle, fn(Handle) -> Y),
+     /// Terminal yield; by convention `R = Result<Output, Error>`.
+     Complete(R),
+ }
+ 
+ enum SlotState<V: Vocab> {
+     Empty,
+-    Asked(V::Yield),
++    Asked(Ask<V::Yield>),
+     Answered(V::Output<'static>),
+-    Peeked(Handle),
+-    PeekedOr(Handle, fn(Handle) -> V::Yield),
+-    Lent(ReadView<'static>),
+-    Unread(Handle, ReadView<'static>),
+ }
+ 
+ /// What `slot_of` checks before trusting a slot, the same whatever `V`.
+@@ -132,13 +110,21 @@
+ /// Assigned in the arm that found the slot empty, so the compiler drops
+ /// nothing: overwriting a slot of unknown state would run the drop of
+ /// every request kind at each request.
+-fn put<V: Vocab>(slot: &mut SlotState<V>, state: SlotState<V>) {
++fn put<V: Vocab>(slot: &mut SlotState<V>, ask: Ask<V::Yield>) {
+     match slot {
+-        SlotState::Empty => *slot = state,
++        SlotState::Empty => *slot = SlotState::Asked(ask),
+         _ => panic!("two requests in flight"),
+     }
+ }
+ 
++/// Takes the reply out of the slot; panics when there is none.
++fn take<V: Vocab>(slot: &mut SlotState<V>) -> V::Output<'static> {
++    match mem::replace(slot, SlotState::Empty) {
++        SlotState::Answered(reply) => reply,
++        _ => panic!("resumed without a reply"),
++    }
++}
++
+ /// The leaf future of a yielded request.
+ ///
+ /// Its first poll yields the request, its second hands the reply to `then`.
+@@ -176,66 +162,42 @@
+         let state = slot_of::<V>(cx);
+ 
+         if let Some(ask) = this.ask.take() {
+-            put(state, SlotState::Asked(<V as Yields<Q>>::wrap(ask)));
++            put(state, Ask::Yield(<V as Yields<Q>>::wrap(ask)));
+             return Poll::Pending;
+         }
+ 
+-        let reply = match mem::replace(state, SlotState::Empty) {
+-            SlotState::Answered(reply) => reply,
+-            state => unanswered::<V, Q>(state),
+-        };
+-
+-        let reply = <V as Yields<Q>>::unwrap(reply).expect("reply of another kind");
+-
++        let reply = <V as Yields<Q>>::unwrap(take(state)).expect("reply of another kind");
+         let then = this.then.take().expect("polled after completion");
+         Poll::Ready(then(reply))
+     }
+ }
+ 
+-/// The reply of a request the host did not answer: built from unread
+-/// bytes the pump lent ([`Request::wake`]), else a misuse.
+-///
+-/// Out of line and cold, so that the leaf of every request keeps the code
+-/// of a host's answer alone.
+-#[cold]
+-#[inline(never)]
+-fn unanswered<V: Yields<Q>, Q: Request>(state: SlotState<V>) -> V::Output<'static> {
+-    match state {
+-        SlotState::Unread(handle, view) => <V as Yields<Q>>::reply(Q::wake(handle, view)),
+-        SlotState::Answered(_) | SlotState::Lent(_) => panic!("reply of another kind"),
+-        _ => panic!("resumed without a reply"),
+-    }
+-}
+-
+-/// The leaf future of a peek at a stream's unread bytes.
++/// The leaf future of an ask the pump answers itself, such as a peek.
+ ///
+-/// Its first poll asks to peek, its second hands the view to `then`. No host
+-/// sees it: the pump lends its own buffer.
+-pub struct Peek<V: Vocab, F> {
+-    handle: Option<Handle>,
++/// Its first poll asks, its second hands the whole reply to `then`.
++pub struct Asking<V: Vocab, F> {
++    ask: Option<Ask<V::Yield>>,
+     then: Option<F>,
+-    vocab: PhantomData<fn() -> V>,
+ }
+ 
+-impl<V: Vocab, F> Peek<V, F> {
+-    /// Prepares the peek, for `Io` only.
++impl<V: Vocab, F> Asking<V, F> {
++    /// Prepares the ask, for `Io` only.
+     #[doc(hidden)]
+-    pub fn new(handle: Handle, then: F) -> Self {
++    pub fn new(ask: Ask<V::Yield>, then: F) -> Self {
+         Self {
+-            handle: Some(handle),
++            ask: Some(ask),
+             then: Some(then),
+-            vocab: PhantomData,
+         }
+     }
+ }
+ 
+-/// Nothing is pinned: the closure moves out, never polled in place.
+-impl<V: Vocab, F> Unpin for Peek<V, F> {}
++/// Nothing is pinned: the ask and closure move out, never polled in place.
++impl<V: Vocab, F> Unpin for Asking<V, F> {}
+ 
+-impl<V, F, T> Future for Peek<V, F>
++impl<V, F, T> Future for Asking<V, F>
+ where
+     V: Vocab,
+-    F: for<'r> FnOnce(ReadView<'r>) -> T,
++    F: for<'r> FnOnce(V::Output<'r>) -> T,
+ {
+     type Output = T;
+ 
+@@ -243,80 +205,14 @@
+         let this = Pin::get_mut(self);
+         let state = slot_of::<V>(cx);
+ 
+-        if let Some(handle) = this.handle.take() {
+-            put(state, SlotState::Peeked(handle));
+-            return Poll::Pending;
+-        }
+-
+-        let view = match mem::replace(state, SlotState::Empty) {
+-            SlotState::Lent(view) => view,
+-            SlotState::Answered(_) | SlotState::Unread(..) => panic!("reply of another kind"),
+-            _ => panic!("resumed without a reply"),
+-        };
+-
+-        let then = this.then.take().expect("polled after completion");
+-        Poll::Ready(then(view))
+-    }
+-}
+-
+-/// The leaf future of a peek at a stream's unread bytes, or of a read when
+-/// there are none.
+-///
+-/// Its first poll asks to peek or read, its second hands `then` the view the
+-/// pump lent or the reply of the read the host answered, whichever came.
+-pub struct PeekOrRead<V: Vocab, F> {
+-    handle: Option<Handle>,
+-    then: Option<F>,
+-    vocab: PhantomData<fn() -> V>,
+-}
+-
+-impl<V: Vocab, F> PeekOrRead<V, F> {
+-    /// Prepares the peek and its read, with no timeout, for `Io` only.
+-    #[doc(hidden)]
+-    pub fn new(handle: Handle, then: F) -> Self {
+-        Self {
+-            handle: Some(handle),
+-            then: Some(then),
+-            vocab: PhantomData,
+-        }
+-    }
+-}
+-
+-/// Nothing is pinned: the closure moves out, never polled in place.
+-impl<V: Vocab, F> Unpin for PeekOrRead<V, F> {}
+-
+-/// The read a [`PeekOrRead`] falls back on, built only when it does.
+-fn read_of<V: Yields<NetRead>>(handle: Handle) -> V::Yield {
+-    V::wrap((handle, None))
+-}
+-
+-impl<V, F, T> Future for PeekOrRead<V, F>
+-where
+-    V: Yields<NetRead>,
+-    F: for<'r> FnOnce(ReadView<'r>) -> T,
+-{
+-    type Output = Result<T, NetError>;
+-
+-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+-        let this = Pin::get_mut(self);
+-        let state = slot_of::<V>(cx);
+-
+-        if let Some(handle) = this.handle.take() {
+-            put(state, SlotState::PeekedOr(handle, read_of::<V>));
++        if let Some(ask) = this.ask.take() {
++            put(state, ask);
+             return Poll::Pending;
+         }
+ 
+-        let view = match mem::replace(state, SlotState::Empty) {
+-            SlotState::Lent(view) => Ok(view),
+-            SlotState::Answered(reply) => {
+-                <V as Yields<NetRead>>::unwrap(reply).expect("reply of another kind")
+-            }
+-            SlotState::Unread(..) => panic!("reply of another kind"),
+-            _ => panic!("resumed without a reply"),
+-        };
+-
++        let reply = take(state);
+         let then = this.then.take().expect("polled after completion");
+-        Poll::Ready(view.map(then))
++        Poll::Ready(then(reply))
+     }
+ }
+ 
+@@ -337,62 +233,20 @@
+         }
+     }
+ 
+-    /// Runs the future to its next request.
++    /// Runs the future to its next ask.
+     ///
+-    /// The yield owns its data; the reply may borrow the host for this call
++    /// The ask owns its data; the reply may borrow the host for this call
+     /// only.
+     pub fn resume<'r>(
+         &mut self,
+         reply: Option<V::Output<'r>>,
+-    ) -> CoroutineState<V::Yield, F::Output> {
++    ) -> CoroutineState<Ask<V::Yield>, F::Output> {
+         let state = match reply {
+             None => SlotState::Empty,
+             // SAFETY: consumed during the poll below, or dropped after it.
+             Some(reply) => SlotState::Answered(unsafe { relife(reply) }),
+         };
+ 
+-        self.poll(state)
+-    }
+-
+-    /// Lends the unread bytes the coroutine peeks at, and runs it to its
+-    /// next request.
+-    ///
+-    /// The view borrows the caller's buffer for this call only.
+-    pub fn lend<'r>(&mut self, view: ReadView<'r>) -> CoroutineState<V::Yield, F::Output> {
+-        self.lend_view(None, view)
+-    }
+-
+-    /// Answers the request the coroutine yielded with the unread bytes of
+-    /// `handle`, one of its [`Vocab::unread_handles`], and runs the
+-    /// coroutine to its next request: the request builds its reply with
+-    /// [`Request::wake`].
+-    ///
+-    /// The view borrows the caller's buffer for this call only.
+-    pub fn wake<'r>(
+-        &mut self,
+-        handle: Handle,
+-        view: ReadView<'r>,
+-    ) -> CoroutineState<V::Yield, F::Output> {
+-        self.lend_view(Some(handle), view)
+-    }
+-
+-    /// Lends `view` to a peek, or to the request asked with `handle`
+-    /// among its unread handles.
+-    fn lend_view<'r>(
+-        &mut self,
+-        handle: Option<Handle>,
+-        view: ReadView<'r>,
+-    ) -> CoroutineState<V::Yield, F::Output> {
+-        // SAFETY: consumed during the poll below, or dropped after it.
+-        let view = unsafe { relife::<ReadView<'r>, ReadView<'static>>(view) };
+-
+-        self.poll(match handle {
+-            None => SlotState::Lent(view),
+-            Some(handle) => SlotState::Unread(handle, view),
+-        })
+-    }
+-
+-    fn poll(&mut self, state: SlotState<V>) -> CoroutineState<V::Yield, F::Output> {
+         let mut slot = Slot::<V> {
+             header: Header {
+                 vocab: TypeId::of::<V>(),
+@@ -412,20 +266,11 @@
+         match (poll, slot.state) {
+             (Poll::Ready(output), SlotState::Empty) => CoroutineState::Complete(output),
+             (Poll::Pending, SlotState::Asked(ask)) => CoroutineState::Yielded(ask),
+-            (Poll::Pending, SlotState::Peeked(handle)) => CoroutineState::Peeking(handle),
+-            (Poll::Pending, SlotState::PeekedOr(handle, read)) => {
+-                CoroutineState::PeekingOr(handle, read)
+-            }
+             (Poll::Pending, SlotState::Empty) => {
+                 panic!("pending without a request: a foreign future")
+             }
+-            (_, SlotState::Answered(_) | SlotState::Lent(_) | SlotState::Unread(..)) => {
+-                panic!("a reply was never read")
+-            }
+-            (
+-                Poll::Ready(_),
+-                SlotState::Asked(_) | SlotState::Peeked(_) | SlotState::PeekedOr(..),
+-            ) => {
++            (_, SlotState::Answered(_)) => panic!("a reply was never read"),
++            (Poll::Ready(_), SlotState::Asked(_)) => {
+                 panic!("completed with a request in flight")
+             }
+         }
+diff -ruN base-io-free/src/io.rs proto-io-free/src/io.rs
+--- base-io-free/src/io.rs	2026-12-07 22:09:41.225265776 +0100
++++ proto-io-free/src/io.rs	2026-12-07 22:11:31.729839673 +0100
+@@ -8,7 +8,7 @@
+ 
+ use crate::{
+     datagram::{NetBind, NetSendTo, NetWait, NetWaitFor, NetWake},
+-    driver::{Peek, PeekOrRead, Yielding},
++    driver::{Asking, Yielding},
+     net::{
+         Handle, NetClose, NetConnect, NetConnectTo, NetEndpoint, NetError, NetProfile, NetRead,
+         NetTlsAccept, NetTlsUpgrade, NetWrite, ReadView, TlsUpgradeUnread,
+@@ -16,7 +16,7 @@
+     process::{ProcessCommand, ProcessExec, ProcessOutput},
+     random::{RandomBytes, RandomError},
+     time::{TimeInterrupted, TimeNow, TimeSleep},
+-    vocab::{Request, Vocab, Yields},
++    vocab::{Ask, Request, Vocab, Yields},
+ };
+ 
+ /// The most bytes one write request carries.
+@@ -103,11 +103,16 @@
+     ///
+     /// No host sees it: the pump answers from its own buffer. `then` sees
+     /// every unread byte and says how many it consumed, as for a read.
+-    pub fn peek<F, T>(self, handle: Handle, then: F) -> Peek<V, F>
++    pub fn peek<F, T>(self, handle: Handle, then: F) -> impl Future<Output = T>
+     where
+         F: for<'r> FnOnce(ReadView<'r>) -> T,
+     {
+-        Peek::new(handle, then)
++        let then = move |reply: V::Output<'_>| match V::lent(reply) {
++            Ok(view) => then(view),
++            Err(_) => panic!("reply of another kind"),
++        };
++
++        Asking::<V, _>::new(Ask::Peek(handle), then)
+     }
+ 
+     /// Reads until `then` returns something, seeing every unread byte each
+@@ -137,7 +142,15 @@
+             }
+         };
+ 
+-        if let Some(done) = PeekOrRead::<V, _>::new(handle, &mut done).await? {
++        let first = |reply: V::Output<'_>| match V::lent(reply) {
++            Ok(view) => Ok(done(view)),
++            Err(reply) => match <V as Yields<NetRead>>::unwrap(reply) {
++                Some(reply) => reply.map(&mut done),
++                None => panic!("reply of another kind"),
++            },
++        };
++
++        if let Some(done) = Asking::<V, _>::new(Ask::PeekOrRead(handle), first).await? {
+             return done;
+         }
+ 
+diff -ruN base-io-free/src/net.rs proto-io-free/src/net.rs
+--- base-io-free/src/net.rs	2026-12-07 22:09:41.225286916 +0100
++++ proto-io-free/src/net.rs	2026-12-07 22:11:17.619696183 +0100
+@@ -190,6 +190,11 @@
+     fn refuse<'a>() -> Option<Self::Output<'a>> {
+         out_of_step()
+     }
++
++    /// A read of `handle` with no timeout.
++    fn reads(handle: Handle) -> Option<Self::Params> {
++        Some((handle, None))
++    }
+ }
+ 
+ /// Writes bytes, a chunk of at most [`WRITE_CHUNK`](crate::io::WRITE_CHUNK).
+diff -ruN base-io-free/src/pump.rs proto-io-free/src/pump.rs
+--- base-io-free/src/pump.rs	2026-12-07 22:09:41.225246350 +0100
++++ proto-io-free/src/pump.rs	2026-12-07 22:13:16.967268323 +0100
+@@ -8,9 +8,12 @@
+     buffer::{HostBuffers, ReadBufferFull},
+     driver::{CoroutineState, Driver},
+     net::{Handle, NetError, NetFallible, NetRead, ReadView},
+-    vocab::{Vocab, Yields},
++    vocab::{Ask, Vocab, Yields},
+ };
+ 
++/// Where the driver left the coroutine.
++type State<V, F> = CoroutineState<Ask<<V as Vocab>::Yield>, <F as Future>::Output>;
++
+ /// Puts a view in the vocabulary's output sum.
+ type ReadOutput<V> = for<'b> fn(ReadView<'b>) -> <V as Vocab>::Output<'b>;
+ 
+@@ -45,12 +48,6 @@
+     Output(V::Output<'static>),
+     Read(Handle, ReadOutput<V>),
+     Viewed(Viewed, ViewedOutput<V>),
+-    Peek(Handle),
+-    /// A peek on buffers out of step, lent no byte: those held belong to
+-    /// the run dropped before.
+-    Withheld,
+-    /// A wait the pump answers with the unread bytes of a stream.
+-    Unread(Handle),
+ }
+ 
+ /// A [`Driver`] plus the host's read buffers and the reply in waiting.
+@@ -141,99 +138,89 @@
+             refused,
+         } = self;
+ 
+-        loop {
+-            let state = match mem::replace(pending, Pending::Nothing) {
+-                Pending::Done => panic!("resumed after completion"),
+-                Pending::Nothing | Pending::Asked => driver.resume(None),
+-                Pending::Output(reply) => driver.resume(Some(reply)),
+-                Pending::Read(handle, reply) => {
+-                    let state = driver.resume(Some(reply(buffers.view(handle))));
+-                    buffers.consume(handle);
+-                    state
++        let mut state = match mem::replace(pending, Pending::Nothing) {
++            Pending::Done => panic!("resumed after completion"),
++            Pending::Nothing | Pending::Asked => driver.resume(None),
++            Pending::Output(reply) => driver.resume(Some(reply)),
++            Pending::Read(handle, reply) => {
++                let state = driver.resume(Some(reply(buffers.view(handle))));
++                buffers.consume(handle);
++                state
++            }
++            Pending::Viewed(viewed, reply) => {
++                let handle = viewed.handle;
++                let state = driver.resume(Some(reply(viewed, buffers.view(handle))));
++
++                match viewed.from {
++                    Some(_) => drain(buffers, handle),
++                    None => buffers.consume(handle),
+                 }
+-                Pending::Viewed(viewed, reply) => {
+-                    let handle = viewed.handle;
+-                    let state = driver.resume(Some(reply(viewed, buffers.view(handle))));
+-
+-                    match viewed.from {
+-                        Some(_) => drain(buffers, handle),
+-                        None => buffers.consume(handle),
++
++                state
++            }
++        };
++
++        loop {
++            let ask = match state {
++                CoroutineState::Yielded(ask) => ask,
++                CoroutineState::Complete(output) => {
++                    *pending = Pending::Done;
++
++                    if !*refused {
++                        buffers.set_out_of_step(false);
+                     }
+ 
+-                    state
+-                }
+-                Pending::Peek(handle) => {
+-                    let state = driver.lend(buffers.view(handle));
+-                    buffers.consume(handle);
+-                    state
+-                }
+-                Pending::Withheld => {
+-                    let mut consumed = 0;
+-                    driver.lend(ReadView::new(&[], false, &mut consumed))
+-                }
+-                Pending::Unread(handle) => {
+-                    let state = driver.wake(handle, buffers.view(handle));
+-                    buffers.consume(handle);
+-                    state
++                    return PumpState::Complete(output);
+                 }
+             };
+ 
+-            match state {
+-                CoroutineState::Peeking(_) if *refused => *pending = Pending::Withheld,
+-                CoroutineState::PeekingOr(handle, read) if *refused => {
+-                    *pending = match V::refuse(&read(handle)) {
+-                        Some(reply) => Pending::Output(reply),
+-                        None => Pending::Withheld,
+-                    };
++            state = match ask {
++                Ask::Peek(_) if *refused => withhold(driver),
++                Ask::PeekOrRead(handle) if *refused => {
++                    match V::read(handle).as_ref().and_then(V::refuse) {
++                        Some(reply) => driver.resume(Some(reply)),
++                        None => withhold(driver),
++                    }
+                 }
+-                CoroutineState::Yielded(request) if *refused => match V::refuse(&request) {
+-                    Some(reply) => *pending = Pending::Output(reply),
++                Ask::Yield(request) if *refused => match V::refuse(&request) {
++                    Some(reply) => driver.resume(Some(reply)),
+                     None => {
+                         *pending = Pending::Asked;
+                         let answer = Answer { buffers, pending };
+                         return PumpState::Yielded { request, answer };
+                     }
+                 },
+-                CoroutineState::Peeking(handle) => *pending = Pending::Peek(handle),
+-                CoroutineState::PeekingOr(handle, read) => {
++                Ask::Peek(handle) => lend(driver, buffers, handle),
++                Ask::PeekOrRead(handle) => {
+                     let view = buffers.view(handle);
+ 
+                     if view.data().is_empty() && !view.eof() {
+                         *pending = Pending::Asked;
+                         let answer = Answer { buffers, pending };
+-                        return PumpState::Yielded {
+-                            request: read(handle),
+-                            answer,
+-                        };
++                        let request = V::read(handle).expect("a peek-or-read without a read");
++                        return PumpState::Yielded { request, answer };
+                     }
+ 
+-                    *pending = Pending::Peek(handle);
++                    lend(driver, buffers, handle)
+                 }
+-                CoroutineState::Yielded(request) => {
++                Ask::Yield(request) => {
+                     let unread = V::unread_handles(&request)
+                         .iter()
+                         .copied()
+                         .find(|handle| !buffers.view(*handle).data().is_empty());
+ 
+-                    match unread {
+-                        Some(handle) => *pending = Pending::Unread(handle),
+-                        None => {
+-                            *pending = Pending::Asked;
+-                            let answer = Answer { buffers, pending };
+-                            return PumpState::Yielded { request, answer };
+-                        }
+-                    }
+-                }
+-                CoroutineState::Complete(output) => {
+-                    *pending = Pending::Done;
+-
+-                    if !*refused {
+-                        buffers.set_out_of_step(false);
+-                    }
++                    let Some(handle) = unread else {
++                        *pending = Pending::Asked;
++                        let answer = Answer { buffers, pending };
++                        return PumpState::Yielded { request, answer };
++                    };
+ 
+-                    return PumpState::Complete(output);
++                    let reply = V::wake(&request, handle, buffers.view(handle));
++                    let state = driver.resume(Some(reply));
++                    buffers.consume(handle);
++                    state
+                 }
+-            }
++            };
+         }
+     }
+ 
+@@ -259,6 +246,31 @@
+     }
+ }
+ 
++/// Lends `handle`'s unread bytes to a peek and runs the coroutine to its
++/// next ask.
++fn lend<V, F, B>(driver: &mut Driver<'_, V, F>, buffers: &mut B, handle: Handle) -> State<V, F>
++where
++    V: Vocab,
++    F: Future + ?Sized,
++    B: HostBuffers,
++{
++    let state = driver.resume(Some(V::lend(buffers.view(handle))));
++    buffers.consume(handle);
++    state
++}
++
++/// Lends no byte to a peek on buffers out of step: those held belong to
++/// the run dropped before.
++fn withhold<V, F>(driver: &mut Driver<'_, V, F>) -> State<V, F>
++where
++    V: Vocab,
++    F: Future + ?Sized,
++{
++    let mut consumed = 0;
++    let view = ReadView::new(&[], false, &mut consumed);
++    driver.resume(Some(V::lend(view)))
++}
++
+ /// Drops whatever is left of a message (a datagram), consumed or not: the
+ /// next one starts alone.
+ ///
+diff -ruN base-io-free/src/vocab.rs proto-io-free/src/vocab.rs
+--- base-io-free/src/vocab.rs	2026-12-07 22:09:41.225176128 +0100
++++ proto-io-free/src/vocab.rs	2026-12-07 22:12:16.753444323 +0100
+@@ -45,6 +45,31 @@
+     fn refuse<'a>() -> Option<Self::Output<'a>> {
+         None
+     }
++
++    /// The params reading `handle`, for the request reading a stream
++    /// ([`NetRead`](crate::net::NetRead)); `None`, the default, for any
++    /// other. A peek-or-read falls back on it when nothing is unread.
++    fn reads(handle: Handle) -> Option<Self::Params> {
++        let _ = handle;
++        None
++    }
++}
++
++/// What a coroutine asks: a request of its vocabulary, or a look at a
++/// stream's unread bytes, which the pump answers from its own buffers.
++///
++/// The driver carries it from the coroutine to the pump without looking
++/// inside; a host only ever sees the requests.
++#[derive(Debug)]
++pub enum Ask<Y> {
++    /// A request of the vocabulary, for the host unless the pump answers it
++    /// from unread bytes ([`Request::unread_handles`]).
++    Yield(Y),
++    /// A peek at the unread bytes of a stream, reading none.
++    Peek(Handle),
++    /// A peek at the unread bytes of a stream, or a read of it when none
++    /// are unread and it did not end: the host sees that read only.
++    PeekOrRead(Handle),
+ }
+ 
+ /// An application's whole vocabulary: its sums of requests and of replies.
+@@ -69,6 +94,30 @@
+     ///
+     /// `vocab!` generates it.
+     fn refuse(ask: &Self::Yield) -> Option<Self::Output<'static>>;
++
++    /// The reply the pump answers `r#yield` with from the unread bytes of
++    /// `handle`, one of its [`Self::unread_handles`] ([`Request::wake`] of
++    /// the request it holds).
++    ///
++    /// `vocab!` generates it.
++    fn wake<'a>(ask: &Self::Yield, handle: Handle, view: ReadView<'a>) -> Self::Output<'a>;
++
++    /// The read of `handle` a peek-or-read falls back on
++    /// ([`Request::reads`] of the vocabulary's read), `None` for a
++    /// vocabulary without one.
++    ///
++    /// `vocab!` generates it.
++    fn read(handle: Handle) -> Option<Self::Yield>;
++
++    /// The reply lending `view` to a peek or a peek-or-read.
++    ///
++    /// `vocab!` generates it, a hidden variant of the output sum.
++    fn lend<'a>(view: ReadView<'a>) -> Self::Output<'a>;
++
++    /// The view a reply lends, or the reply given back when it lends none.
++    ///
++    /// `vocab!` generates it.
++    fn lent<'a>(reply: Self::Output<'a>) -> Result<ReadView<'a>, Self::Output<'a>>;
+ }
+ 
+ /// The host answers `Q` itself: it travels in the vocabulary's sums.
+@@ -153,6 +202,8 @@
+             $($(#[$gm])* $gv($($g)::+!(@output 'a)),)*
+             #[doc(hidden)]
+             __Never(::core::convert::Infallible, ::core::marker::PhantomData<&'a ()>),
++            #[doc(hidden)]
++            __Lent($crate::net::ReadView<'a>),
+         }
+ 
+         impl $crate::vocab::Vocab for $name {
+@@ -166,9 +217,81 @@
+             fn refuse(ask: &$y) -> ::core::option::Option<$r<'static>> {
+                 ask.refuse()
+             }
++
++            fn wake<'a>(
++                ask: &$y,
++                handle: $crate::net::Handle,
++                view: $crate::net::ReadView<'a>,
++            ) -> $r<'a> {
++                ask.wake(handle, view)
++            }
++
++            fn read(handle: $crate::net::Handle) -> ::core::option::Option<$y> {
++                $y::read(handle)
++            }
++
++            fn lend<'a>(view: $crate::net::ReadView<'a>) -> $r<'a> {
++                $r::__Lent(view)
++            }
++
++            fn lent<'a>(
++                reply: Self::Output<'a>,
++            ) -> ::core::result::Result<$crate::net::ReadView<'a>, Self::Output<'a>> {
++                match reply {
++                    $r::__Lent(view) => ::core::result::Result::Ok(view),
++                    reply => ::core::result::Result::Err(reply),
++                }
++            }
+         }
+ 
+         impl $y {
++            /// The reply the pump answers this request with from the unread
++            /// bytes of `handle`, its `Request::wake`.
++            #[allow(unused_variables)]
++            pub fn wake<'a>(
++                &self,
++                handle: $crate::net::Handle,
++                view: $crate::net::ReadView<'a>,
++            ) -> $r<'a> {
++                match *self {
++                    $(
++                        $(#[$ym])*
++                        $y::$yv(_) => {
++                            $r::$yv(<$yq as $crate::vocab::Request>::wake(handle, view))
++                        }
++                    )*
++                    $(
++                        $(#[$gm])*
++                        $y::$gv(ref ask) => $r::$gv(ask.wake(handle, view)),
++                    )*
++                }
++            }
++
++            /// The read of `handle` a peek-or-read falls back on, the first
++            /// entry's `Request::reads` giving one.
++            #[allow(unused_variables)]
++            pub fn read(handle: $crate::net::Handle) -> ::core::option::Option<$y> {
++                $(
++                    $(#[$ym])*
++                    {
++                        let ask = <$yq as $crate::vocab::Request>::reads(handle);
++
++                        if let ::core::option::Option::Some(ask) = ask {
++                            return ::core::option::Option::Some($y::$yv(ask));
++                        }
++                    }
++                )*
++                $(
++                    $(#[$gm])*
++                    {
++                        if let ::core::option::Option::Some(ask) = <$($g)::+!(@yield)>::read(handle) {
++                            return ::core::option::Option::Some($y::$gv(ask));
++                        }
++                    }
++                )*
++                ::core::option::Option::None
++            }
++
+             /// The handles whose unread bytes answer this request at once,
+             /// its `Request::unread_handles`, looked at by the pump before
+             /// handing it to the host.

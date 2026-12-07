@@ -1,0 +1,18 @@
+[package]
+name = "iofree-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+io-free = { path = "io-free-link" }
+io-smtp = { path = "/home/soywod/code/pimalaya/io-smtp", default-features = false, features = ["client"] }
+
+[patch.crates-io]
+io-free = { path = "io-free-link" }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

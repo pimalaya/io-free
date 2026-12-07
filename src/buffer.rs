@@ -41,6 +41,20 @@ pub trait HostBuffers {
 
     /// Forgets a closed stream and its unread bytes.
     fn remove(&mut self, handle: Handle);
+
+    /// Whether a run over these buffers stopped before its coroutine
+    /// completed: a reply of its command may still be on the stream.
+    ///
+    /// A [`Pump`](crate::pump::Pump) dropped once resumed and before its
+    /// coroutine completed sets it; a pump started while it is set fails
+    /// every stream request of its coroutine.
+    fn out_of_step(&self) -> bool;
+
+    /// Sets or clears the out-of-step flag of the whole set.
+    ///
+    /// A host clears it once it gave up the stream out of step for a new
+    /// one, its unread bytes removed.
+    fn set_out_of_step(&mut self, out_of_step: bool);
 }
 
 impl<B: HostBuffers + ?Sized> HostBuffers for &mut B {
@@ -63,6 +77,14 @@ impl<B: HostBuffers + ?Sized> HostBuffers for &mut B {
     fn remove(&mut self, handle: Handle) {
         (**self).remove(handle)
     }
+
+    fn out_of_step(&self) -> bool {
+        (**self).out_of_step()
+    }
+
+    fn set_out_of_step(&mut self, out_of_step: bool) {
+        (**self).set_out_of_step(out_of_step)
+    }
 }
 
 /// A read buffer for one stream, growing up to a limit.
@@ -75,6 +97,7 @@ pub struct ReadBuffer {
     end: usize,
     eof: bool,
     consumed: usize,
+    out_of_step: bool,
 }
 
 impl ReadBuffer {
@@ -96,6 +119,7 @@ impl ReadBuffer {
             end: 0,
             eof: false,
             consumed: 0,
+            out_of_step: false,
         }
     }
 
@@ -172,14 +196,26 @@ impl HostBuffers for ReadBuffer {
         self.consumed = 0;
         self.shrink();
     }
+
+    fn out_of_step(&self) -> bool {
+        self.out_of_step
+    }
+
+    fn set_out_of_step(&mut self, out_of_step: bool) {
+        self.out_of_step = out_of_step;
+    }
 }
 
 /// One [`ReadBuffer`] per stream, created on first use.
+///
+/// One out-of-step flag covers every stream of the set: a run dropped on
+/// one stream refuses runs on the others until the host clears it.
 #[derive(Debug)]
 pub struct ReadBuffers {
     capacity: usize,
     limit: usize,
     buffers: Vec<(Handle, ReadBuffer)>,
+    out_of_step: bool,
 }
 
 impl ReadBuffers {
@@ -189,6 +225,7 @@ impl ReadBuffers {
             capacity,
             limit,
             buffers: Vec::new(),
+            out_of_step: false,
         }
     }
 
@@ -226,6 +263,14 @@ impl HostBuffers for ReadBuffers {
     fn remove(&mut self, handle: Handle) {
         self.buffers.retain(|(h, _)| *h != handle);
     }
+
+    fn out_of_step(&self) -> bool {
+        self.out_of_step
+    }
+
+    fn set_out_of_step(&mut self, out_of_step: bool) {
+        self.out_of_step = out_of_step;
+    }
 }
 
 /// No read buffer, for a pump whose vocabulary has no read request.
@@ -239,6 +284,7 @@ impl HostBuffers for ReadBuffers {
 pub struct ReadBufferNone {
     consumed: usize,
     eof: bool,
+    out_of_step: bool,
 }
 
 /// No stream: the handle is not looked at.
@@ -259,6 +305,14 @@ impl HostBuffers for ReadBufferNone {
 
     fn remove(&mut self, _: Handle) {
         self.eof = false;
+    }
+
+    fn out_of_step(&self) -> bool {
+        self.out_of_step
+    }
+
+    fn set_out_of_step(&mut self, out_of_step: bool) {
+        self.out_of_step = out_of_step;
     }
 }
 

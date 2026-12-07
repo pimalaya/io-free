@@ -11,7 +11,7 @@ use crate::{
     driver::{Peek, PeekOrRead, Yielding},
     net::{
         Handle, NetClose, NetConnect, NetConnectTo, NetEndpoint, NetError, NetProfile, NetRead,
-        NetTlsUpgrade, NetWrite, ReadView, TlsUpgradeUnread,
+        NetTlsAccept, NetTlsUpgrade, NetWrite, ReadView, TlsUpgradeUnread,
     },
     process::{ProcessCommand, ProcessExec, ProcessOutput},
     random::{RandomBytes, RandomError},
@@ -263,15 +263,39 @@ impl<V: Vocab> Io<V> {
     where
         V: Yields<NetTlsUpgrade>,
     {
-        let unread = self.peek(handle, |view| view.data().len()).await;
-
-        if unread > 0 {
-            return Err(NetError::failed(TlsUpgradeUnread(unread)));
-        }
+        self.plaintext_refuse(handle).await?;
 
         let ask = (handle, host, alpn);
         self.r#yield::<NetTlsUpgrade, _, _>(ask, |reply| reply)
             .await
+    }
+
+    /// Accepts TLS on an open stream as its server, accepting `alpn`, the
+    /// host handshaking with its own server settings.
+    ///
+    /// Refused with [`TlsUpgradeUnread`] as [`NetError::Failed`]'s source
+    /// while the stream holds unread bytes, before the host sees it: a
+    /// client pipelining commands past STARTTLS sent them in plaintext, and
+    /// they must never be read as if they came over TLS.
+    pub async fn tls_accept(self, handle: Handle, alpn: Vec<String>) -> Result<(), NetError>
+    where
+        V: Yields<NetTlsAccept>,
+    {
+        self.plaintext_refuse(handle).await?;
+
+        let ask = (handle, alpn);
+        self.r#yield::<NetTlsAccept, _, _>(ask, |reply| reply).await
+    }
+
+    /// Fails with [`TlsUpgradeUnread`] when the stream holds unread bytes,
+    /// before a TLS handshake.
+    async fn plaintext_refuse(self, handle: Handle) -> Result<(), NetError> {
+        let unread = self.peek(handle, |view| view.data().len()).await;
+
+        match unread {
+            0 => Ok(()),
+            unread => Err(NetError::failed(TlsUpgradeUnread(unread))),
+        }
     }
 
     /// Closes a stream.

@@ -69,13 +69,17 @@
 //! cryptographically secure source or refuses with a
 //! [`RandomError`](random::RandomError).
 //!
-//! ## A run dropped by an async host
+//! ## A run dropped mid-command
 //!
-//! An async host dropping the future that runs a coroutine in the middle of
-//! a command (a timeout, a `select`) leaves that command's reply on the
-//! stream, where the next command would read it as its own. A host holding
-//! a [`RunGuard`](run::RunGuard) across each run refuses the run after a
-//! dropped one with [`RunDropped`](run::RunDropped), as a lost connection.
+//! A host dropping a pump in the middle of a command (an async host's
+//! timeout or `select`, a blocking host returning early) leaves that
+//! command's reply on the stream, where the next command would read it as
+//! its own. A pump dropped once resumed and before its coroutine completed
+//! marks its buffers out of step, and a pump started on buffers so marked
+//! fails every stream request of its coroutine, as a lost connection
+//! ([`NetOutOfStep`](net::NetOutOfStep)). The host recovers with a new
+//! stream, clearing the mark
+//! ([`HostBuffers::set_out_of_step`](buffer::HostBuffers::set_out_of_step)).
 //!
 //! ## The driver
 //!
@@ -180,6 +184,5 @@ pub mod net;
 pub mod process;
 pub mod pump;
 pub mod random;
-pub mod run;
 pub mod time;
 pub mod vocab;

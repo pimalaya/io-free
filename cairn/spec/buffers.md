@@ -33,17 +33,42 @@ Bytes a coroutine did not consume SHALL stay in the buffer for the next coroutin
 
 ### Requirement: A run dropped mid-command is told
 
-`RunGuard` SHALL let an async host tell that a run did not complete: `RunGuard::arm` SHALL set a flag the host keeps beside its stream, and only `RunGuard::disarm` SHALL clear it, so a guard dropped still armed, with the future holding it, or leaked with it, leaves the flag set. Arming over a flag already set SHALL be refused with `RunDropped`, the stream being out of step, so the host fails its next command as a lost connection instead of reading the reply of the dropped one as its own. The guard SHALL be optional, and SHALL need no lock, no atomic and no allocation.
+Every `HostBuffers` SHALL carry one out-of-step flag for the whole set, read with `HostBuffers::out_of_step` and written with `HostBuffers::set_out_of_step`. A pump dropped once resumed and before its coroutine completed (an async host's timeout or `select`, a blocking host returning early, a panic unwinding through it) SHALL set the flag; a pump never resumed or completed SHALL leave it as it was, and no pump SHALL clear it. A pump nested in a live pump's answer over the same buffers SHALL run as usual. A pump started on buffers whose flag was set SHALL be refused: it SHALL answer every request touching a stream itself, unseen by the host, with `NetError::Failed` whose source is `NetOutOfStep`, SHALL lend no byte to a peek, and SHALL hand any other request to the host as usual. A request SHALL say whether it touches a stream with `Request::refuse`, `None` by default and implemented by every network request; `vocab!` SHALL delegate to it (`Vocab::refuse`), groups included. A host SHALL recover by giving up the stream for a new one, removing its bytes and clearing the flag. The flag SHALL need no lock, no atomic and no allocation; a refusal allocates its error. A future leaked instead of dropped (`mem::forget`) never drops its pump, so it leaves the flag as it was.
 
 #### Scenario: A command timed out by the host
-- GIVEN an async host holding a `RunGuard` across each run, and a command whose reply has not come
+- GIVEN an async host lending its buffer to each run, and a command whose reply has not come
 - WHEN the host drops the future of that run, then the reply comes, then it runs another command
-- THEN the second run is refused with `RunDropped` before anything is written or read
+- THEN the second command fails with `NetOutOfStep` before anything is written or read, and the reply stays on the wire
 
 #### Scenario: A run completed
-- GIVEN an async host holding a `RunGuard` across each run
-- WHEN a run completes and its guard is disarmed
-- THEN the next run is armed and runs
+- GIVEN an async host lending its buffer to each run
+- WHEN a run is pending for a while, then completes
+- THEN the flag is clear and the next run runs
+
+#### Scenario: A pump nested in an answer
+- GIVEN a host answering a request with a pump of its own over the same buffers, lent through the answer (a layer run by the host, as io-pim-discovery runs its HTTP layer)
+- WHEN the nested pump runs while the outer one waits for its answer
+- THEN the nested pump's requests reach the host, and the flag is clear once both complete
+
+#### Scenario: A host panicking mid-run
+- GIVEN a host whose pump handed out a request
+- WHEN the host panics and the pump is dropped while unwinding
+- THEN the flag is set
+
+#### Scenario: A reply left in the buffer
+- GIVEN a host returning before resuming its pump, a whole reply in the buffer
+- WHEN the next run peeks, then reads a line
+- THEN its peek sees no byte and its read fails with `NetOutOfStep`, the reply still in the buffer
+
+#### Scenario: A new stream
+- GIVEN buffers out of step
+- WHEN the host gives up the stream for a new one, removes its bytes and clears the flag
+- THEN the next run runs
+
+#### Scenario: Requests touching no stream
+- GIVEN a pump over a clock vocabulary and `ReadBufferNone`, lent across runs, the first run dropped
+- WHEN the next run asks the clock
+- THEN the host answers it, and the flag stays set
 
 ### Requirement: A coroutine peeks at bytes it already holds
 
@@ -70,17 +95,22 @@ Bytes a coroutine did not consume SHALL stay in the buffer for the next coroutin
 
 ### Requirement: No unread byte crosses a TLS upgrade
 
-`Io::tls_upgrade` SHALL refuse the upgrade with `NetError::Failed`, its source `TlsUpgradeUnread`, while the stream holds any unread byte, and the host SHALL NOT see it. Through a layer, each level SHALL check its own buffer.
+`Io::tls_upgrade` and `Io::tls_accept` SHALL refuse the handshake with `NetError::Failed`, its source `TlsUpgradeUnread`, while the stream holds any unread byte, and the host SHALL NOT see it. Through a layer, each level SHALL check its own buffer.
 
 #### Scenario: Plaintext past the reply to STARTTLS
 - GIVEN a read bringing the reply to STARTTLS and bytes past it
 - WHEN the coroutine consumes the reply and asks the upgrade
 - THEN it gets the refusal and the host receives no upgrade
 
+#### Scenario: Plaintext pipelined past STARTTLS
+- GIVEN a server reading STARTTLS and a command pipelined after it in one read
+- WHEN the server consumes STARTTLS and accepts TLS
+- THEN it gets the refusal and the host receives no accept
+
 #### Scenario: Plaintext left below a layer
 - GIVEN a layer whose buffer holds the reply only, the bytes past it waiting below
-- WHEN the inner coroutine, seeing no unread byte, asks the upgrade
-- THEN the layer refuses it and the host receives no upgrade
+- WHEN the inner coroutine, seeing no unread byte, asks the upgrade or the accept
+- THEN the layer refuses it and the host receives no handshake
 
 ### Requirement: A layer's buffer lives as long as its stream
 

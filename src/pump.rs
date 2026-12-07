@@ -46,6 +46,9 @@ enum Pending<V: Vocab> {
     Read(Handle, ReadOutput<V>),
     Viewed(Viewed, ViewedOutput<V>),
     Peek(Handle),
+    /// A peek on buffers out of step, lent no byte: those held belong to
+    /// the run dropped before.
+    Withheld,
     /// A wait the pump answers with the unread bytes of a stream.
     Unread(Handle),
 }
@@ -63,6 +66,11 @@ pub struct Pump<'f, V: Vocab, F: Future + ?Sized, B: HostBuffers> {
     driver: Driver<'f, V, F>,
     buffers: B,
     pending: Pending<V>,
+    /// Started on buffers out of step: every stream request is refused.
+    refused: bool,
+    /// Resumed and not complete: dropped so, it leaves its buffers out of
+    /// step.
+    running: bool,
 }
 
 /// Where a resume left the coroutine: at a request yielded to the host, or
@@ -100,11 +108,27 @@ where
     ///
     /// Bytes the coroutine leaves unread stay in `buffers`: lend them
     /// (`&mut`) so they reach the next coroutine on the same streams.
+    ///
+    /// A pump dropped once resumed and before its coroutine completed marks
+    /// `buffers` out of step ([`HostBuffers::out_of_step`]). A pump started
+    /// on buffers out of step fails every stream request of its coroutine,
+    /// unseen by the host, with [`NetOutOfStep`](crate::net::NetOutOfStep)
+    /// as [`NetError::Failed`]'s source, and lends no byte to its peeks: a
+    /// reply of the run dropped before may still be on the stream. Its
+    /// other requests reach the host as usual.
+    ///
+    /// A pump nested in another's answer over the same buffers
+    /// ([`Answer::buffers`]) runs as usual: the live pump around it marked
+    /// nothing.
     pub fn new(future: Pin<&'f mut F>, buffers: B) -> Self {
+        let refused = buffers.out_of_step();
+
         Self {
             driver: Driver::new(future),
             buffers,
             pending: Pending::Nothing,
+            refused,
+            running: false,
         }
     }
 
@@ -120,7 +144,11 @@ where
             driver,
             buffers,
             pending,
+            refused,
+            running,
         } = self;
+
+        *running = true;
 
         loop {
             let state = match mem::replace(pending, Pending::Nothing) {
@@ -148,6 +176,10 @@ where
                     buffers.consume(handle);
                     state
                 }
+                Pending::Withheld => {
+                    let mut consumed = 0;
+                    driver.lend(ReadView::new(&[], false, &mut consumed))
+                }
                 Pending::Unread(handle) => {
                     let state = driver.wake(handle, buffers.view(handle));
                     buffers.consume(handle);
@@ -156,6 +188,21 @@ where
             };
 
             match state {
+                CoroutineState::Peeking(_) if *refused => *pending = Pending::Withheld,
+                CoroutineState::PeekingOr(handle, read) if *refused => {
+                    *pending = match V::refuse(&read(handle)) {
+                        Some(reply) => Pending::Output(reply),
+                        None => Pending::Withheld,
+                    };
+                }
+                CoroutineState::Yielded(request) if *refused => match V::refuse(&request) {
+                    Some(reply) => *pending = Pending::Output(reply),
+                    None => {
+                        *pending = Pending::Asked;
+                        let answer = Answer { buffers, pending };
+                        return PumpState::Yielded { request, answer };
+                    }
+                },
                 CoroutineState::Peeking(handle) => *pending = Pending::Peek(handle),
                 CoroutineState::PeekingOr(handle, read) => {
                     let view = buffers.view(handle);
@@ -188,6 +235,7 @@ where
                 }
                 CoroutineState::Complete(output) => {
                     *pending = Pending::Done;
+                    *running = false;
                     return PumpState::Complete(output);
                 }
             }
@@ -213,6 +261,23 @@ where
     /// The read buffers.
     pub fn buffers(&mut self) -> &mut B {
         &mut self.buffers
+    }
+}
+
+/// A pump dropped once resumed and before its coroutine completed (an
+/// async host's timeout or `select`, a blocking host returning early, a
+/// panic) marks its buffers out of step: a reply of the command it left may
+/// still be on the stream.
+impl<V, F, B> Drop for Pump<'_, V, F, B>
+where
+    V: Vocab,
+    F: Future + ?Sized,
+    B: HostBuffers,
+{
+    fn drop(&mut self) {
+        if self.running {
+            self.buffers.set_out_of_step(true);
+        }
     }
 }
 

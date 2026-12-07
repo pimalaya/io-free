@@ -97,6 +97,20 @@ A TLS upgrade SHALL ask the stream, the name the server's certificate must carry
 - WHEN each opens a TLS session
 - THEN each request carries its own ALPN protocols, and the host offers those of the session that asked
 
+### Requirement: A server accepts TLS with its own settings
+
+`NetTlsAccept` SHALL ask the server side of a TLS handshake on an open stream, naming the stream and the application protocols the coroutine accepts through ALPN, most preferred first, none skipping ALPN. The host SHALL handshake with its own server settings (certificate, key, client authentication), which the request SHALL NOT carry. The request SHALL fail as any network request, SHALL implement `Forward`, its protocols going down as asked, and SHALL stay out of the `Net` group and of `NetIo`, which every client vocabulary carries: a server's vocabulary SHALL list it as an entry of its own.
+
+#### Scenario: STARTTLS on a server
+- GIVEN an SMTP server coroutine reading STARTTLS and answering that it is ready
+- WHEN it accepts TLS with `Io::tls_accept`, accepting `smtp`
+- THEN the host receives the stream and `smtp`, and no certificate name
+
+#### Scenario: A server accept through a layer
+- GIVEN a layer forwarding every request of a server coroutine below
+- WHEN the coroutine accepts TLS
+- THEN the host below receives the accept with the protocols the coroutine asked
+
 ### Requirement: Datagrams keep their boundaries
 
 A datagram socket SHALL be bound with `NetBind` and SHALL send with `NetSendTo`, whose reply hands the emptied buffer back so that sending at packet rate allocates nothing. The host SHALL send a datagram whole or fail. A datagram received SHALL reach the coroutine whole and alone, in one wake carrying its peer: what the coroutine leaves unconsumed SHALL be dropped once the wake returns, so the next wake starts on the next datagram. A layer SHALL move a datagram up whole, or drop it and fail the inner wait with `NetError::BufferFull` when its buffer cannot hold it, never cut it.

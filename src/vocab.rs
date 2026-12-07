@@ -34,6 +34,17 @@ pub trait Request: 'static {
         let _ = (handle, view);
         panic!("a request with unread handles must implement wake")
     }
+
+    /// The reply refusing the request on a stream out of step, for a
+    /// request touching a stream; `None`, the default, for any other.
+    ///
+    /// A pump started on buffers out of step
+    /// ([`HostBuffers::out_of_step`](crate::buffer::HostBuffers::out_of_step))
+    /// answers it itself, unseen by the host: a reply of the run dropped
+    /// before may still be on the stream.
+    fn refuse<'a>() -> Option<Self::Output<'a>> {
+        None
+    }
 }
 
 /// An application's whole vocabulary: its sums of requests and of replies.
@@ -51,6 +62,13 @@ pub trait Vocab: Sized + 'static {
     /// default, it is empty whatever the request, and costs the pump
     /// nothing.
     fn unread_handles(ask: &Self::Yield) -> &[Handle];
+
+    /// The reply a pump out of step answers `r#yield` with, unseen by the
+    /// host ([`Request::refuse`] of the request it holds), `None` for a
+    /// request touching no stream.
+    ///
+    /// `vocab!` generates it.
+    fn refuse(ask: &Self::Yield) -> Option<Self::Output<'static>>;
 }
 
 /// The host answers `Q` itself: it travels in the vocabulary's sums.
@@ -144,6 +162,10 @@ macro_rules! vocab {
             fn unread_handles(ask: &$y) -> &[$crate::net::Handle] {
                 ask.unread_handles()
             }
+
+            fn refuse(ask: &$y) -> ::core::option::Option<$r<'static>> {
+                ask.refuse()
+            }
         }
 
         impl $y {
@@ -162,6 +184,24 @@ macro_rules! vocab {
                     $(
                         $(#[$gm])*
                         $y::$gv(ref ask) => ask.unread_handles(),
+                    )*
+                }
+            }
+
+            /// The reply refusing this request on a stream out of step, its
+            /// `Request::refuse`, `None` for a request touching no stream.
+            #[allow(unused_variables)]
+            pub fn refuse(&self) -> ::core::option::Option<$r<'static>> {
+                match *self {
+                    $(
+                        $(#[$ym])*
+                        $y::$yv(_) => {
+                            <$yq as $crate::vocab::Request>::refuse().map($r::$yv)
+                        }
+                    )*
+                    $(
+                        $(#[$gm])*
+                        $y::$gv(ref ask) => ask.refuse().map($r::$gv),
                     )*
                 }
             }

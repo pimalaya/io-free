@@ -13,7 +13,10 @@ use crate::{
         FsPathCanonicalize, FsPathMeta, FsPathRename,
     },
     io::Io,
-    net::{Handle, NetClose, NetConnect, NetError, NetRead, NetTlsUpgrade, NetWrite, ReadView},
+    net::{
+        Handle, NetClose, NetConnect, NetError, NetRead, NetTlsAccept, NetTlsUpgrade, NetWrite,
+        ReadView,
+    },
     process::ProcessExec,
     pump::{self, Answer},
     random::RandomBytes,
@@ -157,6 +160,22 @@ impl Forward for NetTlsUpgrade {
     {
         let (handle, host, alpn) = ask;
         let reply = io.tls_upgrade(handle, host, alpn).await;
+        answer.reply(W::reply(reply));
+    }
+}
+
+/// Accepts below through [`Io::tls_accept`], refused while bytes wait
+/// unread there, as a forwarded upgrade. The ALPN protocols go down as
+/// asked.
+impl Forward for NetTlsAccept {
+    async fn forward<V, W, B>(io: Io<V>, ask: Self::Params, answer: Answer<'_, W, B>)
+    where
+        V: Yields<Self>,
+        W: Yields<Self>,
+        B: HostBuffers,
+    {
+        let (handle, alpn) = ask;
+        let reply = io.tls_accept(handle, alpn).await;
         answer.reply(W::reply(reply));
     }
 }

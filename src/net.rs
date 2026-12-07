@@ -79,12 +79,13 @@ impl From<ReadBufferFull> for NetError {
     }
 }
 
-/// A TLS upgrade asked while the stream still held unread bytes.
+/// A TLS upgrade or accept asked while the stream still held unread bytes.
 ///
-/// They came before the upgrade, in plaintext: read after it, they would
+/// They came before the handshake, in plaintext: read after it, they would
 /// pass for bytes sent over TLS (the CVE-2011-0411 class).
-/// [`Io::tls_upgrade`](crate::io::Io::tls_upgrade) refuses with it as
-/// [`NetError::Failed`]'s source, before the host sees the upgrade.
+/// [`Io::tls_upgrade`](crate::io::Io::tls_upgrade) and
+/// [`Io::tls_accept`](crate::io::Io::tls_accept) refuse with it as
+/// [`NetError::Failed`]'s source, before the host sees the request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TlsUpgradeUnread(
     /// How many bytes were unread.
@@ -98,6 +99,25 @@ impl fmt::Display for TlsUpgradeUnread {
 }
 
 impl Error for TlsUpgradeUnread {}
+
+/// A stream request refused because a run before was dropped mid-command:
+/// the stream is out of step, a reply of that run maybe still on it.
+///
+/// A pump started on buffers out of step
+/// ([`HostBuffers::out_of_step`](crate::buffer::HostBuffers::out_of_step))
+/// fails every stream request with it as [`NetError::Failed`]'s source,
+/// before the host sees it: a lost connection, which the host recovers
+/// from with a new stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NetOutOfStep;
+
+impl fmt::Display for NetOutOfStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Stream out of step after a run dropped mid-command")
+    }
+}
+
+impl Error for NetOutOfStep {}
 
 /// A network request, whose reply may be a [`NetError`].
 pub trait NetFallible: Request {
@@ -166,6 +186,10 @@ pub enum NetRead {}
 impl Request for NetRead {
     type Params = (Handle, Option<Duration>);
     type Output<'a> = Result<ReadView<'a>, NetError>;
+
+    fn refuse<'a>() -> Option<Self::Output<'a>> {
+        out_of_step()
+    }
 }
 
 /// Writes bytes, a chunk of at most [`WRITE_CHUNK`](crate::io::WRITE_CHUNK).
@@ -174,6 +198,10 @@ pub enum NetWrite {}
 impl Request for NetWrite {
     type Params = (Handle, Vec<u8>);
     type Output<'a> = Result<(), NetError>;
+
+    fn refuse<'a>() -> Option<Self::Output<'a>> {
+        out_of_step()
+    }
 }
 
 /// Where a stream connects.
@@ -232,6 +260,10 @@ pub enum NetConnect {}
 impl Request for NetConnect {
     type Params = NetConnectTo;
     type Output<'a> = Result<Handle, NetError>;
+
+    fn refuse<'a>() -> Option<Self::Output<'a>> {
+        out_of_step()
+    }
 }
 
 /// Upgrades an open stream to TLS.
@@ -246,6 +278,30 @@ pub enum NetTlsUpgrade {}
 impl Request for NetTlsUpgrade {
     type Params = (Handle, String, Vec<String>);
     type Output<'a> = Result<(), NetError>;
+
+    fn refuse<'a>() -> Option<Self::Output<'a>> {
+        out_of_step()
+    }
+}
+
+/// Accepts TLS on an open stream, as the server of the handshake.
+///
+/// Asks the stream and the application protocols the server accepts
+/// through ALPN (RFC 7301), most preferred first, none skipping it. The
+/// host handshakes with its own server settings (certificate, key, client
+/// authentication), which the request names none of.
+///
+/// Not in the [`Net`] group nor [`NetIo`]: a client never accepts TLS. A
+/// server's vocabulary lists it as an entry of its own.
+pub enum NetTlsAccept {}
+
+impl Request for NetTlsAccept {
+    type Params = (Handle, Vec<String>);
+    type Output<'a> = Result<(), NetError>;
+
+    fn refuse<'a>() -> Option<Self::Output<'a>> {
+        out_of_step()
+    }
 }
 
 /// Closes a stream; its unread bytes go with it.
@@ -254,6 +310,10 @@ pub enum NetClose {}
 impl Request for NetClose {
     type Params = Handle;
     type Output<'a> = Result<(), NetError>;
+
+    fn refuse<'a>() -> Option<Self::Output<'a>> {
+        out_of_step()
+    }
 }
 
 /// Every network request: what a host moving bytes answers.
@@ -311,4 +371,17 @@ macro_rules! net_fallible {
     };
 }
 
-net_fallible!(NetRead, NetWrite, NetConnect, NetTlsUpgrade, NetClose);
+net_fallible!(
+    NetRead,
+    NetWrite,
+    NetConnect,
+    NetTlsUpgrade,
+    NetTlsAccept,
+    NetClose,
+);
+
+/// The reply refusing a stream request on buffers out of step
+/// ([`Request::refuse`]).
+pub(crate) fn out_of_step<T>() -> Option<Result<T, NetError>> {
+    Some(Err(NetError::failed(NetOutOfStep)))
+}
