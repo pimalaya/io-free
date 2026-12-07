@@ -97,3 +97,15 @@ Accepted as recommended, all at once ("Oui à tout"):
 8. Live tests through CI only (the crates' existing live jobs, Himalaya's `live` job by `workflow_dispatch`), on the Fastmail, Google and Microsoft test accounts, each night.
 
 The first night aims at Himalaya's own dependencies, one crate finished (green, reviewed, committed, pushed) before the next: wave 0, io-http, io-managesieve, io-oauth, then io-jmap; a stop criterion ends the night on a clean point, reported in the morning.
+
+## Owner rulings, 2026-12-07 (io-smtp review)
+
+Taken while reviewing io-smtp; the io-smtp side is io-smtp cairn/changes/the-owner-review, io-smtp being the reference each other crate follows.
+
+1. Tests: src/ holds only unit tests of private items; a test going through the public API lives in tests/. Each crate's scripted host (src/coroutine/script.rs in io-imap, io-managesieve, io-proxy, io-maildir, io-mbox, io-vdir and io-smtp; src/script.rs in io-http, io-jmap, io-oauth, io-gmail, io-gcal, io-gpeople, io-gtasks, io-msgraph) moves to tests/scripted/ with the tests it drives. Amends family-alignment ruling 13 on the location; the shape it ruled stays.
+2. Naming: Std, Tokio and Smol name the runtime of an implementation and qualify its target (`SmtpClientStd`); Async names the calling convention of a trait (`SmtpClientAsync`); a name carries Std only on what needs the blocking std runtime. The connect options hold pimalaya-stream's `Tls` and `Proxy`, which a future async client takes too, so in one round: `ImapClientStdConnectOptions`, `JmapClientStdConnectOptions`, `ManagesieveClientStdConnectOptions`, `SmtpClientStdConnectOptions` to `*ClientConnectOptions`; `DiscoveryClientStdOptions`, `GcalClientStdOptions`, `GmailClientStdOptions`, `GpeopleClientStdOptions`, `GtasksClientStdOptions`, `MsgraphClientStdOptions`, `WebdavClientStdOptions` to `*ClientOptions`. No tokio or smol client now; the client modules leave room for one (client/tokio.rs beside client/std.rs), the prerequisite being an async host in pimalaya-stream.
+3. client.rs split by concern where it mixes them (io-smtp, io-imap, io-managesieve, io-http): the trait macro stays in client.rs, the error in client/error.rs, the std client in client/std.rs, the runtime-free connect preparation in client/connect.rs. No re-export.
+4. The session companions keep their names (`*SessionOpenError`, `*SessionOpenOptions`, `*SessionOpenData`): open is the whole, connect and start its two halves.
+5. A hand-rolled byte search gives way to the `memchr` crate (`default-features = false`): io-smtp and io-http src/scan.rs.
+6. Item order is GUIDELINES crate-010 (consts, then the file's own error, each type followed by its inherent then trait impls, tests last); with crate-004's import order and inline-001's module headers, it gets a guard script shared by the family, applied crate by crate as each is touched.
+7. io-smtp's server session moves onto io-free, lifting this change's exclusion for it (out of scope line); the io-imap and io-webdav servers stay out.
