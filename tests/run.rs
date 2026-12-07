@@ -1,3 +1,5 @@
+//! # Dropped runs
+//!
 //! A run dropped mid-command: the pump marks its buffers out of step until
 //! its coroutine completes, and a pump started on buffers so marked refuses
 //! every stream request, as a lost connection, until the host recovers.

@@ -1,3 +1,5 @@
+//! # Soundness
+//!
 //! The core under Miri: misuse from safe code must end in a panic, never
 //! in undefined behaviour, and coroutines driven directly or through a
 //! layer, with reads split in pieces, must be free of it.
@@ -20,7 +22,7 @@ use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
     driver::{CoroutineState, Driver},
     io::Io,
-    net::*,
+    net::{connect::*, *},
     pump::{Pump, PumpState},
     vocab,
     vocab::Yields,
@@ -740,13 +742,13 @@ fn a_peek_or_read_takes_a_view_or_a_read() {
 vocab! {
     Push, PushYield, PushOutput {
         Read(NetRead),
-        Wait(io_free::datagram::NetWait),
+        Wait(io_free::net::wait::NetWait),
     }
 }
 
 /// A wait on handle 0, seeing the bytes of the wake.
 fn wait_on_zero() -> impl Future<Output = Result<Vec<u8>, NetError>> {
-    use io_free::datagram::{NetWaitFor, NetWoken};
+    use io_free::net::wait::{NetWaitFor, NetWoken};
 
     Io::<Push>::new().wait(NetWaitFor::one(Handle(0), None), |wake| match wake.woken {
         NetWoken::Bytes { view, .. } | NetWoken::Datagram { view, .. } => view.data().to_vec(),
@@ -821,7 +823,7 @@ fn unread_bytes_never_read() {
 /// request's own `wake`.
 #[test]
 fn a_wait_asked_through_ask_takes_unread_bytes() {
-    use io_free::datagram::{NetWait, NetWaitFor, NetWoken};
+    use io_free::net::wait::{NetWait, NetWaitFor, NetWoken};
 
     let mut buffer = ReadBuffer::new(4, 4);
     stream(&mut buffer, b"ab");
@@ -882,7 +884,7 @@ fn a_request_with_unread_handles_and_no_wake() {
 /// layer forwarding waits.
 #[test]
 fn waits_answered_from_unread_bytes_and_by_the_host() {
-    use io_free::datagram::{NetWait, NetWaitFor, NetWoken};
+    use io_free::net::wait::{NetWait, NetWaitFor, NetWoken};
 
     async fn take_two() -> Vec<Vec<u8>> {
         let mut seen = Vec::new();

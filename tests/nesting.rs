@@ -1,3 +1,5 @@
+//! # Nesting
+//!
 //! Layers composed: pumps in pumps several levels deep, against a peer
 //! that sends each reply once and then waits, as a socket does.
 
@@ -11,11 +13,21 @@ use io_free::{
     buffer::{HostBuffers, ReadBuffer},
     forward::Relay,
     io::Io,
-    net::*,
+    net::{tls::*, *},
     pump::{Pump, PumpState},
     vocab,
     vocab::Vocab,
 };
+
+/// The certificate name every upgrade asks, which the peer checks arrives
+/// through the layers as asked.
+const TARGET: &str = "smtp.example.org";
+
+/// The ALPN protocol every upgrade offers, checked the same way.
+const ALPN: &str = "smtp";
+
+const IO: Io<Lay> = Io::new();
+const H: Handle = Handle(0);
 
 vocab! {
     Lay, LayYield, LayOutput {
@@ -31,9 +43,6 @@ vocab! {
         Write(NetWrite),
     }
 }
-
-const IO: Io<Lay> = Io::new();
-const H: Handle = Handle(0);
 
 /// A layer passing every request of `inner`, a coroutine over `W` pinned by
 /// the caller, down to `V`, over `buffer`: written once for any vocabulary.
@@ -196,13 +205,6 @@ fn three_layers_deep_lose_nothing_whatever_the_chunking() {
         assert_eq!(lines, expected, "chunk {chunk}");
     }
 }
-
-/// The certificate name every upgrade asks, which the peer checks arrives
-/// through the layers as asked.
-const TARGET: &str = "smtp.example.org";
-
-/// The ALPN protocol every upgrade offers, checked the same way.
-const ALPN: &str = "smtp";
 
 /// Reads a line, then upgrades the stream, then reads what comes over
 /// TLS.

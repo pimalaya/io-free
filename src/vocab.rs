@@ -27,9 +27,8 @@ pub trait Request: 'static {
     /// The reply to a request the pump answers from the unread bytes of
     /// `handle`, one of its [`Self::unread_handles`].
     ///
-    /// Called only for a handle `unread_handles` gave, so a request keeping
-    /// its default of none is never woken: the default panics, for a
-    /// request overriding `unread_handles` alone.
+    /// The default panics: only a request overriding `unread_handles` is
+    /// ever woken, and it must override this too.
     fn wake<'a>(handle: Handle, view: ReadView<'a>) -> Self::Output<'a> {
         let _ = (handle, view);
         panic!("a request with unread handles must implement wake")
@@ -38,10 +37,8 @@ pub trait Request: 'static {
     /// The reply refusing the request on a stream out of step, for a
     /// request touching a stream; `None`, the default, for any other.
     ///
-    /// A pump started on buffers out of step
-    /// ([`HostBuffers::out_of_step`](crate::buffer::HostBuffers::out_of_step))
-    /// answers it itself, unseen by the host: a reply of the run dropped
-    /// before may still be on the stream.
+    /// A pump on buffers out of step answers it itself, unseen by the host:
+    /// a reply of the run dropped before may still be on the stream.
     fn refuse<'a>() -> Option<Self::Output<'a>> {
         None
     }
@@ -58,14 +55,12 @@ pub trait Vocab: Sized + 'static {
     /// The handles a pump looks at before handing `r#yield` to the host
     /// ([`Request::unread_handles`] of the request it holds).
     ///
-    /// `vocab!` generates it: for a vocabulary whose requests all keep the
-    /// default, it is empty whatever the request, and costs the pump
-    /// nothing.
+    /// `vocab!` generates it, at no cost for a vocabulary whose requests all
+    /// keep the default.
     fn unread_handles(ask: &Self::Yield) -> &[Handle];
 
     /// The reply a pump out of step answers `r#yield` with, unseen by the
-    /// host ([`Request::refuse`] of the request it holds), `None` for a
-    /// request touching no stream.
+    /// host ([`Request::refuse`] of the request it holds).
     ///
     /// `vocab!` generates it.
     fn refuse(ask: &Self::Yield) -> Option<Self::Output<'static>>;
@@ -89,25 +84,14 @@ pub trait Yields<Q: Request>: Vocab {
 
 /// Generates an application's vocabulary and its yield and output sums.
 ///
-/// Each entry is a request kind the host answers in its match, or
-/// `Name(group path)` embedding a group's sum in one variant, `path` being the
-/// group's macro ([`net_group!`](crate::net_group),
-/// [`datagram_group!`](crate::datagram_group),
-/// [`fs_group!`](crate::fs_group)), which names the group's sums (`@yield`,
-/// `@output`) and embeds its requests (`@embed`).
+/// An entry, `#[cfg]` allowed, is a request or `Name(group path)`, a group in
+/// one variant ([`net_group!`], [`fs_group!`], [`datagram_group!`]). Without
+/// groups, the sum gets a `forward` method and the vocabulary [`Relay`].
 ///
-/// It implements [`Yields`] for each request, `take` included, so that a
-/// layer picks out the requests it answers itself, through a group's
-/// variant too.
-///
-/// A layer running others over this vocabulary in its own
-/// [`Pump`](crate::pump::Pump) answers the requests it handles (such as reads
-/// and writes, ciphered below) and passes the others down with the request
-/// sum's `forward` method, generated when no entry is a group, along with
-/// [`Relay`](crate::forward::Relay) for a layer generic over the vocabulary.
-///
-/// Entries take attributes, `#[cfg]` included; with every entry gated out, the
-/// vocabulary is empty, and so is the host's match.
+/// [`net_group!`]: crate::net_group
+/// [`fs_group!`]: crate::fs_group
+/// [`datagram_group!`]: crate::datagram_group
+/// [`Relay`]: crate::forward::Relay
 ///
 /// ```rust,ignore
 /// vocab! {
@@ -170,8 +154,7 @@ macro_rules! vocab {
 
         impl $y {
             /// The handles whose unread bytes answer this request at once,
-            /// its `Request::unread_handles`, looked at by the pump before
-            /// handing it to the host.
+            /// its `Request::unread_handles`.
             #[allow(unused_variables)]
             pub fn unread_handles(&self) -> &[$crate::net::Handle] {
                 match *self {
@@ -297,11 +280,9 @@ macro_rules! vocab {
             impl $y {
                 /// Asks this request one level down, the reply to `answer`.
                 ///
-                /// For the requests a layer leaves alone. Callable when they
-                /// all implement [`Forward`](crate::forward::Forward) and both
-                /// `V` and `W`, the vocabulary of `answer`, yield them all: a
-                /// group's sum forwards from any vocabulary embedding it.
-                /// Errors from below go up as they are.
+                /// Callable when every entry is a
+                /// [`Forward`](crate::forward::Forward) both `V` and `W`
+                /// (the vocabulary of `answer`) yield. Errors go up as is.
                 pub async fn forward<V, W, B>(
                     self,
                     io: $crate::io::Io<V>,

@@ -6,16 +6,21 @@ use core::{future::Future, net::SocketAddr, time::Duration};
 
 use crate::{
     buffer::{HostBuffers, ReadBufferFull},
-    datagram::{NetBind, NetSendTo, NetWait, NetWake, NetWoken},
     fs::{
-        FsDirCreate, FsDirRead, FsDirRemove, FsDirSync, FsFileCopy, FsFileRead, FsFileReadRange,
-        FsFileRemove, FsFileSync, FsFileTruncate, FsFileWrite, FsFileWriteRange,
-        FsPathCanonicalize, FsPathMeta, FsPathRename,
+        dir::{FsDirCreate, FsDirRead, FsDirRemove, FsDirSync},
+        file::{
+            FsFileCopy, FsFileRead, FsFileReadRange, FsFileRemove, FsFileSync, FsFileTruncate,
+            FsFileWrite, FsFileWriteRange,
+        },
+        path::{FsPathCanonicalize, FsPathMeta, FsPathRename},
     },
     io::Io,
     net::{
-        Handle, NetClose, NetConnect, NetError, NetRead, NetTlsAccept, NetTlsUpgrade, NetWrite,
-        ReadView,
+        Handle, NetClose, NetError, NetRead, NetWrite, ReadView,
+        connect::NetConnect,
+        datagram::{NetBind, NetSendTo},
+        tls::{NetTlsAccept, NetTlsUpgrade},
+        wait::{NetWait, NetWake, NetWoken},
     },
     process::ProcessExec,
     pump::{self, Answer},
@@ -59,17 +64,12 @@ where
     answer.reply(W::reply(reply));
 }
 
-/// Moves the bytes below into the layer's own buffer.
+/// Moves the bytes below into the layer's own buffer, those already unread
+/// first, without a read.
 ///
-/// The bytes already unread below come first, without a read: a peer
-/// having sent them is never waited on. As many as the layer's buffer
-/// takes, growing it up to its limit; the rest waits below for the next
-/// read. With the layer's buffer full, the inner read gets
-/// [`NetError::BufferFull`].
-///
-/// The bytes moved up leave the buffer below for good: the layer's buffer
-/// must live as long as the stream, lent to its pump, or the bytes its
-/// coroutine left unread die with it.
+/// As many as the layer's buffer grows to hold, the rest waiting below; full,
+/// the inner read gets [`NetError::BufferFull`]. The bytes leave the buffer
+/// below for good, so the layer's lives as long as the stream.
 impl Forward for NetRead {
     async fn forward<V, W, B>(io: Io<V>, ask: Self::Params, mut answer: Answer<'_, W, B>)
     where
@@ -109,10 +109,9 @@ impl Forward for NetRead {
 
 /// Copies what `view` holds into `answer`'s buffer, as far as it grows.
 ///
-/// An empty view records the end of the stream. Fails only when not a
-/// byte fits. An empty spare slice, which [`HostBuffers::spare`] never
-/// gives, counts as a full buffer, so a buffer breaking that contract
-/// cannot make the loop record an end of the stream forever.
+/// An empty view records the end of the stream; fails only when not a byte
+/// fits. An empty spare slice counts as full, so a buffer breaking the
+/// contract of [`HostBuffers::spare`] cannot loop on ends of stream.
 fn copy<W: Vocab, B: HostBuffers>(
     view: &mut ReadView<'_>,
     handle: Handle,
@@ -148,9 +147,10 @@ fn copy<W: Vocab, B: HostBuffers>(
     Ok(())
 }
 
-/// Upgrades below through [`Io::tls_upgrade`], refused while bytes wait
-/// unread there: the coroutine asking it sees the layer's buffer only. The
-/// certificate name and the ALPN protocols go down as asked.
+/// Upgrades below through [`Io::tls_upgrade`], as asked.
+///
+/// Refused while bytes wait unread below, which the coroutine asking it
+/// never saw: it sees the layer's buffer only.
 impl Forward for NetTlsUpgrade {
     async fn forward<V, W, B>(io: Io<V>, ask: Self::Params, answer: Answer<'_, W, B>)
     where
@@ -164,9 +164,8 @@ impl Forward for NetTlsUpgrade {
     }
 }
 
-/// Accepts below through [`Io::tls_accept`], refused while bytes wait
-/// unread there, as a forwarded upgrade. The ALPN protocols go down as
-/// asked.
+/// Accepts below through [`Io::tls_accept`], as asked, refused as a
+/// forwarded upgrade.
 impl Forward for NetTlsAccept {
     async fn forward<V, W, B>(io: Io<V>, ask: Self::Params, answer: Answer<'_, W, B>)
     where
@@ -242,14 +241,11 @@ forward_owned!(
     FsPathCanonicalize,
 );
 
-/// Waits below. A stream's bytes are moved into the layer's buffer as for a
-/// forwarded read, as many as it takes, the rest waiting below; a datagram
-/// is moved whole, or dropped and the inner wait failed with
-/// [`NetError::BufferFull`] when the layer's buffer cannot hold it. A
-/// deadline or a notification goes up as is.
+/// Waits below, bytes unread there ending it at once, unseen by the host.
 ///
-/// Bytes already unread below end the wait there, unseen by the host, as
-/// they would for the coroutine below.
+/// A stream's bytes move up as for a read. A datagram moves whole, or is
+/// dropped and the inner wait failed with [`NetError::BufferFull`]. A
+/// deadline or a notification goes up as is.
 impl Forward for NetWait {
     async fn forward<V, W, B>(io: Io<V>, ask: Self::Params, mut answer: Answer<'_, W, B>)
     where

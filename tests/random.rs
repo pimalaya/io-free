@@ -1,3 +1,5 @@
+//! # Random bytes
+//!
 //! The random request: the bytes the host draws reach the coroutine, a
 //! host unable to draw them says so, a reply of another length fails, and
 //! the request forwards through a layer.

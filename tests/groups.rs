@@ -1,3 +1,5 @@
+//! # Groups through layers
+//!
 //! Layers over vocabularies embedding a group: the group's own `forward`
 //! passes its requests down from any vocabulary embedding it.
 
@@ -10,7 +12,7 @@ use std::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::*,
+    net::{connect::*, *},
     pump::{Pump, PumpState},
     time::*,
     vocab,

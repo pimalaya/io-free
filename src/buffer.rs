@@ -103,10 +103,9 @@ pub struct ReadBuffer {
 impl ReadBuffer {
     /// Creates a buffer of `capacity` bytes, growing up to `limit` bytes.
     ///
-    /// It doubles when unread bytes fill it, its capacity never growing past
-    /// `limit` bytes; once at `limit`, [`HostBuffers::spare`] fails. It
-    /// shrinks back to `capacity` once consuming leaves no more unread bytes
-    /// than half of `capacity`, or once the stream is removed.
+    /// It doubles when unread bytes fill it, never past `limit`, where
+    /// [`HostBuffers::spare`] fails. It shrinks back to `capacity` once its
+    /// unread bytes fit in half of it, or once the stream is removed.
     pub fn new(capacity: usize, limit: usize) -> Self {
         let limit = limit.max(1);
         let capacity = capacity.clamp(1, limit);
@@ -131,10 +130,9 @@ impl ReadBuffer {
     /// Gives back the memory grown past the initial capacity once the
     /// unread bytes fit in half of it, moving them to the front.
     ///
-    /// The half is the hysteresis: a coroutine holding about the capacity
-    /// unread, consuming in small steps, would otherwise shrink the buffer
-    /// at each step and grow it again at the next read. With it, each
-    /// shrink is paid by at least half the capacity consumed.
+    /// The half is a hysteresis: without it, a coroutine hovering about the
+    /// capacity would shrink the buffer at each consume and grow it again at
+    /// each read.
     fn shrink(&mut self) {
         let unread = self.end - self.start;
 
@@ -273,12 +271,11 @@ impl HostBuffers for ReadBuffers {
     }
 }
 
-/// No read buffer, for a pump whose vocabulary has no read request.
+/// No read buffer, allocating nothing, for a pump whose vocabulary has no
+/// read request.
 ///
-/// It allocates nothing. A view is empty, its stream not ended, and
-/// [`HostBuffers::spare`] fails with a limit of zero, so a read asked over
-/// it by mistake fails as a full buffer. An end of stream a host records
-/// without asking for space is kept, so that such a read ends instead of
+/// A read asked over it by mistake fails as a full buffer of zero bytes. An
+/// end of stream a host records is kept, so such a read ends instead of
 /// being asked again for ever.
 #[derive(Debug, Default)]
 pub struct ReadBufferNone {

@@ -1,3 +1,5 @@
+//! # TLS sessions
+//!
 //! What reaches the host of a TLS session: through a proxy layer, the
 //! certificate name and the application protocols the session asked; on a
 //! server, the protocols it accepts, never over plaintext left unread.
@@ -11,11 +13,13 @@ use std::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::*,
+    net::{connect::*, tls::*, *},
     pump::{Pump, PumpState},
     vocab,
     vocab::Yields,
 };
+
+const H: Handle = Handle(0);
 
 vocab! {
     Session, SessionYield, SessionOutput {
@@ -144,8 +148,6 @@ vocab! {
         TlsAccept(NetTlsAccept),
     }
 }
-
-const H: Handle = Handle(0);
 
 /// An SMTP server answering STARTTLS: it reads the command, says it is
 /// ready, then accepts TLS, accepting `smtp` through ALPN.

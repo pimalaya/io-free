@@ -18,10 +18,6 @@ type ReadOutput<V> = for<'b> fn(ReadView<'b>) -> <V as Vocab>::Output<'b>;
 /// output sum.
 pub(crate) type ViewedOutput<V> = for<'b> fn(Viewed, ReadView<'b>) -> <V as Vocab>::Output<'b>;
 
-fn read_output<'b, V: Yields<NetRead>>(view: ReadView<'b>) -> V::Output<'b> {
-    V::reply(Ok(view))
-}
-
 /// What a host recorded with the bytes it read for a request answered
 /// from a buffer's view at the next resume (a wait's).
 #[derive(Clone, Copy, Debug)]
@@ -53,26 +49,6 @@ enum Pending<V: Vocab> {
     Unread(Handle),
 }
 
-/// A [`Driver`] plus the host's read buffers and the reply in waiting.
-///
-/// [`Pump::resume`] runs the coroutine to its next request, yielded with the
-/// [`Answer`] that answers it, or to its output once complete. A request
-/// owns its data: the host may keep it, and answer it later through
-/// [`Pump::answer`].
-///
-/// The future may be unsized (`dyn Future`), so a pump runs coroutines of
-/// several types behind one pointer type.
-pub struct Pump<'f, V: Vocab, F: Future + ?Sized, B: HostBuffers> {
-    driver: Driver<'f, V, F>,
-    buffers: B,
-    pending: Pending<V>,
-    /// Started on buffers out of step: every stream request is refused.
-    refused: bool,
-    /// Resumed and not complete: dropped so, it leaves its buffers out of
-    /// step.
-    running: bool,
-}
-
 /// Where a resume left the coroutine: at a request yielded to the host, or
 /// complete with its output.
 ///
@@ -80,7 +56,7 @@ pub struct Pump<'f, V: Vocab, F: Future + ?Sized, B: HostBuffers> {
 /// let output = loop {
 ///     match pump.resume() {
 ///         PumpState::Yielded { request, answer } => match request {
-///             AppYield::Exec(command) => answer.reply(AppOutput::Exec(run(command))),
+///             AppYield::Exec(cmd) => answer.reply(AppOutput::Exec(run(cmd))),
 ///         },
 ///         PumpState::Complete(output) => break output,
 ///     }
@@ -98,28 +74,34 @@ pub enum PumpState<'p, V: Vocab, B, T> {
     Complete(T),
 }
 
+/// A [`Driver`] plus the host's read buffers and the reply in waiting.
+///
+/// A request owns its data: the host may keep it, and answer it later
+/// through [`Pump::answer`]. The future may be unsized (`dyn Future`), so a
+/// pump runs coroutines of several types behind one pointer type.
+pub struct Pump<'f, V: Vocab, F: Future + ?Sized, B: HostBuffers> {
+    driver: Driver<'f, V, F>,
+    buffers: B,
+    pending: Pending<V>,
+    /// Started on buffers out of step: every stream request is refused.
+    refused: bool,
+    /// Resumed and not complete: dropped so, it leaves its buffers out of
+    /// step.
+    running: bool,
+}
+
 impl<'f, V, F, B> Pump<'f, V, F, B>
 where
     V: Vocab,
     F: Future + ?Sized,
     B: HostBuffers,
 {
-    /// Wraps a pinned future and the buffers its reads go to.
+    /// Wraps a pinned future and the buffers its reads go to, lent (`&mut`)
+    /// so unread bytes reach the next coroutine on the same streams.
     ///
-    /// Bytes the coroutine leaves unread stay in `buffers`: lend them
-    /// (`&mut`) so they reach the next coroutine on the same streams.
-    ///
-    /// A pump dropped once resumed and before its coroutine completed marks
-    /// `buffers` out of step ([`HostBuffers::out_of_step`]). A pump started
-    /// on buffers out of step fails every stream request of its coroutine,
-    /// unseen by the host, with [`NetOutOfStep`](crate::net::NetOutOfStep)
-    /// as [`NetError::Failed`]'s source, and lends no byte to its peeks: a
-    /// reply of the run dropped before may still be on the stream. Its
-    /// other requests reach the host as usual.
-    ///
-    /// A pump nested in another's answer over the same buffers
-    /// ([`Answer::buffers`]) runs as usual: the live pump around it marked
-    /// nothing.
+    /// On buffers out of step ([`HostBuffers::out_of_step`]), it fails every
+    /// stream request with [`NetError::Failed`] unseen by the host, and lends
+    /// no byte to peeks. Nested in a live pump's answer, it runs as usual.
     pub fn new(future: Pin<&'f mut F>, buffers: B) -> Self {
         let refused = buffers.out_of_step();
 
@@ -135,10 +117,8 @@ where
     /// Hands the last answer over and runs to the next request, yielded
     /// with its [`Answer`], or to the coroutine's output.
     ///
-    /// Peeks never reach the host: the pump lends its own buffer and
-    /// resumes. A peek falling back on a read reaches it as that read, only
-    /// when nothing is unread and the stream did not end. A wait reaches it
-    /// only when none of its handles holds unread bytes.
+    /// Peeks never reach the host, a peek-or-read only as its read when
+    /// nothing is unread, a wait only when none of its handles holds bytes.
     pub fn resume(&mut self) -> PumpState<'_, V, B, F::Output> {
         let Self {
             driver,
@@ -242,9 +222,8 @@ where
         }
     }
 
-    /// The answer of the request the last resume returned, while it is
-    /// unanswered: a host keeping the request answers it later, after
-    /// resuming other pumps.
+    /// The answer of the last request while it is unanswered, for a host
+    /// answering it after resuming other pumps.
     ///
     /// `None` before the first request, once answered and once completed,
     /// so a request still gets one answer at most.
@@ -264,10 +243,8 @@ where
     }
 }
 
-/// A pump dropped once resumed and before its coroutine completed (an
-/// async host's timeout or `select`, a blocking host returning early, a
-/// panic) marks its buffers out of step: a reply of the command it left may
-/// still be on the stream.
+/// A pump dropped mid-run (a timeout, an early return, a panic) marks its
+/// buffers out of step: a reply of its command may still be on the stream.
 impl<V, F, B> Drop for Pump<'_, V, F, B>
 where
     V: Vocab,
@@ -295,11 +272,9 @@ pub(crate) fn drain<B: HostBuffers>(buffers: &mut B, handle: Handle) {
 
 /// The means to answer the request [`Pump::resume`] returned with it, once.
 ///
-/// Read into [`Self::spare`] then call [`Self::filled`] (or
-/// [`Self::received`], [`Self::streamed`] for a wait), or [`Self::reply`],
-/// or [`Self::fail`] a network request. Each consumes the answer, so a
-/// request gets one answer at most. Dropped unanswered, it comes back from
-/// [`Pump::answer`] until answered; resuming before makes the pump panic.
+/// Read into [`Self::spare`] then [`Self::filled`] ([`Self::received`] or
+/// [`Self::streamed`] for a wait), or [`Self::reply`], or [`Self::fail`].
+/// Dropped unanswered, it comes back from [`Pump::answer`].
 #[must_use = "an unanswered request makes the next resume panic"]
 pub struct Answer<'p, V: Vocab, B> {
     buffers: &'p mut B,
@@ -357,4 +332,9 @@ impl<V: Vocab, B: HostBuffers> Answer<'_, V, B> {
     pub fn buffers(&mut self) -> &mut B {
         self.buffers
     }
+}
+
+/// Puts a read's view in the vocabulary's output sum.
+fn read_output<'b, V: Yields<NetRead>>(view: ReadView<'b>) -> V::Output<'b> {
+    V::reply(Ok(view))
 }

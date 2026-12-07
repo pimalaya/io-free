@@ -4,10 +4,13 @@
 
 use core::{error::Error, fmt, time::Duration};
 
-use crate::vocab::{Request, Yields};
+use crate::{
+    driver::Yielding,
+    io::{AsIs, Io},
+    vocab::{Request, Vocab, Yields},
+};
 
-/// The host interrupted a sleep (a cancellation, a shutdown): the coroutine
-/// stops at once.
+/// The host interrupted a sleep: the coroutine stops at once.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimeInterrupted;
 
@@ -41,3 +44,25 @@ impl Request for TimeSleep {
 pub trait TimeIo: Yields<TimeNow> + Yields<TimeSleep> {}
 
 impl<V> TimeIo for V where V: Yields<TimeNow> + Yields<TimeSleep> {}
+
+/// The time requests asked through [`Io`].
+impl<V: Vocab> Io<V> {
+    /// Reads the host's monotonic clock.
+    pub fn now(self) -> Yielding<V, TimeNow, AsIs<Duration>>
+    where
+        V: Yields<TimeNow>,
+    {
+        Yielding::new((), |now| now)
+    }
+
+    /// Sleeps for `duration`, unless the host interrupts it.
+    pub fn sleep(
+        self,
+        duration: Duration,
+    ) -> Yielding<V, TimeSleep, AsIs<Result<(), TimeInterrupted>>>
+    where
+        V: Yields<TimeSleep>,
+    {
+        Yielding::new(duration, |reply| reply)
+    }
+}

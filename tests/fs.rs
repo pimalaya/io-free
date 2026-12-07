@@ -1,3 +1,5 @@
+//! # Filesystem group
+//!
 //! The filesystem group: each request reaches the host with what it asks
 //! and its reply the coroutine, failures keep the host's error whole, and
 //! the group forwards from any vocabulary embedding it.
@@ -6,7 +8,7 @@ use std::{error::Error, future::Future, io, pin::Pin, pin::pin, time::Duration};
 
 use io_free::{
     buffer::ReadBuffer,
-    fs::*,
+    fs::{dir::*, file::*, path::*, *},
     io::Io,
     pump::{Pump, PumpState},
     time::*,

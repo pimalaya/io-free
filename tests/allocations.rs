@@ -1,9 +1,11 @@
-//! What the core allocates, counted per thread by a global allocator: no
-//! request but a write allocates, a write allocates each chunk once, at its
-//! final size, one chunk live at a time, a layer forwards without
-//! allocating, a read buffer's capacity never exceeds its limit, a datagram
-//! or a wait answered from unread bytes allocates nothing, and a pump over
-//! no read buffer allocates nothing at all.
+//! # Allocations
+//!
+//! What the core allocates, counted per thread by a global allocator.
+//!
+//! No request but a write allocates, each chunk once at its final size, one
+//! live at a time. A layer forwards without allocating, a buffer never grows
+//! past its limit, and a wait answered from unread bytes or a pump over no
+//! read buffer allocates nothing.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -22,27 +24,14 @@ use io_free::{
     vocab,
 };
 
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+const H: Handle = Handle(0);
+
 /// Counts the allocations, reallocations and live bytes of the current
 /// thread.
 struct Counting;
-
-thread_local! {
-    static ALLOCS: Cell<usize> = const { Cell::new(0) };
-    static REALLOCS: Cell<usize> = const { Cell::new(0) };
-    static LIVE: Cell<usize> = const { Cell::new(0) };
-    static PEAK: Cell<usize> = const { Cell::new(0) };
-}
-
-fn grow(size: usize) {
-    let _ = LIVE.try_with(|live| {
-        live.set(live.get() + size);
-        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
-    });
-}
-
-fn shrink(size: usize) {
-    let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(size)));
-}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -67,8 +56,23 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-#[global_allocator]
-static GLOBAL: Counting = Counting;
+thread_local! {
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static REALLOCS: Cell<usize> = const { Cell::new(0) };
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+fn grow(size: usize) {
+    let _ = LIVE.try_with(|live| {
+        live.set(live.get() + size);
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
+    });
+}
+
+fn shrink(size: usize) {
+    let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(size)));
+}
 
 /// What `f` did to the heap of this thread.
 #[derive(Debug, PartialEq)]
@@ -97,8 +101,6 @@ vocab! {
         Write(NetWrite),
     }
 }
-
-const H: Handle = Handle(0);
 
 /// A write as the host received it.
 struct Written {
@@ -393,14 +395,14 @@ fn a_read_buffer_holds_no_more_than_its_limit() {
 
 vocab! {
     Push, PushYield, PushOutput {
-        SendTo(io_free::datagram::NetSendTo),
-        Wait(io_free::datagram::NetWait),
+        SendTo(io_free::net::datagram::NetSendTo),
+        Wait(io_free::net::wait::NetWait),
     }
 }
 
 /// Echoes `n` datagrams, its send buffer handed back each time.
 async fn echo_datagrams(io: Io<Push>, n: usize) {
-    use io_free::datagram::{NetWaitFor, NetWoken};
+    use io_free::net::wait::{NetWaitFor, NetWoken};
 
     let peer = std::net::SocketAddr::from(([192, 0, 2, 1], 3478));
     let mut buf = Vec::with_capacity(64);
@@ -485,7 +487,7 @@ fn a_datagram_allocates_nothing() {
 /// A wait the pump answers from a stream's unread bytes allocates nothing.
 #[test]
 fn a_wait_on_unread_bytes_allocates_nothing() {
-    use io_free::datagram::{NetWaitFor, NetWoken};
+    use io_free::net::wait::{NetWaitFor, NetWoken};
 
     let io = Io::<Push>::new();
     let mut buffer = ReadBuffer::new(4096, 4096);

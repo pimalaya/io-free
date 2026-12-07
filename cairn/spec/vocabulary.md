@@ -24,7 +24,7 @@ How an application declares the requests its host answers, and how coroutines an
 
 ### Requirement: Groups and capabilities
 
-An entry written `Name(group path)` SHALL embed a whole group of requests in one variant, so a host shared by every application can answer it. `capability!` SHALL declare a trait whose bounds depend on a cfg, every type having it when the cfg is off.
+An entry written `Name(group path)` SHALL embed a whole group of requests in one variant, so a host shared by every application can answer it. An entry MAY carry attributes, `#[cfg]` included: with every entry gated out, the vocabulary SHALL be empty, and so SHALL the host's match. `capability!` SHALL declare a trait whose bounds depend on a cfg, every type having it when the cfg is off.
 
 #### Scenario: A network host shared by applications
 - GIVEN a vocabulary embedding the network group

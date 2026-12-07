@@ -1,40 +1,49 @@
 //! # Network requests
 //!
-//! Streams to open, read, write, upgrade to TLS and close.
+//! Streams to read, write and close, with their handle, error and view of
+//! the host's unread bytes.
+//!
+//! Opening a stream is in [`connect`], TLS in [`tls`], the multi-handle wait
+//! in [`wait`] and sockets keeping message boundaries in [`datagram`].
 
-use core::{error::Error, fmt, time::Duration};
+pub mod connect;
+pub mod datagram;
+pub mod tls;
+pub mod wait;
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use core::{error::Error, fmt, future::Future, mem, time::Duration};
+
+use alloc::{sync::Arc, vec::Vec};
 
 use crate::{
     buffer::ReadBufferFull,
+    driver::{Peek, PeekOrRead, Yielding},
+    io::{AsIs, Io, WRITE_CHUNK},
+    net::{
+        connect::NetConnect,
+        datagram::{NetBind, NetSendTo},
+        tls::{NetTlsAccept, NetTlsUpgrade},
+        wait::NetWait,
+    },
     vocab,
-    vocab::{Request, Yields},
+    vocab::{Request, Vocab, Yields},
 };
-
-/// An open stream, minted by the host.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct Handle(
-    /// The host's own number for the stream.
-    pub u32,
-);
 
 /// Why a network request failed.
 ///
 /// The host answers every variant but [`NetError::Eof`], which
-/// [`Io::read_until`](crate::io::Io::read_until) raises. A release may add
-/// a variant: match it with a wildcard arm.
+/// [`Io::read_until`] raises. A release may add a variant: match it with a
+/// wildcard arm.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum NetError {
-    /// A deadline the host holds passed: a read's timeout before any byte
-    /// came, or the connect, TLS upgrade or write deadline a host may set.
+    /// A deadline of the host passed: a read's timeout before any byte, or a
+    /// connect, TLS or write deadline.
     TimedOut,
-    /// The host interrupted the request (a cancellation, a shutdown): the
-    /// coroutine stops at once.
+    /// The host interrupted the request: the coroutine stops at once.
     ///
-    /// An interrupted read consumed nothing. Whether the stream is still
-    /// usable is the protocol's to say: mid-exchange, it is not.
+    /// The read consumed nothing. Whether the stream stays usable is the
+    /// protocol's to say: mid-exchange, it does not.
     Interrupted,
     /// The stream's read buffer reached its limit.
     BufferFull(ReadBufferFull),
@@ -79,35 +88,11 @@ impl From<ReadBufferFull> for NetError {
     }
 }
 
-/// A TLS upgrade or accept asked while the stream still held unread bytes.
+/// A stream request refused because a run before was dropped mid-command.
 ///
-/// They came before the handshake, in plaintext: read after it, they would
-/// pass for bytes sent over TLS (the CVE-2011-0411 class).
-/// [`Io::tls_upgrade`](crate::io::Io::tls_upgrade) and
-/// [`Io::tls_accept`](crate::io::Io::tls_accept) refuse with it as
-/// [`NetError::Failed`]'s source, before the host sees the request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TlsUpgradeUnread(
-    /// How many bytes were unread.
-    pub usize,
-);
-
-impl fmt::Display for TlsUpgradeUnread {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TLS upgrade refused: {} plaintext bytes unread", self.0)
-    }
-}
-
-impl Error for TlsUpgradeUnread {}
-
-/// A stream request refused because a run before was dropped mid-command:
-/// the stream is out of step, a reply of that run maybe still on it.
-///
-/// A pump started on buffers out of step
-/// ([`HostBuffers::out_of_step`](crate::buffer::HostBuffers::out_of_step))
-/// fails every stream request with it as [`NetError::Failed`]'s source,
-/// before the host sees it: a lost connection, which the host recovers
-/// from with a new stream.
+/// A pump started on buffers out of step fails every stream request with it
+/// as [`NetError::Failed`]'s source, unseen by the host: a reply of the
+/// dropped run may still be on the stream, so the host opens a new one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NetOutOfStep;
 
@@ -118,6 +103,13 @@ impl fmt::Display for NetOutOfStep {
 }
 
 impl Error for NetOutOfStep {}
+
+/// An open stream, minted by the host.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Handle(
+    /// The host's own number for the stream.
+    pub u32,
+);
 
 /// A network request, whose reply may be a [`NetError`].
 pub trait NetFallible: Request {
@@ -133,10 +125,9 @@ pub struct ReadView<'a> {
 }
 
 impl<'a> ReadView<'a> {
-    /// Lends `data`, every byte the host holds unread, and `eof`.
+    /// Lends `data`, every unread byte, and whether the stream ended.
     ///
-    /// `eof` says whether the stream ended. The host drops the first
-    /// `consumed` bytes once the view is gone.
+    /// The host drops the first `consumed` bytes once the view is gone.
     pub fn new(data: &'a [u8], eof: bool, consumed: &'a mut usize) -> Self {
         *consumed = 0;
 
@@ -157,8 +148,8 @@ impl<'a> ReadView<'a> {
         self.eof
     }
 
-    /// Marks the first `n` bytes of [`Self::data`] as read, which then starts
-    /// past them.
+    /// Consumes the first `n` bytes of [`Self::data`], which then starts past
+    /// them.
     pub fn consume(&mut self, n: usize) {
         let n = n.min(self.data.len());
         self.data = &self.data[n..];
@@ -166,21 +157,11 @@ impl<'a> ReadView<'a> {
     }
 }
 
-/// Reads more bytes into the host's buffer; replies with all unread bytes.
+/// Reads more bytes into the host's buffer; replies with every unread byte.
 ///
-/// Asks the stream and a timeout: past it with no byte read, the host
-/// answers [`NetError::TimedOut`].
-///
-/// A zero timeout ([`Duration::ZERO`]) reads only what is already there on
-/// the stream: the host takes the bytes, or the end of the stream, that
-/// came without waiting for any, and answers [`NetError::TimedOut`] at
-/// once otherwise. A coroutine asks it to learn whether a peer sent
-/// something or closed the stream, at the cost of no timer. The bytes an
-/// earlier read left unread in the buffer do not count, the host
-/// answering from the stream, not from the buffer it lent: with nothing
-/// new on the stream it answers [`NetError::TimedOut`] even then,
-/// so a coroutine peeks first ([`Io::peek`](crate::io::Io::peek)), as
-/// io-http's reuse probe does.
+/// Past the timeout with no byte, the host answers [`NetError::TimedOut`]. A
+/// zero timeout takes only what already came, arming no timer: the buffer's
+/// unread bytes do not count, so a coroutine asking peeks first.
 pub enum NetRead {}
 
 impl Request for NetRead {
@@ -192,111 +173,11 @@ impl Request for NetRead {
     }
 }
 
-/// Writes bytes, a chunk of at most [`WRITE_CHUNK`](crate::io::WRITE_CHUNK).
+/// Writes a chunk of at most [`WRITE_CHUNK`] bytes.
 pub enum NetWrite {}
 
 impl Request for NetWrite {
     type Params = (Handle, Vec<u8>);
-    type Output<'a> = Result<(), NetError>;
-
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
-    }
-}
-
-/// Where a stream connects.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum NetEndpoint {
-    /// Plain TCP.
-    Tcp {
-        /// The host name.
-        host: String,
-        /// The port.
-        port: u16,
-    },
-    /// TLS over TCP, `host` being the certificate name.
-    Tls {
-        /// The host name.
-        host: String,
-        /// The port.
-        port: u16,
-        /// The application protocols offered through ALPN (RFC 7301), most
-        /// preferred first; none skips ALPN.
-        alpn: Vec<String>,
-    },
-    /// A local unix socket.
-    Unix(
-        /// The socket path.
-        String,
-    ),
-}
-
-/// The network settings a stream opens with, as the application numbers
-/// them: its TLS (trusted certificates, client certificate, provider) and
-/// its proxy.
-///
-/// io-free names no such setting: the host maps each profile to its own,
-/// and keeps the profile of each stream it opened for a later TLS
-/// upgrade. An application with one set of settings uses the default,
-/// `NetProfile(0)`.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct NetProfile(
-    /// The application's own number for the settings.
-    pub u32,
-);
-
-/// Where a stream connects, and with which settings.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NetConnectTo {
-    /// Where the stream connects.
-    pub endpoint: NetEndpoint,
-    /// The network settings it opens with.
-    pub profile: NetProfile,
-}
-
-/// Opens a stream with the settings of a profile; replies with its handle.
-pub enum NetConnect {}
-
-impl Request for NetConnect {
-    type Params = NetConnectTo;
-    type Output<'a> = Result<Handle, NetError>;
-
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
-    }
-}
-
-/// Upgrades an open stream to TLS.
-///
-/// Asks the stream, the name the server's certificate must carry and the
-/// application protocols offered through ALPN (RFC 7301), none skipping it.
-/// The name is the session's target, which a layer tunnelling through a
-/// proxy knows and the host does not: the host verifies this name, never
-/// the one it connected to.
-pub enum NetTlsUpgrade {}
-
-impl Request for NetTlsUpgrade {
-    type Params = (Handle, String, Vec<String>);
-    type Output<'a> = Result<(), NetError>;
-
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
-    }
-}
-
-/// Accepts TLS on an open stream, as the server of the handshake.
-///
-/// Asks the stream and the application protocols the server accepts
-/// through ALPN (RFC 7301), most preferred first, none skipping it. The
-/// host handshakes with its own server settings (certificate, key, client
-/// authentication), which the request names none of.
-///
-/// Not in the [`Net`] group nor [`NetIo`]: a client never accepts TLS. A
-/// server's vocabulary lists it as an entry of its own.
-pub enum NetTlsAccept {}
-
-impl Request for NetTlsAccept {
-    type Params = (Handle, Vec<String>);
     type Output<'a> = Result<(), NetError>;
 
     fn refuse<'a>() -> Option<Self::Output<'a>> {
@@ -316,7 +197,7 @@ impl Request for NetClose {
     }
 }
 
-/// Every network request: what a host moving bytes answers.
+/// Every stream request: what a host moving bytes answers.
 pub trait NetIo:
     Yields<NetRead> + Yields<NetWrite> + Yields<NetConnect> + Yields<NetTlsUpgrade> + Yields<NetClose>
 {
@@ -352,8 +233,8 @@ macro_rules! net_group {
         $crate::vocab!(@embed $crate::net::Net, [
             $crate::net::NetRead,
             $crate::net::NetWrite,
-            $crate::net::NetConnect,
-            $crate::net::NetTlsUpgrade,
+            $crate::net::connect::NetConnect,
+            $crate::net::tls::NetTlsUpgrade,
             $crate::net::NetClose,
         ], $($args)*);
     };
@@ -378,7 +259,178 @@ net_fallible!(
     NetTlsUpgrade,
     NetTlsAccept,
     NetClose,
+    NetBind,
+    NetSendTo,
+    NetWait,
 );
+
+/// The stream requests asked through [`Io`].
+impl<V: Vocab> Io<V> {
+    /// Asks for more bytes; `then` sees every unread byte and says how many
+    /// it consumed.
+    pub fn read<F, T>(self, handle: Handle, then: F) -> impl Future<Output = Result<T, NetError>>
+    where
+        V: Yields<NetRead>,
+        F: for<'r> FnOnce(ReadView<'r>) -> T,
+    {
+        self.read_ask(handle, None, then)
+    }
+
+    /// Asks for more bytes, failing with [`NetError::TimedOut`] when none
+    /// came within `timeout`.
+    ///
+    /// A zero `timeout` takes only what already came on the stream, not the
+    /// buffer's unread bytes: a coroutine asking whether any byte is there
+    /// [`Self::peek`]s first.
+    pub fn read_timeout<F, T>(
+        self,
+        handle: Handle,
+        timeout: Duration,
+        then: F,
+    ) -> impl Future<Output = Result<T, NetError>>
+    where
+        V: Yields<NetRead>,
+        F: for<'r> FnOnce(ReadView<'r>) -> T,
+    {
+        self.read_ask(handle, Some(timeout), then)
+    }
+
+    /// Lends the unread bytes of a stream without reading any, as a read.
+    ///
+    /// No host sees it: the pump answers from its own buffer.
+    pub fn peek<F, T>(self, handle: Handle, then: F) -> Peek<V, F>
+    where
+        F: for<'r> FnOnce(ReadView<'r>) -> T,
+    {
+        Peek::new(handle, then)
+    }
+
+    /// Reads until `then` returns something, failing with [`NetError::Eof`]
+    /// when the stream ends first.
+    ///
+    /// Unread bytes come first, without a read: a peer with nothing more to
+    /// send is never waited on. `then` sees the whole view each time, so a
+    /// scan resumes from an offset it keeps, or costs n² over small reads.
+    pub async fn read_until<F, T>(self, handle: Handle, mut then: F) -> Result<T, NetError>
+    where
+        V: Yields<NetRead>,
+        F: for<'r> FnMut(ReadView<'r>) -> Option<T>,
+    {
+        let mut done = |view: ReadView<'_>| {
+            let eof = view.eof();
+
+            match then(view) {
+                Some(done) => Some(Ok(done)),
+                None if eof => Some(Err(NetError::Eof)),
+                None => None,
+            }
+        };
+
+        if let Some(done) = PeekOrRead::<V, _>::new(handle, &mut done).await? {
+            return done;
+        }
+
+        loop {
+            if let Some(done) = self.read(handle, &mut done).await? {
+                return done;
+            }
+        }
+    }
+
+    fn read_ask<F, T>(
+        self,
+        handle: Handle,
+        timeout: Option<Duration>,
+        then: F,
+    ) -> impl Future<Output = Result<T, NetError>>
+    where
+        V: Yields<NetRead>,
+        F: for<'r> FnOnce(ReadView<'r>) -> T,
+    {
+        let then = move |reply: Result<ReadView<'_>, NetError>| reply.map(then);
+        Yielding::<V, NetRead, _>::new((handle, timeout), then)
+    }
+
+    /// Writes every piece, in order, copied in chunks of [`WRITE_CHUNK`].
+    ///
+    /// Each chunk is allocated once, at its final size, after the previous
+    /// one was answered. Nothing is asked for no byte; the first failed chunk
+    /// stops it.
+    pub async fn write(self, handle: Handle, pieces: &[&[u8]]) -> Result<(), NetError>
+    where
+        V: Yields<NetWrite>,
+    {
+        let mut left: usize = pieces.iter().map(|piece| piece.len()).sum();
+        let mut chunk = Vec::with_capacity(left.min(WRITE_CHUNK));
+
+        for piece in pieces {
+            let mut piece = *piece;
+
+            while !piece.is_empty() {
+                let room = WRITE_CHUNK - chunk.len();
+                let (now, rest) = piece.split_at(room.min(piece.len()));
+                chunk.extend_from_slice(now);
+                piece = rest;
+
+                if chunk.len() == WRITE_CHUNK {
+                    let full = mem::take(&mut chunk);
+                    self.write_chunk(handle, full).await?;
+                    left -= WRITE_CHUNK;
+                    chunk.reserve_exact(left.min(WRITE_CHUNK));
+                }
+            }
+        }
+
+        if !chunk.is_empty() {
+            self.write_chunk(handle, chunk).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Writes `bytes`, handed to the host as they are when they fit one
+    /// chunk.
+    ///
+    /// Saves the copy of [`Self::write`] for a buffer already owned, such as
+    /// a command built in a `Vec`. Larger, it is copied in chunks.
+    pub async fn write_owned(self, handle: Handle, bytes: Vec<u8>) -> Result<(), NetError>
+    where
+        V: Yields<NetWrite>,
+    {
+        if bytes.len() > WRITE_CHUNK {
+            return self.write(handle, &[&bytes]).await;
+        }
+
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        self.write_chunk(handle, bytes).await
+    }
+
+    /// Asks one chunk of a write.
+    ///
+    /// One request type for every chunk, so a vocabulary compiles one future
+    /// for them all instead of one per call site.
+    fn write_chunk(
+        self,
+        handle: Handle,
+        chunk: Vec<u8>,
+    ) -> Yielding<V, NetWrite, AsIs<Result<(), NetError>>>
+    where
+        V: Yields<NetWrite>,
+    {
+        Yielding::new((handle, chunk), |reply| reply)
+    }
+
+    /// Closes a stream.
+    pub fn close(self, handle: Handle) -> Yielding<V, NetClose, AsIs<Result<(), NetError>>>
+    where
+        V: Yields<NetClose>,
+    {
+        Yielding::new(handle, |reply| reply)
+    }
+}
 
 /// The reply refusing a stream request on buffers out of step
 /// ([`Request::refuse`]).

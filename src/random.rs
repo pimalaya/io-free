@@ -1,15 +1,17 @@
 //! # Random requests
 //!
-//! The host's source of random bytes, so coroutines need none of their own
-//! and stay I/O-free: a nonce, a boundary or a unique name is drawn by the
-//! host. Asked through [`Io::random_bytes`](crate::io::Io::random_bytes),
-//! beside the [`time`](crate::time) requests.
+//! The host's source of random bytes, so coroutines need none of their own:
+//! a nonce, a boundary or a unique name is drawn by the host.
 
-use core::{error::Error, fmt};
+use core::{error::Error, fmt, future::Future};
 
 use alloc::{sync::Arc, vec::Vec};
 
-use crate::vocab::{Request, Yields};
+use crate::{
+    driver::Yielding,
+    io::Io,
+    vocab::{Request, Vocab, Yields},
+};
 
 /// Why random bytes could not be had.
 ///
@@ -20,7 +22,7 @@ pub enum RandomError {
     /// The host has no cryptographically secure source of random bytes.
     Unavailable,
     /// The host gave another number of bytes than asked, which
-    /// [`Io::random_bytes`](crate::io::Io::random_bytes) raises itself.
+    /// [`Io::random_bytes`] raises itself.
     Length {
         /// How many bytes the coroutine asked.
         asked: usize,
@@ -59,11 +61,11 @@ impl Error for RandomError {
     }
 }
 
-/// Asks a number of random bytes; replies with exactly that many, drawn
-/// from a cryptographically secure source of the host's.
+/// Asks a number of random bytes; replies with exactly that many, from a
+/// cryptographically secure source of the host's.
 ///
-/// A host without such a source answers [`RandomError::Unavailable`], never
-/// bytes from a weaker one: a coroutine builds nonces and keys from them.
+/// A host without one answers [`RandomError::Unavailable`], never bytes from
+/// a weaker one: coroutines build nonces and keys from them.
 pub enum RandomBytes {}
 
 impl Request for RandomBytes {
@@ -75,3 +77,27 @@ impl Request for RandomBytes {
 pub trait RandomIo: Yields<RandomBytes> {}
 
 impl<V> RandomIo for V where V: Yields<RandomBytes> {}
+
+/// The random request asked through [`Io`].
+impl<V: Vocab> Io<V> {
+    /// Asks the host `len` random bytes, from a cryptographically secure
+    /// source.
+    ///
+    /// Fails with [`RandomError::Length`] when the host gave another number,
+    /// so a short reply never passes for the bytes asked.
+    pub fn random_bytes(self, len: usize) -> impl Future<Output = Result<Vec<u8>, RandomError>>
+    where
+        V: Yields<RandomBytes>,
+    {
+        let then = move |reply: Result<Vec<u8>, RandomError>| {
+            let bytes = reply?;
+
+            match bytes.len() {
+                given if given == len => Ok(bytes),
+                given => Err(RandomError::Length { asked: len, given }),
+            }
+        };
+
+        Yielding::<V, RandomBytes, _>::new(len, then)
+    }
+}

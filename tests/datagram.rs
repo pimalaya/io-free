@@ -1,3 +1,5 @@
+//! # Datagrams and waits
+//!
 //! Datagram sockets and the wait: a datagram is seen whole and alone, a
 //! stream's bytes stay until consumed and end the next wait at once, a
 //! request kept unanswered is answered later and once, a wait crosses
@@ -12,9 +14,8 @@ use std::{
 
 use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBuffers},
-    datagram::*,
     io::Io,
-    net::*,
+    net::{datagram::*, wait::*, *},
     pump::{Pump, PumpState},
     time::*,
     vocab,

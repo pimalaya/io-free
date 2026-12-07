@@ -1,8 +1,86 @@
 # io-free [![Coverage](https://img.shields.io/codecov/c/github/pimalaya/io-free/master?style=flat&logo=codecov&logoColor=white)](https://codecov.io/gh/pimalaya/io-free) [![Matrix](https://img.shields.io/badge/chat-%23pimalaya-blue?style=flat&logo=matrix&logoColor=white)](https://matrix.to/#/#pimalaya:matrix.org) [![Mastodon](https://img.shields.io/badge/news-%40pimalaya-blue?style=flat&logo=mastodon&logoColor=white)](https://fosstodon.org/@pimalaya) [![Sponsor](https://img.shields.io/badge/sponsor-pink?style=flat&logo=github-sponsors&logoColor=white)](https://pimalaya.org/sponsor/)
 
-I/O-free coroutine core for Pimalaya
+Write a network or file protocol once, as plain `async fn`, and run it on any I/O
 
-It is the ground the Pimalaya protocol libraries are written on: io-smtp today, io-imap and their siblings next. Anyone writing an I/O-free protocol library, or a host driving one, is a first-class consumer.
+A protocol lib usually picks the I/O for you: blocking std, tokio, async-std, etc. Pick one, and users of another need a second implementation, or a runtime they don't want. Tests need a socket, or a mock of one.
+
+With io-free, the protocol code does no I/O at all. It is a plain `async fn` that *asks* for reads and writes (also connections, TLS upgrades, files, the clock, random bytes) and gets the answers back. Whoever runs it does the real I/O:
+
+- a blocking loop over a std `TcpStream`;
+- a tokio task over a tokio socket;
+- a test feeding canned bytes, with no socket at all.
+
+The same protocol code runs in all three, unchanged. No async runtime is needed, and the lib is `no_std` (with `alloc`). Pimalaya's protocol libs are built on it: [io-smtp](https://github.com/pimalaya/io-smtp), [io-imap](https://github.com/pimalaya/io-imap) and the other [`io-*`](https://github.com/pimalaya) crates.
+
+Here is a protocol saying hello and reading the reply line, and the loop running it on canned bytes ([examples/hello.rs](./examples/hello.rs), run it with `cargo run --example hello`):
+
+```rust
+use std::{io::Read, pin::pin};
+
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::{Handle, NetError, NetRead, NetWrite},
+    pump::{Pump, PumpState},
+    vocab,
+    vocab::Yields,
+};
+
+vocab! {
+    App, AppYield, AppOutput {
+        Read(NetRead),
+        Write(NetWrite),
+    }
+}
+
+/// The protocol: no socket, no runtime, only requests.
+async fn hello<V>(io: Io<V>, stream: Handle) -> Result<String, NetError>
+where
+    V: Yields<NetWrite> + Yields<NetRead>,
+{
+    io.write(stream, &[b"HELLO\r\n"]).await?;
+
+    io.read_until(stream, |mut view| {
+        let end = view.data().windows(2).position(|crlf| crlf == b"\r\n")?;
+        let line = String::from_utf8_lossy(&view.data()[..end]).into_owned();
+        view.consume(end + 2);
+        Some(line)
+    })
+    .await
+}
+
+/// The host: canned bytes here, a `TcpStream` or a tokio socket elsewhere.
+fn main() {
+    let mut peer: &[u8] = b"WORLD\r\n";
+    let mut buffer = ReadBuffer::new(1024, 64 * 1024);
+
+    let coroutine = pin!(hello(Io::<App>::new(), Handle(0)));
+    let mut pump = Pump::<App, _, _>::new(coroutine, &mut buffer);
+
+    let reply = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request,
+                mut answer,
+            } => match request {
+                AppYield::Write((_, bytes)) => {
+                    print!("> {}", String::from_utf8_lossy(&bytes));
+                    answer.reply(AppOutput::Write(Ok(())));
+                }
+                AppYield::Read((stream, _)) => {
+                    let n = peer.read(answer.spare(stream).unwrap()).unwrap();
+                    answer.filled(stream, n);
+                }
+            },
+            PumpState::Complete(reply) => break reply,
+        }
+    };
+
+    println!("< {}", reply.unwrap());
+}
+```
+
+A real host does the same with its own streams: only the two arms of the `match` change.
 
 ## Table of contents
 
@@ -17,13 +95,12 @@ It is the ground the Pimalaya protocol libraries are written on: io-smtp today, 
 
 ## Features
 
-- **Plain coroutines**: protocol logic written as `async fn` that never performs I/O itself.
-- **No runtime**: a pump drives any coroutine on the current thread, under std, tokio or anything else.
-- **One vocabulary per application**: several protocols share one host, one match and one set of streams.
-- **Bounded copies**: requests own their data, a write copied in chunks of bounded size; replies borrow the host's buffers.
-- **Failures answered**: the host answers I/O errors, timeouts and interruptions to the coroutine, its own error kept whole; time is asked of the host too.
-- **Layers**: answer a request with other requests (HTTP over bytes, a cipher over the wire) unseen by the host.
-- **Bounded and checked**: buffers grow up to a host limit, and misuse panics instead of corrupting memory.
+- **Protocols as `async fn`**: the code asks for reads and writes, it never touches a socket.
+- **Any I/O**: the same coroutine runs from std, tokio or a test, with no async runtime.
+- **One host for every protocol**: an app lists the requests it answers once, and all its protocols share them.
+- **Built-in requests**: network, files, clock, random bytes and programs, so protocols stay `no_std`.
+- **Layers**: a coroutine can answer another one's requests (a cipher, HTTP, a proxy) without the host knowing.
+- **Bounded memory**: read buffers grow up to a limit you set, and writes go out in chunks of 64 KiB.
 
 ## Usage
 
@@ -31,7 +108,7 @@ See documentation at [docs.rs](https://docs.rs/io-free/latest/io_free).
 
 ## Examples
 
-The tests demonstrate real usage at [./tests](./tests).
+The hello example lives in [./examples](./examples). The tests demonstrate real usage at [./tests](./tests): layers, datagrams, files, TLS.
 
 ## License
 

@@ -6,7 +6,16 @@ status: current
 
 # Requests
 
-How the built-in requests fail, tell time and draw random bytes: the network and filesystem ones answer a `Result` the host fills, and time and randomness come from the host, so coroutines stay `no_std` with no clock and no source of randomness of their own.
+Where the built-in requests live, how they fail, tell time and draw random bytes: the network and filesystem ones answer a `Result` the host fills, and time and randomness come from the host, so coroutines stay `no_std` with no clock and no source of randomness of their own.
+
+### Requirement: Requests live in the module of their group
+
+Each request SHALL live in the module of its group, the path naming its domain then its target: streams in `net` (read, write, close), with `net::connect`, `net::tls`, `net::wait` and `net::datagram`; files, directories and paths in `fs::file`, `fs::dir` and `fs::path`; `time`, `random` and `process` alone. Each group's `Io` methods SHALL live beside its requests, the `io` module keeping the token and `Io::r#yield`. No module SHALL re-export another's items.
+
+#### Scenario: A wait imported
+- GIVEN a coroutine asking a wait
+- WHEN it imports the request
+- THEN it names `io_free::net::wait::NetWait`, and `Io::wait` comes with the token
 
 ### Requirement: Network requests fail without ending the coroutine
 

@@ -4,7 +4,11 @@
 
 use alloc::{string::String, vec::Vec};
 
-use crate::vocab::Request;
+use crate::{
+    driver::Yielding,
+    io::{AsIs, Io},
+    vocab::{Request, Vocab, Yields},
+};
 
 /// A program to run.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -32,4 +36,15 @@ pub enum ProcessExec {}
 impl Request for ProcessExec {
     type Params = ProcessCommand;
     type Output<'a> = ProcessOutput;
+}
+
+/// The process request asked through [`Io`].
+impl<V: Vocab> Io<V> {
+    /// Runs a program to its end.
+    pub fn exec(self, command: ProcessCommand) -> Yielding<V, ProcessExec, AsIs<ProcessOutput>>
+    where
+        V: Yields<ProcessExec>,
+    {
+        Yielding::new(command, |output| output)
+    }
 }

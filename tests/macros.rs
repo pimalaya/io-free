@@ -1,3 +1,5 @@
+//! # Macros
+//!
 //! What the macros generate: a vocabulary embedding a group, capability
 //! traits on and off, and `forward` over gated and documented entries.
 
@@ -7,7 +9,7 @@ use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
     capability,
     io::Io,
-    net::*,
+    net::{connect::*, *},
     process::*,
     pump::{Pump, PumpState},
     time::*,

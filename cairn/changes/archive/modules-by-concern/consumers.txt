@@ -1,0 +1,120 @@
+Family users of the paths moved by modules-by-concern, by grep on 2026-12-07 over
+~/code/pimalaya/*/{src,tests,examples} (files mentioning io_free, target and
+.lanes excluded). One line per file: the new path of each moved item it names.
+
+calendula/src/caldav/client.rs: net::connect::NetEndpoint
+calendula/src/http.rs: net::connect::NetEndpoint
+calendula/src/http_script.rs: net::connect::NetEndpoint
+calendula/src/msgraph/backend.rs: net::connect::NetEndpoint
+cardamum/src/carddav/client.rs: net::connect::NetEndpoint
+cardamum/src/http_script.rs: net::connect::NetEndpoint
+carillon/src/net.rs: net::connect::NetEndpoint, net::connect::NetProfile
+himalaya/src/pim.rs: net::connect::NetProfile
+io-gcal/src/lib.rs: net::connect::NetProfile
+io-gcal/src/v3/client.rs: net::connect::NetProfile
+io-gcal/tests/send.rs: net::connect::NetProfile
+io-gmail/src/lib.rs: net::connect::NetProfile
+io-gmail/src/v1/client.rs: net::connect::NetProfile
+io-google/src/lib.rs: net::connect::NetProfile
+io-google/tests/send.rs: net::connect::NetProfile
+io-gpeople/src/lib.rs: net::connect::NetProfile
+io-gpeople/src/v1/client.rs: net::connect::NetProfile
+io-gpeople/tests/send.rs: net::connect::NetProfile
+io-gtasks/src/lib.rs: net::connect::NetProfile
+io-gtasks/src/v1/client.rs: net::connect::NetProfile
+io-gtasks/tests/send.rs: net::connect::NetProfile
+io-http/examples/tokio_client.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::tls::NetTlsUpgrade
+io-http/src/client.rs: net::connect::NetProfile
+io-http/src/coroutine.rs: net::connect::NetProfile
+io-http/src/layer.rs: net::connect::NetEndpoint, net::connect::NetProfile
+io-http/tests/client.rs: net::connect::NetProfile
+io-http/tests/coroutine.rs: net::connect::NetEndpoint, net::connect::NetProfile
+io-http/tests/layer.rs: net::connect::NetEndpoint, net::connect::NetProfile
+io-http/tests/scripted/mod.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::tls::NetTlsUpgrade
+io-imap/examples/std_client_light.rs: net::connect::NetConnect, net::tls::NetTlsUpgrade
+io-imap/examples/tokio_fetch_stream.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::tls::NetTlsUpgrade
+io-imap/examples/tokio_session.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::tls::NetTlsUpgrade
+io-imap/examples/tokio_watch.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::tls::NetTlsUpgrade
+io-imap/src/client/connect.rs: net::connect::NetProfile
+io-imap/src/client/error.rs: net::connect::NetProfile
+io-imap/src/coroutine.rs: net::connect::NetConnect, net::tls::NetTlsUpgrade
+io-imap/src/session.rs: net::connect::NetEndpoint, net::connect::NetProfile
+io-imap/tests/client_async.rs: net::connect::NetConnect, net::tls::NetTlsUpgrade
+io-imap/tests/client.rs: net::connect::NetProfile
+io-imap/tests/common.rs: net::connect::NetEndpoint, net::connect::NetProfile
+io-imap/tests/scripted/mod.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::connect::NetProfile, net::tls::NetTlsUpgrade
+io-imap/tests/session.rs: net::connect::NetEndpoint, net::connect::NetProfile
+io-jmap/src/client.rs: net::connect::NetProfile
+io-maildir/src/coroutine.rs: fs::dir::FsDirCreate, fs::dir::FsDirEntry, fs::dir::FsDirRead, fs::dir::FsDirRemove, fs::dir::FsDirSync, fs::file::FsFileCopy, fs::file::FsFileRead, fs::file::FsFileRemove, fs::file::FsFileSync, fs::file::FsFileWrite, fs::file::FsFileWriteMode, fs::file::FsFileWriteParams, fs::path::FsKind, fs::path::FsPathCanonicalize, fs::path::FsPathMeta, fs::path::FsPathRename
+io-maildir/src/dovecot/load.rs: fs::path::FsKind
+io-maildir/src/dovecot/store.rs: fs::path::FsKind
+io-maildir/src/entry/list.rs: fs::path::FsKind
+io-maildir/src/entry/locate.rs: fs::dir::FsDirEntry, fs::path::FsKind
+io-maildir/src/maildir/list.rs: fs::dir::FsDirEntry, fs::path::FsKind
+io-maildir/src/maildir/load.rs: fs::path::FsKind
+io-maildir/tests/dovecot.rs: fs::path::FsKind
+io-maildir/tests/entry.rs: fs::dir::FsDirEntry, fs::path::FsKind
+io-maildir/tests/flag.rs: fs::path::FsKind
+io-maildir/tests/maildir.rs: fs::dir::FsDirEntry, fs::path::FsKind
+io-maildir/tests/scripted/mod.rs: fs::dir::FsDirCreate, fs::dir::FsDirEntry, fs::dir::FsDirRead, fs::dir::FsDirRemove, fs::dir::FsDirRemoveParams, fs::dir::FsDirSync, fs::file::FsFileCopy, fs::file::FsFileRead, fs::file::FsFileRemove, fs::file::FsFileSync, fs::file::FsFileWrite, fs::file::FsFileWriteMode, fs::file::FsFileWriteParams, fs::path::FsKind, fs::path::FsMeta, fs::path::FsPathCanonicalize, fs::path::FsPathMeta, fs::path::FsPathPair, fs::path::FsPathRename
+io-managesieve/examples/tokio_session.rs: net::connect::NetConnect, net::connect::NetEndpoint, net::tls::NetTlsUpgrade
+io-managesieve/src/client/connect.rs: net::connect::NetProfile
+io-managesieve/src/client/error.rs: net::connect::NetProfile
+io-managesieve/src/client/std.rs: net::connect::NetEndpoint
+io-managesieve/src/coroutine.rs: net::connect::NetConnect, net::tls::NetTlsUpgrade
+io-managesieve/src/session.rs: net::connect::NetEndpoint, net::connect::NetProfile
+io-managesieve/tests/client.rs: net::connect::NetProfile
+io-managesieve/tests/scripted/mod.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::connect::NetProfile, net::tls::NetTlsUpgrade
+io-managesieve/tests/session.rs: net::connect::NetEndpoint, net::connect::NetProfile
+io-mbox/src/coroutine.rs: fs::file::FsFileReadRange, fs::file::FsFileRemove, fs::file::FsFileSync, fs::file::FsFileTruncate, fs::file::FsFileWriteRange, fs::path::FsMeta, fs::path::FsPathMeta
+io-mbox/src/entry/append.rs: fs::file::FsFileWriteRange
+io-mbox/src/entry/get.rs: fs::file::FsFileReadRange
+io-mbox/src/entry/update.rs: fs::file::FsFileWriteMode, fs::file::FsFileWriteParams
+io-mbox/src/mbox/create.rs: fs::dir::FsDirCreate, fs::file::FsFileWrite, fs::file::FsFileWriteMode, fs::file::FsFileWriteParams
+io-mbox/src/mbox/list.rs: fs::dir::FsDirRead, fs::path::FsKind, fs::path::FsPathCanonicalize, fs::path::FsPathMeta
+io-mbox/src/range.rs: fs::file::FsFileReadRange, fs::file::FsFileWriteRange
+io-mbox/tests/client.rs: fs::file::FsFileReadRange
+io-mbox/tests/entry.rs: fs::file::FsFileWriteMode, fs::path::FsKind, fs::path::FsMeta
+io-mbox/tests/index.rs: fs::path::FsKind, fs::path::FsMeta
+io-mbox/tests/lock.rs: fs::path::FsKind, fs::path::FsMeta
+io-mbox/tests/mbox.rs: fs::dir::FsDirEntry, fs::file::FsFileWriteMode, fs::path::FsKind
+io-mbox/tests/scripted/mod.rs: fs::dir::FsDirCreate, fs::dir::FsDirEntry, fs::dir::FsDirRead, fs::dir::FsDirRemove, fs::dir::FsDirRemoveParams, fs::dir::FsDirSync, fs::file::FsFileRead, fs::file::FsFileReadRange, fs::file::FsFileReadRangeParams, fs::file::FsFileRemove, fs::file::FsFileSync, fs::file::FsFileTruncate, fs::file::FsFileTruncateParams, fs::file::FsFileWrite, fs::file::FsFileWriteMode, fs::file::FsFileWriteParams, fs::file::FsFileWriteRange, fs::file::FsFileWriteRangeParams, fs::path::FsKind, fs::path::FsMeta, fs::path::FsPathCanonicalize, fs::path::FsPathMeta, fs::path::FsPathPair, fs::path::FsPathRename
+io-msgraph/src/lib.rs: net::connect::NetProfile
+io-msgraph/src/v1/client.rs: net::connect::NetProfile
+io-msgraph/src/v1/send.rs: net::connect::NetProfile
+io-oauth/src/client.rs: net::connect::NetProfile
+io-pim-discovery/examples/autoconfig_mx.rs: net::connect::NetEndpoint
+io-pim-discovery/src/client/connect.rs: net::connect::NetProfile
+io-pim-discovery/src/client.rs: net::connect::NetProfile
+io-pim-discovery/src/coroutine.rs: net::connect::NetConnect, net::connect::NetProfile
+io-pim-discovery/src/shared/dns.rs: net::connect::NetEndpoint, net::connect::NetProfile
+io-pim-discovery/tests/dns.rs: net::connect::NetConnectTo, net::connect::NetEndpoint, net::connect::NetProfile
+io-pim-discovery/tests/scripted/mod.rs: net::connect::NetConnect, net::connect::NetConnectTo
+io-smtp/examples/tokio_session.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::tls::NetTlsUpgrade
+io-smtp/src/client/connect.rs: net::connect::NetProfile
+io-smtp/src/client/error.rs: net::connect::NetProfile
+io-smtp/src/coroutine.rs: net::connect::NetConnect, net::tls::NetTlsUpgrade
+io-smtp/src/server/session.rs: net::tls::NetTlsUpgrade
+io-smtp/src/session.rs: net::connect::NetConnectTo, net::connect::NetEndpoint, net::connect::NetProfile
+io-smtp/tests/hosts.rs: net::connect::NetConnect, net::connect::NetProfile, net::tls::NetTlsUpgrade, net::tls::TlsUpgradeUnread
+io-smtp/tests/nesting.rs: net::tls::NetTlsUpgrade
+io-smtp/tests/scripted/mod.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::connect::NetProfile, net::tls::NetTlsUpgrade
+io-smtp/tests/server.rs: net::tls::NetTlsUpgrade
+io-smtp/tests/session.rs: net::connect::NetEndpoint, net::connect::NetProfile
+io-vdir/src/collection/list.rs: fs::path::FsKind
+io-vdir/src/coroutine.rs: fs::dir::FsDirCreate, fs::dir::FsDirEntry, fs::dir::FsDirRead, fs::dir::FsDirRemove, fs::dir::FsDirSync, fs::file::FsFileCopy, fs::file::FsFileRead, fs::file::FsFileRemove, fs::file::FsFileSync, fs::file::FsFileWrite, fs::file::FsFileWriteMode, fs::file::FsFileWriteParams, fs::path::FsKind, fs::path::FsMeta, fs::path::FsPathMeta, fs::path::FsPathRename
+io-vdir/src/item/list.rs: fs::path::FsKind
+io-vdir/tests/client.rs: fs::path::FsKind
+io-vdir/tests/collection.rs: fs::path::FsKind
+io-vdir/tests/item.rs: fs::path::FsKind
+io-vdir/tests/scripted/mod.rs: fs::dir::FsDirCreate, fs::dir::FsDirEntry, fs::dir::FsDirRead, fs::dir::FsDirRemove, fs::dir::FsDirRemoveParams, fs::dir::FsDirSync, fs::file::FsFileCopy, fs::file::FsFileRead, fs::file::FsFileRemove, fs::file::FsFileSync, fs::file::FsFileWrite, fs::file::FsFileWriteMode, fs::file::FsFileWriteParams, fs::path::FsKind, fs::path::FsMeta, fs::path::FsPathMeta, fs::path::FsPathPair, fs::path::FsPathRename
+io-webdav/src/client.rs: net::connect::NetProfile
+neverest/src/http.rs: net::connect::NetEndpoint, net::connect::NetProfile
+neverest/src/scripted.rs: net::connect::NetEndpoint
+pimalaya-tests/src/fs.rs: fs::dir::FsDirCreate, fs::dir::FsDirEntry, fs::dir::FsDirRead, fs::dir::FsDirRemove, fs::dir::FsDirRemoveParams, fs::dir::FsDirSync, fs::file::FsFileCopy, fs::file::FsFileRead, fs::file::FsFileReadRange, fs::file::FsFileReadRangeParams, fs::file::FsFileRemove, fs::file::FsFileSync, fs::file::FsFileTruncate, fs::file::FsFileTruncateParams, fs::file::FsFileWrite, fs::file::FsFileWriteMode, fs::file::FsFileWriteParams, fs::file::FsFileWriteRange, fs::file::FsFileWriteRangeParams, fs::path::FsKind, fs::path::FsMeta, fs::path::FsPathCanonicalize, fs::path::FsPathMeta, fs::path::FsPathPair, fs::path::FsPathRename
+pimalaya-tests/src/net.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::connect::NetProfile, net::tls::NetTlsUpgrade
+stream/src/fs.rs: fs::dir::FsDirCreate, fs::dir::FsDirEntry, fs::dir::FsDirRead, fs::dir::FsDirRemove, fs::dir::FsDirRemoveParams, fs::dir::FsDirSync, fs::file::FsFileCopy, fs::file::FsFileRead, fs::file::FsFileReadRange, fs::file::FsFileReadRangeParams, fs::file::FsFileRemove, fs::file::FsFileSync, fs::file::FsFileTruncate, fs::file::FsFileTruncateParams, fs::file::FsFileWrite, fs::file::FsFileWriteMode, fs::file::FsFileWriteParams, fs::file::FsFileWriteRange, fs::file::FsFileWriteRangeParams, fs::path::FsKind, fs::path::FsMeta, fs::path::FsPathCanonicalize, fs::path::FsPathMeta, fs::path::FsPathPair, fs::path::FsPathRename
+stream/src/net.rs: net::connect::NetConnect, net::connect::NetConnectTo, net::connect::NetEndpoint, net::connect::NetProfile, net::tls::NetTlsUpgrade
+stream/tests/answer.rs: net::connect::NetEndpoint, net::connect::NetProfile
+stream/tests/fs.rs: fs::dir::FsDirEntry, fs::dir::FsDirRemoveParams, fs::file::FsFileReadRangeParams, fs::file::FsFileTruncateParams, fs::file::FsFileWriteMode, fs::file::FsFileWriteParams, fs::file::FsFileWriteRangeParams, fs::path::FsKind
+stream/tests/net.rs: net::connect::NetEndpoint, net::connect::NetProfile

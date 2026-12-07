@@ -1,3 +1,5 @@
+//! # Public API
+//!
 //! The public API driven end to end: every request of [`Io`], every kind
 //! of host buffers, lent or owned, and the pump's answering paths.
 
@@ -14,7 +16,7 @@ use std::{
 use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBufferNone, ReadBuffers},
     io::Io,
-    net::*,
+    net::{connect::*, tls::*, *},
     process::*,
     pump::{Pump, PumpState},
     time::*,

@@ -1,8 +1,11 @@
+//! # Stacked layers
+//!
 //! Layers stacked several deep against a peer that sends what it has once,
-//! then waits, as a socket does: what crosses them besides plain reads
-//! and upgrades (tests/nesting.rs), such as a peek between two replies,
-//! failures, interruptions and closes, and what a layer answering reads
-//! and writes itself (a cipher) does between plain relays.
+//! then waits, as a socket does.
+//!
+//! What crosses them besides plain reads and upgrades (tests/nesting.rs): a
+//! peek between two replies, failures, interruptions, closes, and a layer
+//! answering reads and writes itself (a cipher) between plain relays.
 //!
 //! The peer answers a read past its last byte with
 //! [`NetError::Interrupted`] and counts it as a stall: on a real stream
@@ -20,7 +23,7 @@ use std::{
 use io_free::{
     buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
     io::Io,
-    net::*,
+    net::{tls::*, *},
     pump::{Pump, PumpState},
     time::*,
     vocab,

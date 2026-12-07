@@ -91,6 +91,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING**: Moved the requests into modules by concern, the path naming the domain then the target. Every `Io` method now lives beside its requests, with no change to its name or signature. A consumer updates its imports:
+
+  - `net::{NetEndpoint, NetProfile, NetConnectTo, NetConnect}` to `net::connect::*`
+  - `net::{NetTlsUpgrade, NetTlsAccept, TlsUpgradeUnread}` to `net::tls::*`
+  - `datagram::{NET_WAIT_HANDLES, NetHandles, NetWaitFor, NetWoken, NetWake, NetWait}` to `net::wait::*`
+  - `datagram::{NET_FILTER_BYTES, NetFilter, NetBind, NetSendTo, DatagramIo, Datagram, DatagramYield, DatagramOutput}` to `net::datagram::*`; the `datagram` module is gone
+  - `fs::{FsFileWriteMode, FsFileWriteParams, FsFileReadRangeParams, FsFileWriteRangeParams, FsFileTruncateParams, FsFileRead, FsFileWrite, FsFileReadRange, FsFileWriteRange, FsFileTruncate, FsFileRemove, FsFileCopy, FsFileSync}` to `fs::file::*`
+  - `fs::{FsDirEntry, FsDirRemoveParams, FsDirRead, FsDirCreate, FsDirRemove, FsDirSync}` to `fs::dir::*`
+  - `fs::{FsKind, FsMeta, FsPathPair, FsPathRename, FsPathMeta, FsPathCanonicalize}` to `fs::path::*`
+
+  `net` keeps `Handle`, `NetError`, `NetFallible`, `NetOutOfStep`, `ReadView`, `NetRead`, `NetWrite`, `NetClose`, `NetIo` and the `Net` group; `fs` keeps `FsError`, `FsFallible`, `FsIo` and the `Fs` group. The `net_group!`, `fs_group!` and `datagram_group!` macros keep their names and emit the new paths.
+
 - Errors are written by hand, with their own `Display` and `Error` impls: the crate no longer depends on thiserror, and has no dependency left.
 
   Each message describes its own level only, never the message of the error it wraps, which `source()` returns: walk `source()` to print the whole chain.

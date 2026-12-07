@@ -18,25 +18,30 @@ use crate::{
     vocab::{Request, Vocab, Yields},
 };
 
+/// The vtable of the one waker `Driver::resume` builds per poll.
+static VTABLE: RawWakerVTable =
+    RawWakerVTable::new(waker_clone, waker_noop, waker_noop, waker_noop);
+
+/// The vtable of its clones, which reach no slot.
+static DEAD: RawWakerVTable = RawWakerVTable::new(waker_clone, waker_noop, waker_noop, waker_noop);
+
 /// What a driven coroutine yields at each resume.
 #[derive(Debug)]
 pub enum CoroutineState<Y, R> {
-    /// Intermediate yield; the caller reacts and resumes.
+    /// A request; the caller answers and resumes.
     ///
     /// A request whose handles ([`Vocab::unread_handles`]) hold unread
     /// bytes, such as a wait, the caller answers itself with
-    /// [`Driver::wake`], the first such handle in order.
+    /// [`Driver::wake`], from the first such handle.
     Yielded(Y),
-    /// The coroutine peeks at the unread bytes of a stream: the caller
-    /// lends them with [`Driver::lend`], reading none.
+    /// A peek at the unread bytes of a stream, which the caller lends with
+    /// [`Driver::lend`].
     Peeking(Handle),
-    /// The coroutine peeks at the unread bytes of a stream, or reads it
-    /// when there are none: the caller lends them with [`Driver::lend`] when
-    /// some are unread or the stream ended, else answers with
-    /// [`Driver::resume`] the read the function builds from the handle.
+    /// A peek, or the read the function builds when nothing is unread and
+    /// the stream did not end.
     ///
-    /// The read is built only when needed, so that this state stays as
-    /// small as the others.
+    /// The read is built only when needed, so this state stays as small as
+    /// the others.
     PeekingOr(Handle, fn(Handle) -> Y),
     /// Terminal yield; by convention `R = Result<Output, Error>`.
     Complete(R),
@@ -91,25 +96,17 @@ fn waker_clone(_: *const ()) -> RawWaker {
 
 fn waker_noop(_: *const ()) {}
 
-/// The vtable of the one waker `Driver::resume` builds per poll.
-static VTABLE: RawWakerVTable =
-    RawWakerVTable::new(waker_clone, waker_noop, waker_noop, waker_noop);
-
-/// The vtable of its clones, which reach no slot.
-static DEAD: RawWakerVTable = RawWakerVTable::new(waker_clone, waker_noop, waker_noop, waker_noop);
-
 /// The state of the slot `cx` was built over.
 ///
-/// Only `Driver::resume` builds a `VTABLE` waker (clones get `DEAD`), living
-/// no longer than its poll, so it points to a live slot. The slot's header,
-/// written before the poll and only read since, forms no reference over it
-/// when read raw, whichever thread reads it. Nothing is read as `Slot<V>`
-/// before the header proves the slot is one.
+/// Only `Driver::resume` builds a `VTABLE` waker, living no longer than its
+/// poll, so it points to a live slot. Its header, written before the poll,
+/// is read raw, forming no reference over the slot: nothing is read as
+/// `Slot<V>` before the header proves the slot is one.
 ///
-/// The `Sync` waker may reach another thread or context during the poll, but
-/// the context `Driver::resume` polls with is neither `Send` nor `Sync`: polled
-/// with it, the caller runs inside that poll, on its thread, and its `'c`
-/// borrow keeps a second access out until this one ends.
+/// The `Sync` waker may reach another thread during the poll, but the
+/// context `Driver::resume` polls with is neither `Send` nor `Sync`: polled
+/// with it, the caller runs on its thread, and its `'c` borrow keeps a
+/// second access out until this one ends.
 fn slot_of<'c, V: Vocab>(cx: &'c mut Context<'_>) -> &'c mut SlotState<V> {
     let here = &raw const *cx as *const ();
     let waker = cx.waker();
@@ -285,11 +282,6 @@ impl<V: Vocab, F> PeekOrRead<V, F> {
 /// Nothing is pinned: the closure moves out, never polled in place.
 impl<V: Vocab, F> Unpin for PeekOrRead<V, F> {}
 
-/// The read a [`PeekOrRead`] falls back on, built only when it does.
-fn read_of<V: Yields<NetRead>>(handle: Handle) -> V::Yield {
-    V::wrap((handle, None))
-}
-
 impl<V, F, T> Future for PeekOrRead<V, F>
 where
     V: Yields<NetRead>,
@@ -318,6 +310,11 @@ where
         let then = this.then.take().expect("polled after completion");
         Poll::Ready(view.map(then))
     }
+}
+
+/// The read a [`PeekOrRead`] falls back on, built only when it does.
+fn read_of<V: Yields<NetRead>>(handle: Handle) -> V::Yield {
+    V::wrap((handle, None))
 }
 
 /// Any future over a vocabulary, seen as a classic coroutine.
@@ -362,12 +359,11 @@ impl<'f, V: Vocab, F: Future + ?Sized> Driver<'f, V, F> {
         self.lend_view(None, view)
     }
 
-    /// Answers the request the coroutine yielded with the unread bytes of
-    /// `handle`, one of its [`Vocab::unread_handles`], and runs the
-    /// coroutine to its next request: the request builds its reply with
-    /// [`Request::wake`].
+    /// Answers the yielded request from the unread bytes of `handle`, one of
+    /// its [`Vocab::unread_handles`], and runs to the next request.
     ///
-    /// The view borrows the caller's buffer for this call only.
+    /// The request builds its reply ([`Request::wake`]) from the view, which
+    /// borrows the caller's buffer for this call only.
     pub fn wake<'r>(
         &mut self,
         handle: Handle,
