@@ -84,13 +84,13 @@ fn a_group_forwards_from_a_vocabulary_embedding_it() {
                 BytesYield::Net(NetYield::Connect(_)) => {
                     answer.reply(BytesOutput::Net(NetOutput::Connect(Ok(Handle(1)))));
                 }
-                BytesYield::Net(NetYield::Write((_, bytes))) => {
-                    written.extend(bytes);
+                BytesYield::Net(NetYield::Write(params)) => {
+                    written.extend(params.bytes);
                     answer.reply(BytesOutput::Net(NetOutput::Write(Ok(()))));
                 }
-                BytesYield::Net(NetYield::Read((handle, _))) => {
-                    answer.spare(handle).unwrap()[..5].copy_from_slice(b"pong\n");
-                    answer.filled(handle, 5);
+                BytesYield::Net(NetYield::Read(params)) => {
+                    answer.spare(params.handle).unwrap()[..5].copy_from_slice(b"pong\n");
+                    answer.filled(params.handle, 5);
                 }
                 BytesYield::Net(_) => panic!("unexpected request"),
             },

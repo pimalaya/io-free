@@ -58,8 +58,12 @@ fn host<F: Future, B: HostBuffers>(
                     asked.push(format!("connect {endpoint:?}"));
                     answer.reply(AppOutput::Connect(Ok(Handle(7))));
                 }
-                AppYield::TlsUpgrade((handle, host, alpn)) => {
-                    asked.push(format!("upgrade {} {host} {alpn:?}", handle.0));
+                AppYield::TlsUpgrade(params) => {
+                    let handle = params.handle.0;
+                    asked.push(format!(
+                        "upgrade {handle} {} {:?}",
+                        params.host, params.alpn
+                    ));
                     answer.reply(AppOutput::TlsUpgrade(Ok(())));
                 }
                 AppYield::Close(handle) => {
@@ -85,18 +89,20 @@ fn host<F: Future, B: HostBuffers>(
                     asked.push(format!("sleep {}", duration.as_secs()));
                     answer.reply(AppOutput::Sleep(Ok(())));
                 }
-                AppYield::Write((handle, pieces)) => {
-                    asked.push(format!("write {} {:?}", handle.0, pieces));
+                AppYield::Write(params) => {
+                    asked.push(format!("write {} {:?}", params.handle.0, params.bytes));
                     answer.reply(AppOutput::Write(Ok(())));
                 }
-                AppYield::Read((handle, timeout)) => {
-                    match timeout {
-                        Some(timeout) => asked.push(format!("read {} {timeout:?}", handle.0)),
-                        None => asked.push(format!("read {}", handle.0)),
+                AppYield::Read(params) => {
+                    match params.timeout {
+                        Some(timeout) => {
+                            asked.push(format!("read {} {timeout:?}", params.handle.0))
+                        }
+                        None => asked.push(format!("read {}", params.handle.0)),
                     }
 
                     let mut answer = answer;
-                    let spare = answer.spare(handle).unwrap();
+                    let spare = answer.spare(params.handle).unwrap();
                     let n = match incoming.next() {
                         Some(byte) => {
                             spare[0] = *byte;
@@ -104,7 +110,7 @@ fn host<F: Future, B: HostBuffers>(
                         }
                         None => 0,
                     };
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
             },
             PumpState::Complete(output) => break output,
@@ -369,14 +375,15 @@ fn the_pump_lends_its_buffers_and_answers_directly() {
     answer.reply(AppOutput::Connect(Ok(Handle(3))));
 
     let PumpState::Yielded {
-        request: AppYield::Read((handle, None)),
+        request: AppYield::Read(params),
         mut answer,
     } = pump.resume()
     else {
         panic!("expected a read");
     };
-    answer.spare(handle).unwrap()[..2].copy_from_slice(b"hi");
-    answer.filled(handle, 2);
+    assert_eq!(params.timeout, None);
+    answer.spare(params.handle).unwrap()[..2].copy_from_slice(b"hi");
+    answer.filled(params.handle, 2);
 
     let PumpState::Complete(output) = pump.resume() else {
         panic!("coroutine still running");
@@ -478,12 +485,12 @@ fn a_full_buffer_fails_the_read() {
     let output = loop {
         match pump.resume() {
             PumpState::Yielded {
-                request: AppYield::Read((handle, _)),
+                request: AppYield::Read(params),
                 mut answer,
-            } => match answer.spare(handle) {
+            } => match answer.spare(params.handle) {
                 Ok(spare) => {
                     spare[0] = b'x';
-                    answer.filled(handle, 1);
+                    answer.filled(params.handle, 1);
                 }
                 Err(err) => answer.fail::<NetRead>(err.into()),
             },
@@ -532,10 +539,10 @@ fn a_failed_write_stops_at_its_chunk() {
                     request: ask,
                     answer,
                 } => {
-                    let AppYield::Write((_, chunk)) = ask else {
+                    let AppYield::Write(params) = ask else {
                         panic!("expected a write");
                     };
-                    asked.push(chunk.len());
+                    asked.push(params.bytes.len());
 
                     if asked.len() == failing + 1 {
                         answer.fail::<NetWrite>(NetError::Interrupted);
@@ -652,10 +659,10 @@ fn a_large_write_is_split_in_chunks() {
         answer,
     } = pump.resume()
     {
-        let AppYield::Write((_, bytes)) = ask else {
+        let AppYield::Write(params) = ask else {
             panic!("expected a write");
         };
-        chunks.push(bytes.len());
+        chunks.push(params.bytes.len());
         answer.reply(AppOutput::Write(Ok(())));
     }
 
@@ -808,13 +815,17 @@ fn a_read_over_no_buffer_fails_as_a_full_buffer() {
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBufferNone::default());
 
     let PumpState::Yielded {
-        request: AppYield::Read((handle, None)),
+        request: AppYield::Read(params),
         mut answer,
     } = pump.resume()
     else {
         panic!("expected a read");
     };
-    let err = answer.spare(handle).map(|spare| spare.len()).unwrap_err();
+    assert_eq!(params.timeout, None);
+    let err = answer
+        .spare(params.handle)
+        .map(|spare| spare.len())
+        .unwrap_err();
     assert_eq!(err, ReadBufferFull(0));
     answer.fail::<NetRead>(err.into());
 
@@ -836,13 +847,14 @@ fn an_end_of_stream_over_no_buffer_ends_the_read() {
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBufferNone::default());
 
     let PumpState::Yielded {
-        request: AppYield::Read((handle, None)),
+        request: AppYield::Read(params),
         answer,
     } = pump.resume()
     else {
         panic!("expected a read");
     };
-    answer.filled(handle, 0);
+    assert_eq!(params.timeout, None);
+    answer.filled(params.handle, 0);
 
     let PumpState::Complete(output) = pump.resume() else {
         panic!("the read was asked again");

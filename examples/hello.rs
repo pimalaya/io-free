@@ -14,13 +14,6 @@ use io_free::{
     vocab::Yields,
 };
 
-vocab! {
-    App, AppYield, AppOutput {
-        Read(NetRead),
-        Write(NetWrite),
-    }
-}
-
 /// The protocol: no socket, no runtime, only requests.
 async fn hello<V>(io: Io<V>, stream: Handle) -> Result<String, NetError>
 where
@@ -37,6 +30,14 @@ where
     .await
 }
 
+// The host I/O vocabulary
+vocab! {
+    App, AppYield, AppOutput {
+        Read(NetRead),
+        Write(NetWrite),
+    }
+}
+
 /// The host: canned bytes here, a `TcpStream` or a tokio socket elsewhere.
 fn main() {
     let mut peer: &[u8] = b"WORLD\r\n";
@@ -51,13 +52,13 @@ fn main() {
                 request,
                 mut answer,
             } => match request {
-                AppYield::Write((_, bytes)) => {
-                    print!("> {}", String::from_utf8_lossy(&bytes));
+                AppYield::Write(params) => {
+                    print!("> {}", String::from_utf8_lossy(&params.bytes));
                     answer.reply(AppOutput::Write(Ok(())));
                 }
-                AppYield::Read((stream, _)) => {
-                    let n = peer.read(answer.spare(stream).unwrap()).unwrap();
-                    answer.filled(stream, n);
+                AppYield::Read(params) => {
+                    let n = peer.read(answer.spare(params.handle).unwrap()).unwrap();
+                    answer.filled(params.handle, n);
                 }
             },
             PumpState::Complete(reply) => break reply,

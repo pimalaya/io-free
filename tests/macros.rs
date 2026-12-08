@@ -204,15 +204,15 @@ fn forward_skips_a_gated_out_entry() {
                 answer,
             } => match ask {
                 OuterYield::Connect(_) => answer.reply(OuterOutput::Connect(Ok(Handle(2)))),
-                OuterYield::Write((_, pieces)) => {
-                    echo.extend(pieces);
+                OuterYield::Write(params) => {
+                    echo.extend(params.bytes);
                     answer.reply(OuterOutput::Write(Ok(())));
                 }
-                OuterYield::Read((handle, _)) => {
+                OuterYield::Read(params) => {
                     let mut answer = answer;
-                    let spare = answer.spare(handle).unwrap();
+                    let spare = answer.spare(params.handle).unwrap();
                     spare[..echo.len()].copy_from_slice(&echo);
-                    answer.filled(handle, echo.len());
+                    answer.filled(params.handle, echo.len());
                 }
                 OuterYield::Close(_) => panic!("unexpected close"),
             },
@@ -244,12 +244,12 @@ fn forward_answers_buffer_full_to_the_inner_read() {
                 request: ask,
                 answer,
             } => {
-                let OuterYield::Read((handle, _)) = ask else {
+                let OuterYield::Read(params) = ask else {
                     panic!("expected a read");
                 };
                 let mut answer = answer;
-                answer.spare(handle).unwrap()[..2].copy_from_slice(b"ab");
-                answer.filled(handle, 2);
+                answer.spare(params.handle).unwrap()[..2].copy_from_slice(b"ab");
+                answer.filled(params.handle, 2);
             }
             PumpState::Complete(output) => break output,
         }
@@ -336,12 +336,12 @@ fn forward_takes_an_empty_spare_for_a_full_buffer() {
                 request: ask,
                 answer,
             } => {
-                let OuterYield::Read((handle, _)) = ask else {
+                let OuterYield::Read(params) = ask else {
                     panic!("expected a read");
                 };
                 let mut answer = answer;
-                answer.spare(handle).unwrap()[..2].copy_from_slice(b"ab");
-                answer.filled(handle, 2);
+                answer.spare(params.handle).unwrap()[..2].copy_from_slice(b"ab");
+                answer.filled(params.handle, 2);
             }
             PumpState::Complete(output) => break output,
         }
@@ -383,11 +383,11 @@ fn forward_closes_the_layer_buffer_and_passes_errors_up() {
                 request: ask,
                 answer,
             } => match ask {
-                OuterYield::Read((handle, _)) if reads == 0 => {
+                OuterYield::Read(params) if reads == 0 => {
                     reads += 1;
                     let mut answer = answer;
-                    answer.spare(handle).unwrap()[0] = b'x';
-                    answer.filled(handle, 1);
+                    answer.spare(params.handle).unwrap()[0] = b'x';
+                    answer.filled(params.handle, 1);
                 }
                 OuterYield::Read(_) => answer.fail::<NetRead>(NetError::Interrupted),
                 OuterYield::Close(_) => answer.reply(OuterOutput::Close(Ok(()))),
@@ -483,12 +483,12 @@ fn a_layer_answers_its_inner_peeks() {
                 request: ask,
                 mut answer,
             } => {
-                let OuterYield::Read((handle, _)) = ask else {
+                let OuterYield::Read(params) = ask else {
                     panic!("expected a read");
                 };
                 reads += 1;
-                answer.spare(handle).unwrap()[..6].copy_from_slice(b"ab\ncd\n");
-                answer.filled(handle, 6);
+                answer.spare(params.handle).unwrap()[..6].copy_from_slice(b"ab\ncd\n");
+                answer.filled(params.handle, 6);
             }
             PumpState::Complete(output) => break output,
         }
@@ -535,13 +535,13 @@ fn layers_in_turn_keep_the_unread_bytes_of_their_stream() {
                 request: ask,
                 mut answer,
             } => {
-                let OuterYield::Read((handle, _)) = ask else {
+                let OuterYield::Read(params) = ask else {
                     panic!("expected a read");
                 };
                 reads += 1;
                 let bytes: &[u8] = if reads == 1 { b"a\nb\n" } else { b"" };
-                answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
-                answer.filled(handle, bytes.len());
+                answer.spare(params.handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                answer.filled(params.handle, bytes.len());
             }
             PumpState::Complete(output) => break output,
         }

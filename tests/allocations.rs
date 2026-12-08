@@ -121,15 +121,15 @@ fn host<F: Future>(coroutine: F, written: &mut Vec<Written>) -> F::Output {
                 request: ask,
                 answer,
             } => {
-                let AppYield::Write((_, bytes)) = ask;
+                let AppYield::Write(params) = ask;
 
                 written.push(Written {
-                    len: bytes.len(),
-                    capacity: bytes.capacity(),
-                    ptr: bytes.as_ptr() as usize,
+                    len: params.bytes.len(),
+                    capacity: params.bytes.capacity(),
+                    ptr: params.bytes.as_ptr() as usize,
                 });
 
-                drop(bytes);
+                drop(params);
                 answer.reply(AppOutput::Write(Ok(())));
             }
             PumpState::Complete(output) => break output,
@@ -234,9 +234,9 @@ fn answer_every<F: Future, B: HostBuffers>(
                 request: ask,
                 mut answer,
             } => match ask {
-                EveryYield::Read((handle, _)) => {
-                    answer.spare(handle).unwrap()[0] = b'x';
-                    answer.filled(handle, 1);
+                EveryYield::Read(params) => {
+                    answer.spare(params.handle).unwrap()[0] = b'x';
+                    answer.filled(params.handle, 1);
                 }
                 EveryYield::Write(_) => {
                     *writes += 1;
@@ -438,8 +438,9 @@ fn answer_datagrams(
                 answer.spare(H).unwrap()[..20].fill(b'x');
                 answer.received(H, peer, 20, Duration::ZERO);
             }
-            PushYield::SendTo((_, _, mut data)) => {
+            PushYield::SendTo(params) => {
                 sent += 1;
+                let mut data = params.datagram;
                 data.clear();
                 answer.reply(PushOutput::SendTo(Ok(data)));
             }

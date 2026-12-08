@@ -202,14 +202,14 @@ fn dropped_pump_mid_request() {
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
     let PumpState::Yielded {
-        request: AppYield::Write((_, pieces)),
+        request: AppYield::Write(params),
         answer: _,
     } = pump.resume()
     else {
         panic!("expected a write");
     };
 
-    assert_eq!(pieces, message);
+    assert_eq!(params.bytes, message);
     drop(pump);
 }
 
@@ -278,19 +278,19 @@ fn endless_peer_fills_the_buffer() {
 
     let full = loop {
         let PumpState::Yielded {
-            request: AppYield::Read((handle, _)),
+            request: AppYield::Read(params),
             mut answer,
         } = pump.resume()
         else {
             panic!("expected a read");
         };
 
-        match answer.spare(handle) {
+        match answer.spare(params.handle) {
             Ok(spare) => {
                 let n = spare.len();
                 spare.fill(b'x');
                 total += n;
-                answer.filled(handle, n);
+                answer.filled(params.handle, n);
             }
             Err(full) => break full,
         }
@@ -366,17 +366,17 @@ fn echo<F: Future>(coroutine: F) -> F::Output {
                 answer,
             } => match ask {
                 WireYield::Connect(_) => answer.reply(WireOutput::Connect(Ok(Handle(0)))),
-                WireYield::Write((_, pieces)) => {
-                    outbox.extend_from_slice(&pieces);
+                WireYield::Write(params) => {
+                    outbox.extend_from_slice(&params.bytes);
                     answer.reply(WireOutput::Write(Ok(())));
                 }
-                WireYield::Read((handle, _)) => {
+                WireYield::Read(params) => {
                     let mut answer = answer;
-                    let spare = answer.spare(handle).unwrap();
+                    let spare = answer.spare(params.handle).unwrap();
                     let n = 1.min(outbox.len()).min(spare.len());
                     spare[..n].copy_from_slice(&outbox[..n]);
                     outbox.drain(..n);
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
             },
             PumpState::Complete(output) => break output,
@@ -468,7 +468,7 @@ fn request_abandoned_within_its_poll() {
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
     let PumpState::Yielded {
-        request: AppYield::Write((_, bytes)),
+        request: AppYield::Write(params),
         answer: _,
     } = pump.resume()
     else {
@@ -476,7 +476,7 @@ fn request_abandoned_within_its_poll() {
     };
 
     let other = vec![b'Q'; 64];
-    assert_eq!(bytes, vec![b'A'; 64]);
+    assert_eq!(params.bytes, vec![b'A'; 64]);
     drop(other);
 }
 
@@ -522,7 +522,7 @@ fn request_leaked_within_its_poll() {
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
     let PumpState::Yielded {
-        request: AppYield::Write((_, bytes)),
+        request: AppYield::Write(params),
         answer: _,
     } = pump.resume()
     else {
@@ -530,7 +530,7 @@ fn request_leaked_within_its_poll() {
     };
 
     let other = vec![b'Q'; 64];
-    assert_eq!(bytes, vec![b'A'; 64]);
+    assert_eq!(params.bytes, vec![b'A'; 64]);
     drop(other);
 }
 
@@ -689,7 +689,11 @@ fn slot_written_while_another_thread_reads_its_header() {
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
     let PumpState::Yielded {
-        request: AppYield::Read((Handle(7), None)),
+        request:
+            AppYield::Read(NetReadParams {
+                handle: Handle(7),
+                timeout: None,
+            }),
         answer: _,
     } = pump.resume()
     else {
@@ -708,7 +712,13 @@ fn reply_of_another_kind_handed_to_a_peek_or_read() {
         panic!("expected a peek or read");
     };
 
-    assert!(matches!(read(Handle(0)), AppYield::Read((Handle(0), None))));
+    assert!(matches!(
+        read(Handle(0)),
+        AppYield::Read(NetReadParams {
+            handle: Handle(0),
+            timeout: None
+        })
+    ));
     driver.resume(Some(AppOutput::Write(Ok(()))));
 }
 

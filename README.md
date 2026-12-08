@@ -1,18 +1,8 @@
 # io-free [![Coverage](https://img.shields.io/codecov/c/github/pimalaya/io-free/master?style=flat&logo=codecov&logoColor=white)](https://codecov.io/gh/pimalaya/io-free) [![Matrix](https://img.shields.io/badge/chat-%23pimalaya-blue?style=flat&logo=matrix&logoColor=white)](https://matrix.to/#/#pimalaya:matrix.org) [![Mastodon](https://img.shields.io/badge/news-%40pimalaya-blue?style=flat&logo=mastodon&logoColor=white)](https://fosstodon.org/@pimalaya) [![Sponsor](https://img.shields.io/badge/sponsor-pink?style=flat&logo=github-sponsors&logoColor=white)](https://pimalaya.org/sponsor/)
 
-Write a network or file protocol once, as plain `async fn`, and run it on any I/O
+I/O-free, runtime-agnostic coroutine core for Rust
 
-A protocol lib usually picks the I/O for you: blocking std, tokio, async-std, etc. Pick one, and users of another need a second implementation, or a runtime they don't want. Tests need a socket, or a mock of one.
-
-With io-free, the protocol code does no I/O at all. It is a plain `async fn` that *asks* for reads and writes (also connections, TLS upgrades, files, the clock, random bytes) and gets the answers back. Whoever runs it does the real I/O:
-
-- a blocking loop over a std `TcpStream`;
-- a tokio task over a tokio socket;
-- a test feeding canned bytes, with no socket at all.
-
-The same protocol code runs in all three, unchanged. No async runtime is needed, and the lib is `no_std` (with `alloc`). Pimalaya's protocol libs are built on it: [io-smtp](https://github.com/pimalaya/io-smtp), [io-imap](https://github.com/pimalaya/io-imap) and the other [`io-*`](https://github.com/pimalaya) crates.
-
-Here is a protocol saying hello and reading the reply line, and the loop running it on canned bytes ([examples/hello.rs](./examples/hello.rs), run it with `cargo run --example hello`):
+The I/O-free pattern is heavily inspired by [Sans I/O](https://sans-io.readthedocs.io/). It lets you write and compose `no_std` coroutines as plain `async fn`, which yield whenever they need I/O and let the host perform it. In other words, `io-free` is a toolkit for runtime-agnostic libraries: no more dependency on `tokio`, `rustls`, `native-tls` and so on. These dependencies stay at the top, in the host (the app), where they belong.
 
 ```rust
 use std::{io::Read, pin::pin};
@@ -25,13 +15,6 @@ use io_free::{
     vocab,
     vocab::Yields,
 };
-
-vocab! {
-    App, AppYield, AppOutput {
-        Read(NetRead),
-        Write(NetWrite),
-    }
-}
 
 /// The protocol: no socket, no runtime, only requests.
 async fn hello<V>(io: Io<V>, stream: Handle) -> Result<String, NetError>
@@ -49,6 +32,14 @@ where
     .await
 }
 
+// The host I/O vocabulary
+vocab! {
+    App, AppYield, AppOutput {
+        Read(NetRead),
+        Write(NetWrite),
+    }
+}
+
 /// The host: canned bytes here, a `TcpStream` or a tokio socket elsewhere.
 fn main() {
     let mut peer: &[u8] = b"WORLD\r\n";
@@ -63,13 +54,13 @@ fn main() {
                 request,
                 mut answer,
             } => match request {
-                AppYield::Write((_, bytes)) => {
-                    print!("> {}", String::from_utf8_lossy(&bytes));
+                AppYield::Write(params) => {
+                    print!("> {}", String::from_utf8_lossy(&params.bytes));
                     answer.reply(AppOutput::Write(Ok(())));
                 }
-                AppYield::Read((stream, _)) => {
-                    let n = peer.read(answer.spare(stream).unwrap()).unwrap();
-                    answer.filled(stream, n);
+                AppYield::Read(params) => {
+                    let n = peer.read(answer.spare(params.handle).unwrap()).unwrap();
+                    answer.filled(params.handle, n);
                 }
             },
             PumpState::Complete(reply) => break reply,
@@ -79,8 +70,6 @@ fn main() {
     println!("< {}", reply.unwrap());
 }
 ```
-
-A real host does the same with its own streams: only the two arms of the `match` change.
 
 ## Table of contents
 
@@ -95,7 +84,7 @@ A real host does the same with its own streams: only the two arms of the `match`
 
 ## Features
 
-- **Protocols as `async fn`**: the code asks for reads and writes, it never touches a socket.
+- **Coroutines as `async fn`**: the code asks for reads and writes, it never touches a socket.
 - **Any I/O**: the same coroutine runs from std, tokio or a test, with no async runtime.
 - **One host for every protocol**: an app lists the requests it answers once, and all its protocols share them.
 - **Built-in requests**: network, files, clock, random bytes and programs, so protocols stay `no_std`.
@@ -108,7 +97,11 @@ See documentation at [docs.rs](https://docs.rs/io-free/latest/io_free).
 
 ## Examples
 
-The hello example lives in [./examples](./examples). The tests demonstrate real usage at [./tests](./tests): layers, datagrams, files, TLS.
+See complete examples at [./examples](./examples).
+
+Have also a look at real-world projects built on top of this library:
+
+- [io-smtp](https://github.com/pimalaya/io-smtp): SMTP client and server library for Rust
 
 ## License
 

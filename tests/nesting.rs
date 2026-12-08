@@ -101,28 +101,27 @@ fn peer<F: Future>(coroutine: F, incoming: &[u8], chunk: usize) -> (F::Output, P
                 request: ask,
                 mut answer,
             } => match ask {
-                LayYield::Read((handle, _)) if incoming.is_empty() => {
+                LayYield::Read(_) if incoming.is_empty() => {
                     peer.asked.push("read");
                     peer.stalled += 1;
-                    let _ = handle;
                     answer.fail::<NetRead>(NetError::Interrupted);
                 }
-                LayYield::Read((handle, _)) => {
+                LayYield::Read(params) => {
                     peer.asked.push("read");
-                    let spare = answer.spare(handle).unwrap();
+                    let spare = answer.spare(params.handle).unwrap();
                     let n = chunk.min(incoming.len()).min(spare.len());
                     spare[..n].copy_from_slice(&incoming[..n]);
                     incoming.drain(..n);
-                    answer.filled(handle, n);
+                    answer.filled(params.handle, n);
                 }
-                LayYield::Write((_, bytes)) => {
+                LayYield::Write(params) => {
                     peer.asked.push("write");
-                    peer.written.extend(bytes);
+                    peer.written.extend(params.bytes);
                     answer.reply(LayOutput::Write(Ok(())));
                 }
-                LayYield::TlsUpgrade((_, host, alpn)) => {
-                    assert_eq!(host, TARGET);
-                    assert_eq!(alpn, [ALPN]);
+                LayYield::TlsUpgrade(params) => {
+                    assert_eq!(params.host, TARGET);
+                    assert_eq!(params.alpn, [ALPN]);
                     peer.asked.push("upgrade");
                     answer.reply(LayOutput::TlsUpgrade(Ok(())));
                 }
@@ -276,14 +275,14 @@ fn the_end_of_the_stream_crosses_the_layers() {
                 request: ask,
                 mut answer,
             } => {
-                let LayYield::Read((handle, _)) = ask else {
+                let LayYield::Read(params) = ask else {
                     panic!("unexpected request");
                 };
 
                 reads += 1;
                 let bytes: &[u8] = if reads == 1 { b"one\ntw" } else { b"" };
-                answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
-                answer.filled(handle, bytes.len());
+                answer.spare(params.handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                answer.filled(params.handle, bytes.len());
             }
             PumpState::Complete(output) => break output,
         }

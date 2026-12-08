@@ -73,15 +73,15 @@ async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
                 request: ask,
                 mut answer,
             } => match ask {
-                LayYield::Write((handle, bytes)) => {
-                    let bytes: Vec<u8> = bytes.iter().map(|byte| byte ^ key).collect();
-                    let written = IO.write(handle, &[&bytes]).await;
+                LayYield::Write(params) => {
+                    let bytes: Vec<u8> = params.bytes.iter().map(|byte| byte ^ key).collect();
+                    let written = IO.write(params.handle, &[&bytes]).await;
                     answer.reply(LayOutput::Write(written));
                 }
-                LayYield::Read((handle, timeout)) => {
+                LayYield::Read(params) => {
                     let decipher = |mut view: ReadView<'_>| {
                         let data = view.data();
-                        let spare = answer.spare(handle)?;
+                        let spare = answer.spare(params.handle)?;
                         let n = data.len().min(spare.len());
 
                         for (to, from) in spare.iter_mut().zip(&data[..n]) {
@@ -92,18 +92,18 @@ async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
                         Ok::<_, ReadBufferFull>(n)
                     };
 
-                    let unread = IO.peek(handle, |view| !view.data().is_empty()).await;
+                    let unread = IO.peek(params.handle, |view| !view.data().is_empty()).await;
 
                     let n = match unread {
-                        true => Ok(IO.peek(handle, decipher).await),
+                        true => Ok(IO.peek(params.handle, decipher).await),
                         false => {
                             let then = |reply: Result<ReadView<'_>, NetError>| reply.map(decipher);
-                            IO.r#yield::<NetRead, _, _>((handle, timeout), then).await
+                            IO.r#yield::<NetRead, _, _>(params, then).await
                         }
                     };
 
                     match n {
-                        Ok(Ok(n)) => answer.filled(handle, n),
+                        Ok(Ok(n)) => answer.filled(params.handle, n),
                         Ok(Err(full)) => answer.fail::<NetRead>(full.into()),
                         Err(err) => answer.fail::<NetRead>(err),
                     }
@@ -151,7 +151,7 @@ fn peer<F: Future>(
                 };
 
                 match ask {
-                    LayYield::Read((handle, _)) => {
+                    LayYield::Read(params) => {
                         peer.asked.push("read");
 
                         if let Some(err) = fault {
@@ -160,16 +160,16 @@ fn peer<F: Future>(
                             peer.stalled += 1;
                             answer.fail::<NetRead>(NetError::Interrupted);
                         } else {
-                            let spare = answer.spare(handle).unwrap();
+                            let spare = answer.spare(params.handle).unwrap();
                             let n = chunk.min(incoming.len()).min(spare.len());
                             spare[..n].copy_from_slice(&incoming[..n]);
                             incoming.drain(..n);
-                            answer.filled(handle, n);
+                            answer.filled(params.handle, n);
                         }
                     }
-                    LayYield::Write((_, bytes)) => {
+                    LayYield::Write(params) => {
                         peer.asked.push("write");
-                        peer.written.extend(bytes);
+                        peer.written.extend(params.bytes);
 
                         match fault {
                             Some(err) => answer.fail::<NetWrite>(err),

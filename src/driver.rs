@@ -14,7 +14,7 @@ use core::{
 };
 
 use crate::{
-    net::{Handle, NetError, NetRead, ReadView},
+    net::{Handle, NetError, NetRead, NetReadParams, ReadView},
     vocab::{Request, Vocab, Yields},
 };
 
@@ -314,7 +314,10 @@ where
 
 /// The read a [`PeekOrRead`] falls back on, built only when it does.
 fn read_of<V: Yields<NetRead>>(handle: Handle) -> V::Yield {
-    V::wrap((handle, None))
+    V::wrap(NetReadParams {
+        handle,
+        timeout: None,
+    })
 }
 
 /// Any future over a vocabulary, seen as a classic coroutine.

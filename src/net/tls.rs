@@ -35,15 +35,26 @@ impl fmt::Display for TlsUpgradeUnread {
 
 impl Error for TlsUpgradeUnread {}
 
+/// What [`NetTlsUpgrade`] asks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetTlsUpgradeParams {
+    /// The stream to upgrade.
+    pub handle: Handle,
+    /// The name the certificate is verified against.
+    pub host: String,
+    /// The protocols offered through ALPN (RFC 7301), most preferred first;
+    /// none skips ALPN.
+    pub alpn: Vec<String>,
+}
+
 /// Upgrades an open stream to TLS, as the client.
 ///
-/// Asks the stream, the certificate name and the protocols offered through
-/// ALPN (RFC 7301), none skipping it. The host verifies this name, never the
-/// one it connected to: a proxy layer knows the target, the host does not.
+/// The host verifies the name asked, never the one it connected to: a proxy
+/// layer knows the target, the host does not.
 pub enum NetTlsUpgrade {}
 
 impl Request for NetTlsUpgrade {
-    type Params = (Handle, String, Vec<String>);
+    type Params = NetTlsUpgradeParams;
     type Output<'a> = Result<(), NetError>;
 
     fn refuse<'a>() -> Option<Self::Output<'a>> {
@@ -51,15 +62,24 @@ impl Request for NetTlsUpgrade {
     }
 }
 
+/// What [`NetTlsAccept`] asks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetTlsAcceptParams {
+    /// The stream to accept TLS on.
+    pub handle: Handle,
+    /// The protocols accepted through ALPN, most preferred first; none skips
+    /// ALPN.
+    pub alpn: Vec<String>,
+}
+
 /// Accepts TLS on an open stream, as the server.
 ///
-/// Asks the stream and the protocols accepted through ALPN, most preferred
-/// first, none skipping it; the host brings its own certificate and key. Out
-/// of the [`Net`](crate::net::Net) group: a client never accepts TLS.
+/// The host brings its own certificate and key. Out of the
+/// [`Net`](crate::net::Net) group: a client never accepts TLS.
 pub enum NetTlsAccept {}
 
 impl Request for NetTlsAccept {
-    type Params = (Handle, Vec<String>);
+    type Params = NetTlsAcceptParams;
     type Output<'a> = Result<(), NetError>;
 
     fn refuse<'a>() -> Option<Self::Output<'a>> {
@@ -83,7 +103,7 @@ impl<V: Vocab> Io<V> {
     {
         self.plaintext_refuse(handle).await?;
 
-        let ask = (handle, host, alpn);
+        let ask = NetTlsUpgradeParams { handle, host, alpn };
         self.r#yield::<NetTlsUpgrade, _, _>(ask, |reply| reply)
             .await
     }
@@ -98,7 +118,7 @@ impl<V: Vocab> Io<V> {
     {
         self.plaintext_refuse(handle).await?;
 
-        let ask = (handle, alpn);
+        let ask = NetTlsAcceptParams { handle, alpn };
         self.r#yield::<NetTlsAccept, _, _>(ask, |reply| reply).await
     }
 

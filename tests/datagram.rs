@@ -269,9 +269,9 @@ fn a_kept_request_never_answered_still_panics() {
 #[test]
 fn a_send_hands_its_buffer_back_and_take_sorts_requests() {
     let coroutine = pin!(async {
-        let (handle, local) = IO.bind("0.0.0.0:0".parse().unwrap()).await?;
-        let buf = IO.send_to(handle, peer(), b"ping".to_vec()).await?;
-        Ok::<_, NetError>((handle, local, buf.capacity()))
+        let bound = IO.bind("0.0.0.0:0".parse().unwrap()).await?;
+        let buf = IO.send_to(bound.handle, peer(), b"ping".to_vec()).await?;
+        Ok::<_, NetError>((bound, buf.capacity()))
     });
     let mut pump = Pump::<Dg, _, _>::new(coroutine, ReadBuffer::new(8, 8));
 
@@ -283,15 +283,22 @@ fn a_send_hands_its_buffer_back_and_take_sorts_requests() {
             } => {
                 let ask = match <Dg as Yields<NetBind>>::take(ask) {
                     Ok(_) => {
-                        answer.reply(DgOutput::Bind(Ok((H, "10.0.0.1:4000".parse().unwrap()))));
+                        let bound = NetBindData {
+                            handle: H,
+                            local: "10.0.0.1:4000".parse().unwrap(),
+                        };
+                        answer.reply(DgOutput::Bind(Ok(bound)));
                         continue;
                     }
                     Err(ask) => ask,
                 };
 
                 match <Dg as Yields<NetSendTo>>::take(ask) {
-                    Ok((handle, to, mut data)) => {
-                        assert_eq!((handle, to, &data[..]), (H, peer(), &b"ping"[..]));
+                    Ok(params) => {
+                        assert_eq!(params.handle, H);
+                        assert_eq!(params.peer, peer());
+                        assert_eq!(params.datagram, b"ping");
+                        let mut data = params.datagram;
                         data.clear();
                         answer.reply(DgOutput::SendTo(Ok(data)));
                     }
@@ -302,8 +309,10 @@ fn a_send_hands_its_buffer_back_and_take_sorts_requests() {
         }
     };
 
-    let (handle, local, capacity) = output.unwrap();
-    assert_eq!((handle, local.port(), capacity), (H, 4000, 4));
+    let (bound, capacity) = output.unwrap();
+    assert_eq!(bound.handle, H);
+    assert_eq!(bound.local.port(), 4000);
+    assert_eq!(capacity, 4);
 }
 
 #[test]

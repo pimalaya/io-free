@@ -157,6 +157,15 @@ impl<'a> ReadView<'a> {
     }
 }
 
+/// What [`NetRead`] asks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NetReadParams {
+    /// The stream to read.
+    pub handle: Handle,
+    /// How long to wait for a first byte; `None` waits as long as it takes.
+    pub timeout: Option<Duration>,
+}
+
 /// Reads more bytes into the host's buffer; replies with every unread byte.
 ///
 /// Past the timeout with no byte, the host answers [`NetError::TimedOut`]. A
@@ -165,7 +174,7 @@ impl<'a> ReadView<'a> {
 pub enum NetRead {}
 
 impl Request for NetRead {
-    type Params = (Handle, Option<Duration>);
+    type Params = NetReadParams;
     type Output<'a> = Result<ReadView<'a>, NetError>;
 
     fn refuse<'a>() -> Option<Self::Output<'a>> {
@@ -173,11 +182,20 @@ impl Request for NetRead {
     }
 }
 
+/// What [`NetWrite`] asks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetWriteParams {
+    /// The stream to write.
+    pub handle: Handle,
+    /// The chunk, at most [`WRITE_CHUNK`] bytes.
+    pub bytes: Vec<u8>,
+}
+
 /// Writes a chunk of at most [`WRITE_CHUNK`] bytes.
 pub enum NetWrite {}
 
 impl Request for NetWrite {
-    type Params = (Handle, Vec<u8>);
+    type Params = NetWriteParams;
     type Output<'a> = Result<(), NetError>;
 
     fn refuse<'a>() -> Option<Self::Output<'a>> {
@@ -348,7 +366,7 @@ impl<V: Vocab> Io<V> {
         F: for<'r> FnOnce(ReadView<'r>) -> T,
     {
         let then = move |reply: Result<ReadView<'_>, NetError>| reply.map(then);
-        Yielding::<V, NetRead, _>::new((handle, timeout), then)
+        Yielding::<V, NetRead, _>::new(NetReadParams { handle, timeout }, then)
     }
 
     /// Writes every piece, in order, copied in chunks of [`WRITE_CHUNK`].
@@ -420,7 +438,12 @@ impl<V: Vocab> Io<V> {
     where
         V: Yields<NetWrite>,
     {
-        Yielding::new((handle, chunk), |reply| reply)
+        let ask = NetWriteParams {
+            handle,
+            bytes: chunk,
+        };
+
+        Yielding::new(ask, |reply| reply)
     }
 
     /// Closes a stream.

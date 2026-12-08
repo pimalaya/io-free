@@ -20,9 +20,6 @@ use crate::{
 /// 8489).
 pub const NET_FILTER_BYTES: usize = 12;
 
-/// The reply of a bind: the socket's handle and its local address.
-type BindOutput = Result<(Handle, SocketAddr), NetError>;
-
 /// Which datagrams a wait takes, as plain data a host or a layer applies
 /// without running the coroutine.
 ///
@@ -103,17 +100,37 @@ impl Default for NetFilter {
     }
 }
 
+/// What [`NetBind`] replies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NetBindData {
+    /// The bound socket.
+    pub handle: Handle,
+    /// The address bound, with the port the host picked for port 0.
+    pub local: SocketAddr,
+}
+
 /// Binds a datagram socket on a local address; replies with its handle and
-/// the address bound (the port the host picked for port 0).
+/// the address bound.
 pub enum NetBind {}
 
 impl Request for NetBind {
     type Params = SocketAddr;
-    type Output<'a> = Result<(Handle, SocketAddr), NetError>;
+    type Output<'a> = Result<NetBindData, NetError>;
 
     fn refuse<'a>() -> Option<Self::Output<'a>> {
         out_of_step()
     }
+}
+
+/// What [`NetSendTo`] asks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetSendToParams {
+    /// The socket to send from.
+    pub handle: Handle,
+    /// The peer to send to.
+    pub peer: SocketAddr,
+    /// The datagram, sent as it is.
+    pub datagram: Vec<u8>,
 }
 
 /// Sends one datagram to a peer, whole or not at all.
@@ -123,7 +140,7 @@ impl Request for NetBind {
 pub enum NetSendTo {}
 
 impl Request for NetSendTo {
-    type Params = (Handle, SocketAddr, Vec<u8>);
+    type Params = NetSendToParams;
     type Output<'a> = Result<Vec<u8>, NetError>;
 
     fn refuse<'a>() -> Option<Self::Output<'a>> {
@@ -164,7 +181,10 @@ macro_rules! datagram_group {
 impl<V: Vocab> Io<V> {
     /// Binds a datagram socket on `local`; gives its handle and the address
     /// bound.
-    pub fn bind(self, local: SocketAddr) -> Yielding<V, NetBind, AsIs<BindOutput>>
+    pub fn bind(
+        self,
+        local: SocketAddr,
+    ) -> Yielding<V, NetBind, AsIs<Result<NetBindData, NetError>>>
     where
         V: Yields<NetBind>,
     {
@@ -182,6 +202,12 @@ impl<V: Vocab> Io<V> {
     where
         V: Yields<NetSendTo>,
     {
-        Yielding::new((handle, peer, datagram), |reply| reply)
+        let ask = NetSendToParams {
+            handle,
+            peer,
+            datagram,
+        };
+
+        Yielding::new(ask, |reply| reply)
     }
 }

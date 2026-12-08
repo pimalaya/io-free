@@ -77,7 +77,7 @@ impl Forward for NetRead {
         W: Yields<Self>,
         B: HostBuffers,
     {
-        let (handle, _) = ask;
+        let handle = ask.handle;
 
         let unread = io.peek(handle, |mut view| {
             match view.data().is_empty() && !view.eof() {
@@ -158,8 +158,7 @@ impl Forward for NetTlsUpgrade {
         W: Yields<Self>,
         B: HostBuffers,
     {
-        let (handle, host, alpn) = ask;
-        let reply = io.tls_upgrade(handle, host, alpn).await;
+        let reply = io.tls_upgrade(ask.handle, ask.host, ask.alpn).await;
         answer.reply(W::reply(reply));
     }
 }
@@ -173,8 +172,7 @@ impl Forward for NetTlsAccept {
         W: Yields<Self>,
         B: HostBuffers,
     {
-        let (handle, alpn) = ask;
-        let reply = io.tls_accept(handle, alpn).await;
+        let reply = io.tls_accept(ask.handle, ask.alpn).await;
         answer.reply(W::reply(reply));
     }
 }

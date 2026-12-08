@@ -68,14 +68,14 @@ impl Host {
         loop {
             match pump.resume() {
                 PumpState::Yielded {
-                    request: AppYield::Write((_, bytes)),
+                    request: AppYield::Write(params),
                     answer,
                 } => {
-                    self.written.extend(bytes);
+                    self.written.extend(params.bytes);
                     answer.reply(AppOutput::Write(Ok(())));
                 }
                 PumpState::Yielded {
-                    request: AppYield::Read((handle, _)),
+                    request: AppYield::Read(params),
                     mut answer,
                 } => {
                     let wire = &self.wire;
@@ -89,8 +89,8 @@ impl Host {
                     });
 
                     let sent = sent.await;
-                    answer.spare(handle).unwrap()[..sent.len()].copy_from_slice(&sent);
-                    answer.filled(handle, sent.len());
+                    answer.spare(params.handle).unwrap()[..sent.len()].copy_from_slice(&sent);
+                    answer.filled(params.handle, sent.len());
                 }
                 PumpState::Complete(output) => break output,
             }
@@ -308,11 +308,11 @@ fn a_pump_nested_in_an_answer_runs() {
     let line = loop {
         match nested.resume() {
             PumpState::Yielded {
-                request: AppYield::Read((handle, _)),
+                request: AppYield::Read(params),
                 mut answer,
             } => {
-                answer.spare(handle).unwrap()[..4].copy_from_slice(b"ok\r\n");
-                answer.filled(handle, 4);
+                answer.spare(params.handle).unwrap()[..4].copy_from_slice(b"ok\r\n");
+                answer.filled(params.handle, 4);
             }
             PumpState::Yielded { .. } => panic!("the nested run wrote"),
             PumpState::Complete(line) => break line,

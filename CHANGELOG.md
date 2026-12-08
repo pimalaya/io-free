@@ -91,6 +91,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING**: The network requests ask named structs instead of tuples, as the filesystem ones do: `NetReadParams { handle, timeout }`, `NetWriteParams { handle, bytes }`, `NetTlsUpgradeParams { handle, host, alpn }`, `NetTlsAcceptParams { handle, alpn }` and `NetSendToParams { handle, peer, datagram }`. `NetBind` replies a `NetBindData { handle, local }`, which `Io::bind` gives. A host reads `params.handle` where it matched `AppYield::Read((handle, _))`; the other `Io` methods keep their signatures.
+
 - **BREAKING**: Moved the requests into modules by concern, the path naming the domain then the target. Every `Io` method now lives beside its requests, with no change to its name or signature. A consumer updates its imports:
 
   - `net::{NetEndpoint, NetProfile, NetConnectTo, NetConnect}` to `net::connect::*`

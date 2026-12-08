@@ -113,11 +113,11 @@ fn a_tls_upgrade_through_a_proxy_names_the_target() {
                     answer.reply(WireOutput::Connect(Ok(Handle(1))));
                 }
                 WireYield::Write(_) => answer.reply(WireOutput::Write(Ok(()))),
-                WireYield::Read((handle, _)) => {
+                WireYield::Read(params) => {
                     let mut answer = answer;
                     let reply = b"HTTP/1.1 200 Connection established\r\n\r\n";
-                    answer.spare(handle).unwrap()[..reply.len()].copy_from_slice(reply);
-                    answer.filled(handle, reply.len());
+                    answer.spare(params.handle).unwrap()[..reply.len()].copy_from_slice(reply);
+                    answer.filled(params.handle, reply.len());
                 }
                 WireYield::TlsUpgrade(ask) => {
                     upgrades.push(ask);
@@ -129,8 +129,13 @@ fn a_tls_upgrade_through_a_proxy_names_the_target() {
     };
 
     output.unwrap();
-    let alpn = vec![String::from("imap")];
-    assert_eq!(upgrades, [(Handle(1), "imap.example.org".into(), alpn)]);
+    let upgrade = NetTlsUpgradeParams {
+        handle: Handle(1),
+        host: "imap.example.org".into(),
+        alpn: vec![String::from("imap")],
+    };
+
+    assert_eq!(upgrades, [upgrade]);
 }
 
 vocab! {
@@ -170,7 +175,7 @@ where
 /// What a host serving `starttls` saw: the accepts it was asked.
 #[derive(Debug, Default)]
 struct Seen {
-    accepts: Vec<(Handle, Vec<String>)>,
+    accepts: Vec<NetTlsAcceptParams>,
 }
 
 /// Drives `coroutine` over `Server`, the client sending `sent` at once.
@@ -183,11 +188,11 @@ fn serve<F: Future<Output = Result<(), NetError>>>(coroutine: F, sent: &[u8]) ->
     let output = loop {
         match pump.resume() {
             PumpState::Yielded { request, answer } => match request {
-                ServerYield::Read((handle, _)) => {
+                ServerYield::Read(params) => {
                     let mut answer = answer;
                     let bytes = sent.take().unwrap_or_default();
-                    answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
-                    answer.filled(handle, bytes.len());
+                    answer.spare(params.handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                    answer.filled(params.handle, bytes.len());
                 }
                 ServerYield::Write(_) => answer.reply(ServerOutput::Write(Ok(()))),
                 ServerYield::TlsAccept(ask) => {
@@ -209,7 +214,13 @@ fn a_server_accepts_tls_with_its_protocols() {
     let (output, seen) = serve(starttls(Io::<Server>::new()), b"STARTTLS\r\n");
 
     output.unwrap();
-    assert_eq!(seen.accepts, [(H, vec![String::from("smtp")])]);
+    assert_eq!(
+        seen.accepts,
+        [NetTlsAcceptParams {
+            handle: H,
+            alpn: vec![String::from("smtp")],
+        }]
+    );
 }
 
 /// A client pipelining plaintext past STARTTLS (CVE-2011-0411): those
@@ -252,7 +263,13 @@ fn a_forwarded_accept_goes_down_as_asked() {
     let (output, seen) = serve(layer, b"STARTTLS\r\n");
 
     output.unwrap();
-    assert_eq!(seen.accepts, [(H, vec![String::from("smtp")])]);
+    assert_eq!(
+        seen.accepts,
+        [NetTlsAcceptParams {
+            handle: H,
+            alpn: vec![String::from("smtp")],
+        }]
+    );
 }
 
 #[test]
