@@ -46,7 +46,15 @@ Run of the plan from 2026-12-09, autonomous (owner: "va en autonomie à travers 
 - unfog 1491102: CalDAV and vdir on the catalogue; a CalDAV net view leaked once per distinct setting for the process.
 - cardamum c59a021, calendula 46fdf35: backends on the catalogue, one `App` per backend beside the library's session; the HTTP hosts and their pumps go.
 
+- linux bbe7790: discovery on one `app!` (net, env), one `AppConfig`, a direct DNS profile; no pump nor host left. 9 tests.
+- neverest 69ba0b7: one `App` per pool client; IMAP bodies through a body module, the `App` rebuilt around each streamed command for the borrowed sink. 806 tests.
+- himalaya 370de9d6: one catalogue, one net profile per backend, secrets resolved once; 2,030 lines of hosts and glue removed. 937 tests.
+- carillon 9a2c859: one `App` per connection with its own net (silence, shutdown), time and watch modules; credentials stay resolved per attempt (daemon spec, owner fix CRL-1: OAuth tokens expire), only the proxy password once per session; the `AUDIO` alarm sound hint is gone. 250 tests, oracle identical.
+
 ## Follow-ups noted
+
+- The environment's proxy, ruled by io-free-hosts: IMAP, SMTP and ManageSieve read only `all_proxy`, HTTPS targets `https_proxy` before `all_proxy`; before, every backend read `all_proxy` then `https_proxy`. A user relying on `https_proxy` alone for IMAP now connects directly (himalaya, neverest flag it BREAKING). To rule.
+- `app!` takes no `cfg` per line: applications repeat their catalogue per feature set (himalaya, sirup, carillon, unfog).
 
 - `App<'a>` borrows its configuration, so an application keeping an `App` beside a long-lived session (REPL, MCP, workers) `Box::leak`s its `NetView`: neverest once per run, unfog once per distinct setting, cardamum and calendula once per backend build (again after a REPL failure), the proxy password inside never zeroized. Root fix to rule: `App::new<'c>(&'c C)` decoupled from the modules' `'a`, a `FromConfig` for `Arc<T>`, and `net::std` viewing an `Arc<NetView>`, so an `App<'static>` needs no leak; every application then swaps its `AsRef<NetView>` for `AsRef<Arc<NetView>>`.
 
