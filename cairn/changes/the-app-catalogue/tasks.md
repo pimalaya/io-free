@@ -1,0 +1,80 @@
+---
+cairn: tasks
+change: the-app-catalogue
+---
+
+# Tasks
+
+Order matters: the spike settles the mechanics before any syntax is frozen, the core lands before the hosts, the libraries lose their clients before io-free-hosts may depend on io-http and io-socks (Cargo refuses the cycle even through optional features), and each application is rewritten once, at the end. Nothing is pushed or published without the owner's grant; the libraries already in production keep their `coroutine-v2` branch.
+
+## 0. Review
+
+- [ ] Owner review of this proposal and of the reversed rulings
+- [ ] Record the reversals in io-proxy's and io-free-hosts' cairns as changes pointing here
+
+## 1. Spike (a lane outside the branches)
+
+Smallest real path: io-smtp's send and himalaya's send, through a SOCKS5 proxy.
+
+- [ ] `Serve<Q>`, `Run`, a minimal `host!` and `app!` on a copy of io-free
+- [ ] A std net module: `NetHostStd` plus a decision coroutine doing direct and SOCKS5, served through a nested pump on the same `App`
+- [ ] Prove the borrows: the outer pump holding its coroutine while the nested pump takes `&mut App`, buffers lent through `Answer::buffers`
+- [ ] `App<'a>` with a borrowed sink, a pool of two `App` on two threads, the `dyn Future` trick keeping one loop per output type
+- [ ] `RunAsync` over a minimal tokio net module, to fix the trait shapes before they freeze
+- [ ] Read the compile errors of a missing module, a duplicated group and a wrong module, and judge them
+- [ ] Write what the spike settled back into proposal.md
+
+## 2. io-free
+
+- [ ] `Serve<Q>` and `ServeAsync<Q>`, `Run` and `RunAsync`
+- [ ] `host!`, exposed
+- [ ] `app!`: the flat catalogue, `App<'a>`, `AppVocab`, `AppYield`, `AppOutput`, `App::new(&config)` bounded by each module's `AsRef<View>`, `impl Run` or `impl RunAsync`, coroutine-backed modules through a nested pump
+- [ ] The macro generating a library's `*Run` and `*RunAsync` extension traits
+- [ ] `EnvGet` and `NotifySend`, with their forwards
+- [ ] Fix the `NetProfile` doc (TLS only)
+- [ ] Tests (tests/macros.rs, a scripted module, a coroutine-backed module, allocation guards), Miri in both models
+- [ ] README and src/lib.rs header on the new model; spec folded; CHANGELOG
+
+## 3. io-free-hosts
+
+- [ ] `Serve` for every host; modules declared with `host!`: `net::std`, `fs::std`, `process::std`, `time::std`, `random`, `env::std`, `notify::*`
+- [ ] `NetHostStd` built from the net module's view: TLS per profile, timeouts; no constructor argument left for an application to pass
+- [ ] The net decision coroutine: direct, SOCKS5 (io-socks), HTTP `CONNECT` (io-http), `System` through `EnvGet`, `no_proxy` as a pure function, then `NetTlsUpgrade` to the target; URL and environment parsing taken back from ccb8bfb src/proxy/
+- [ ] The net module's view type (profiles: TLS, proxy, credentials as `SecretString`)
+- [ ] Notify backends by feature: notify-rust with libdbus (`vendored`), zbus, zbus async, Android
+- [ ] Live proxy tests (Docker SOCKS5 and HTTP proxies) through `app!`, never against a real account
+- [ ] Spec, log, CHANGELOG
+
+## 4. Protocol crates
+
+- [ ] io-socks: new crate from io-proxy's `socks::v5` (no_std, `socks5_connect`, credentials zeroized), tests, CI on the family workflow, cairn, README on io-free's shape; the owner creates the repository
+- [ ] io-http: `http_connect` from io-proxy 6d05b53 (on `http11_headers_read`, `HttpAuthBasic`); `url` made optional so that `http_connect` builds without it; client/std.rs and the pimalaya-stream dependency removed; `HttpRun` and `HttpRunAsync` generated; re-pinned on io-free master
+- [ ] io-proxy: deprecation README pointing at io-socks and io-http, the repository archived after the wave; its 6 local commits never released
+- [ ] io-imap, io-smtp, io-managesieve, io-oauth and every other crate with a client: std clients removed (with their `tls` and `proxy` options), `*Run` and `*RunAsync` generated, session state as a no_std value, re-pinned on io-free master; io-smtp's uncommitted port folded in first
+- [ ] `HttpAuthBasic::new` callers fixed (calendula src/caldav/client.rs:275, cardamum src/carddav/client.rs:304, io-oauth src/client/std.rs:216, linux-old src/sync/connector.rs:453, neverest src/dav/auth.rs:25, io-jmap tests/stalwart.rs:25, io-webdav tests/common/mod.rs:81 and examples/list_calendars.rs:36)
+- [ ] Each crate: spec, log, CHANGELOG
+
+## 5. pimalaya-config
+
+- [ ] `duration` pure no_std
+- [ ] Config loading as a coroutine (`FsFileRead`, `EnvGet`), TOML parsing and deep merge pure
+- [ ] `Secret::Command` as a coroutine yielding `ProcessExec`, resolved once before any session
+- [ ] Notifications through `NotifySend`
+- [ ] The family's proxy and TLS configuration shapes and their projection onto the net module's view, replacing himalaya/src/proxy.rs and carillon/src/config/proxy.rs
+- [ ] Spec, log, CHANGELOG
+
+## 6. Applications
+
+One rewrite each: `app!`, `App::new(&config)`, controllers on `app.run` or the extension traits, pump loops, host construction and proxy glue removed, pins moved from pimalaya-stream to io-free-hosts.
+
+- [ ] himalaya first, as the reference
+- [ ] neverest, with its pool as N `App`
+- [ ] calendula, cardamum, carillon, comodoro, ortie, sirup, unfog, mml, journal
+- [ ] android and linux, the origin of this change
+- [ ] Each: cairn, CHANGELOG
+
+## 7. Close
+
+- [ ] pimalaya/stream's remote `coroutine-v2` deleted and the repository archived, once no pin remains; pimalaya-stream deprecated on crates.io at the next release
+- [ ] io-free's `coroutine-v2` branch deleted, with the owner
+- [ ] Log and archive this change
