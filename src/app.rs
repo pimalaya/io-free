@@ -1,0 +1,625 @@
+//! # Application catalogue
+//!
+//! What a module is ([`Module`]) and serves ([`Serve`], [`ServeAsync`]),
+//! and the macros declaring an application's flat catalogue of modules,
+//! [`app!`](crate::app!) and [`app_async!`](crate::app_async!).
+//!
+//! A module is plain Rust: it implements [`Module`] and [`Serve`] (or
+//! [`ServeAsync`]), and the Rust module holding it exports two aliases the
+//! catalogue reads, the slot written only there ([`slot`](crate::slot)):
+//!
+//! ```rust,ignore
+//! pub type Module<'a> = NetModule<'a>;
+//! pub type Slot = io_free::slot::Net;
+//! ```
+//!
+//! A module may answer through a coroutine of its own ([`Serve::front`]),
+//! run in a nested pump dispatched by the same catalogue over the read
+//! buffers lent by the outer answer. Every request goes through its
+//! module's front, at any depth: a front asks a lower request its module
+//! serves plainly, such as [`NetOpen`] for a [`NetConnect`], never the one
+//! it fronts, or it nests itself until the stack overflows.
+//!
+//! [`NetConnect`]: crate::net::connect::NetConnect
+//! [`NetOpen`]: crate::net::connect::NetOpen
+
+use core::future::{Future, Pending};
+
+use alloc::boxed::Box;
+
+use crate::{buffer::HostBuffers, io::Io, pump::Answer, vocab::Vocab};
+
+/// The capacity each stream's read buffer of an `App` starts with.
+pub const READ_CAPACITY: usize = 4 * 1024;
+
+/// The most each stream's read buffer of an `App` grows to, unless the
+/// application sizes `App::buffers` itself.
+pub const READ_LIMIT: usize = 1024 * 1024;
+
+/// A module of a catalogue, filling the slot exported beside it as `Slot`.
+pub trait Module<'a>: Sized {
+    /// What it serves: a request, or a group such as
+    /// [`Net`](crate::net::Net).
+    type Vocab: Vocab;
+
+    /// What it is built from: `&'a View` for a view the application's
+    /// configuration projects onto (`AsRef<View>`), `()` for nothing.
+    type View;
+
+    /// Builds the module.
+    fn new(view: Self::View) -> Self;
+}
+
+/// A module's [`Module::View`], taken from the application's configuration.
+pub trait FromConfig<'a, C: ?Sized> {
+    /// Takes the view out of `config`.
+    fn from_config(config: &'a C) -> Self;
+}
+
+/// No view: any configuration builds it.
+impl<'a, C: ?Sized> FromConfig<'a, C> for () {
+    fn from_config(_: &'a C) -> Self {}
+}
+
+/// A borrowed view: the configuration projects onto it.
+impl<'a, C, T> FromConfig<'a, C> for &'a T
+where
+    C: ?Sized + AsRef<T>,
+    T: ?Sized,
+{
+    fn from_config(config: &'a C) -> Self {
+        config.as_ref()
+    }
+}
+
+/// The vocabulary module `M` serves.
+pub type VocabOf<'a, M> = <M as Module<'a>>::Vocab;
+
+/// The box a nested front run of [`app_async!`](crate::app_async!) is
+/// pinned in, so that an application need not name `alloc`.
+#[doc(hidden)]
+pub type Boxed<T> = Box<T>;
+
+/// A module answers `Q`, a request or a group, for the vocabulary `V`,
+/// blocking.
+pub trait Serve<Q: Vocab, V: Vocab> {
+    /// Answers `ask` through `answer`, once.
+    fn serve<B: HostBuffers>(&mut self, ask: Q::Yield, answer: Answer<'_, V, B>);
+
+    /// The coroutine answering `ask`, or `ask` back for [`Self::serve`].
+    ///
+    /// None by default. The coroutine borrows nothing of the module: the
+    /// catalogue runs it while every module, this one included, may be
+    /// asked.
+    fn front(
+        &self,
+        io: Io<V>,
+        ask: Q::Yield,
+    ) -> Result<impl Future<Output = V::Output<'static>> + use<Self, Q, V>, Q::Yield> {
+        let _ = io;
+        Err::<Pending<V::Output<'static>>, _>(ask)
+    }
+}
+
+/// A module answers `Q`, a request or a group, for the vocabulary `V`,
+/// asynchronously.
+///
+/// A plain `async fn`: only the catalogue calls it, on concrete types, so
+/// the future's `Send` is seen through; a `+ Send` here would bound every
+/// host's buffers.
+#[allow(async_fn_in_trait)]
+pub trait ServeAsync<Q: Vocab, V: Vocab> {
+    /// Answers `ask` through `answer`, once.
+    async fn serve<B: HostBuffers>(&mut self, ask: Q::Yield, answer: Answer<'_, V, B>);
+
+    /// The coroutine answering `ask`, or `ask` back for [`Self::serve`], as
+    /// [`Serve::front`].
+    fn front(
+        &self,
+        io: Io<V>,
+        ask: Q::Yield,
+    ) -> Result<impl Future<Output = V::Output<'static>> + use<Self, Q, V>, Q::Yield> {
+        let _ = io;
+        Err::<Pending<V::Output<'static>>, _>(ask)
+    }
+}
+
+/// An application's vocabulary holding a module in slot `S`, written by the
+/// catalogue per module.
+pub trait Slot<S>: Vocab {
+    /// What that module serves.
+    type Vocab: Vocab;
+
+    /// Puts the module's request in the application's sum.
+    fn wrap(ask: <Self::Vocab as Vocab>::Yield) -> Self::Yield;
+
+    /// Takes the module's output out of the application's sum.
+    fn unwrap<'a>(reply: Self::Output<'a>) -> Option<<Self::Vocab as Vocab>::Output<'a>>;
+
+    /// Puts the module's output in the application's sum.
+    fn reply<'a>(reply: <Self::Vocab as Vocab>::Output<'a>) -> Self::Output<'a>;
+
+    /// Takes the module's request out of the application's sum.
+    fn take(ask: Self::Yield) -> Result<<Self::Vocab as Vocab>::Yield, Self::Yield>;
+}
+
+/// Declares an application's flat catalogue, one module per line, run
+/// blocking ([`Run`](crate::run::Run)).
+///
+/// Each path names a Rust module exporting `Module<'a>` and `Slot`.
+/// Generates `App<'a>` (the modules and the read buffers), `AppModules`,
+/// the vocabulary `AppVocab` with its sums `AppYield` and `AppOutput`,
+/// `App::new(&config)`, `App::close` and `Run` for `App`.
+///
+/// ```rust,ignore
+/// io_free::app! {
+///     net: io_free_hosts::net::std;
+///     env: io_free_hosts::env::std;
+/// }
+/// ```
+#[macro_export]
+macro_rules! app {
+    ($($f:ident : $($p:ident)::+ ;)+) => {
+        $crate::app!(@catalogue $($f: $($p)::+;)+);
+        $crate::app!(@blocking $($f: $($p)::+;)+);
+    };
+    (@catalogue $($f:ident : $($p:ident)::+ ;)+) => {
+        $(
+            const _: () = {
+                #[allow(unused_imports)]
+                use $($p)::+::{Module as _, Slot as _};
+            };
+        )+
+
+        /// The application's vocabulary.
+        pub struct AppVocab;
+
+        /// Every request of the application, one variant per module.
+        #[allow(non_camel_case_types, missing_docs)]
+        pub enum AppYield {
+            $(
+                $f(
+                    <$crate::app::VocabOf<'static, $($p)::+::Module<'static>>
+                        as $crate::vocab::Vocab>::Yield,
+                ),
+            )+
+        }
+
+        /// Every output of the application, one variant per module.
+        #[allow(non_camel_case_types, missing_docs)]
+        pub enum AppOutput<'o> {
+            $(
+                $f(
+                    <$crate::app::VocabOf<'static, $($p)::+::Module<'static>>
+                        as $crate::vocab::Vocab>::Output<'o>,
+                ),
+            )+
+            #[doc(hidden)]
+            __Never(::core::convert::Infallible, ::core::marker::PhantomData<&'o ()>),
+        }
+
+        impl $crate::vocab::Vocab for AppVocab {
+            type Yield = AppYield;
+            type Output<'o> = AppOutput<'o>;
+
+            fn unread_handles(ask: &AppYield) -> &[$crate::net::Handle] {
+                match ask {
+                    $(
+                        AppYield::$f(ask) => <
+                            $crate::app::VocabOf<'static, $($p)::+::Module<'static>>
+                                as $crate::vocab::Vocab
+                        >::unread_handles(ask),
+                    )+
+                }
+            }
+
+            fn handles(ask: &AppYield) -> &[$crate::net::Handle] {
+                match ask {
+                    $(
+                        AppYield::$f(ask) => <
+                            $crate::app::VocabOf<'static, $($p)::+::Module<'static>>
+                                as $crate::vocab::Vocab
+                        >::handles(ask),
+                    )+
+                }
+            }
+
+            fn closes(ask: &AppYield) -> ::core::option::Option<$crate::net::Handle> {
+                match ask {
+                    $(
+                        AppYield::$f(ask) => <
+                            $crate::app::VocabOf<'static, $($p)::+::Module<'static>>
+                                as $crate::vocab::Vocab
+                        >::closes(ask),
+                    )+
+                }
+            }
+
+            fn refuse(
+                ask: &AppYield,
+                err: $crate::net::NetError,
+            ) -> ::core::option::Option<AppOutput<'static>> {
+                match ask {
+                    $(
+                        AppYield::$f(ask) => <
+                            $crate::app::VocabOf<'static, $($p)::+::Module<'static>>
+                                as $crate::vocab::Vocab
+                        >::refuse(ask, err).map(AppOutput::$f),
+                    )+
+                }
+            }
+        }
+
+        $(
+            impl $crate::app::Slot<$($p)::+::Slot> for AppVocab {
+                type Vocab = $crate::app::VocabOf<'static, $($p)::+::Module<'static>>;
+
+                fn wrap(
+                    ask: <$crate::app::VocabOf<'static, $($p)::+::Module<'static>>
+                        as $crate::vocab::Vocab>::Yield,
+                ) -> AppYield {
+                    AppYield::$f(ask)
+                }
+
+                #[allow(unreachable_patterns)]
+                fn unwrap<'o>(
+                    reply: <AppVocab as $crate::vocab::Vocab>::Output<'o>,
+                ) -> ::core::option::Option<
+                    <$crate::app::VocabOf<'static, $($p)::+::Module<'static>>
+                        as $crate::vocab::Vocab>::Output<'o>,
+                > {
+                    match reply {
+                        AppOutput::$f(reply) => ::core::option::Option::Some(reply),
+                        _ => ::core::option::Option::None,
+                    }
+                }
+
+                fn reply<'o>(
+                    reply: <$crate::app::VocabOf<'static, $($p)::+::Module<'static>>
+                        as $crate::vocab::Vocab>::Output<'o>,
+                ) -> AppOutput<'o> {
+                    AppOutput::$f(reply)
+                }
+
+                #[allow(unreachable_patterns)]
+                fn take(
+                    ask: AppYield,
+                ) -> ::core::result::Result<
+                    <$crate::app::VocabOf<'static, $($p)::+::Module<'static>>
+                        as $crate::vocab::Vocab>::Yield,
+                    AppYield,
+                > {
+                    match ask {
+                        AppYield::$f(ask) => ::core::result::Result::Ok(ask),
+                        ask => ::core::result::Result::Err(ask),
+                    }
+                }
+            }
+        )+
+
+        impl<Q> $crate::vocab::Yields<Q> for AppVocab
+        where
+            Q: $crate::slot::Route,
+            AppVocab: $crate::app::Slot<Q::Slot>,
+            <AppVocab as $crate::app::Slot<Q::Slot>>::Vocab: $crate::vocab::Yields<Q>,
+        {
+            fn wrap(ask: Q::Params) -> AppYield {
+                <AppVocab as $crate::app::Slot<Q::Slot>>::wrap(
+                    <<AppVocab as $crate::app::Slot<Q::Slot>>::Vocab
+                        as $crate::vocab::Yields<Q>>::wrap(ask),
+                )
+            }
+
+            fn unwrap<'o>(
+                reply: <AppVocab as $crate::vocab::Vocab>::Output<'o>,
+            ) -> ::core::option::Option<Q::Output<'o>> {
+                <AppVocab as $crate::app::Slot<Q::Slot>>::unwrap(reply).and_then(
+                    <<AppVocab as $crate::app::Slot<Q::Slot>>::Vocab
+                        as $crate::vocab::Yields<Q>>::unwrap,
+                )
+            }
+
+            fn reply<'o>(reply: Q::Output<'o>) -> AppOutput<'o> {
+                <AppVocab as $crate::app::Slot<Q::Slot>>::reply(
+                    <<AppVocab as $crate::app::Slot<Q::Slot>>::Vocab
+                        as $crate::vocab::Yields<Q>>::reply(reply),
+                )
+            }
+
+            fn take(ask: AppYield) -> ::core::result::Result<Q::Params, AppYield> {
+                let ask = <AppVocab as $crate::app::Slot<Q::Slot>>::take(ask)?;
+                <<AppVocab as $crate::app::Slot<Q::Slot>>::Vocab
+                    as $crate::vocab::Yields<Q>>::take(ask)
+                    .map_err(<AppVocab as $crate::app::Slot<Q::Slot>>::wrap)
+            }
+        }
+
+        /// The modules of the catalogue, one field per line.
+        pub struct AppModules<'a> {
+            $(
+                #[allow(missing_docs)]
+                pub $f: $($p)::+::Module<'a>,
+            )+
+            lifetime: ::core::marker::PhantomData<&'a ()>,
+        }
+
+        /// The application: its modules and the read buffers.
+        pub struct App<'a> {
+            /// The modules, each built from its view of the configuration.
+            pub modules: AppModules<'a>,
+            /// One read buffer per stream, from io-free's `READ_CAPACITY`
+            /// up to its `READ_LIMIT`, unless replaced before a run.
+            pub buffers: $crate::buffer::ReadBuffers,
+        }
+
+        impl<'a> App<'a> {
+            /// Builds every module from its view of `config`.
+            pub fn new<C>(config: &'a C) -> Self
+            where
+                C: ?Sized,
+                $(
+                    <$($p)::+::Module<'a> as $crate::app::Module<'a>>::View:
+                        $crate::app::FromConfig<'a, C>,
+                )+
+            {
+                Self {
+                    modules: AppModules {
+                        $(
+                            $f: <$($p)::+::Module<'a> as $crate::app::Module<'a>>::new(
+                                $crate::app::FromConfig::from_config(config),
+                            ),
+                        )+
+                        lifetime: ::core::marker::PhantomData,
+                    },
+                    buffers: $crate::buffer::ReadBuffers::new(
+                        $crate::app::READ_CAPACITY,
+                        $crate::app::READ_LIMIT,
+                    ),
+                }
+            }
+        }
+    };
+    (@blocking $($f:ident : $($p:ident)::+ ;)+) => {
+        impl<'a> App<'a> {
+            /// Closes a stream and forgets its buffer, clearing its
+            /// out-of-step mark even when the host failed to close it.
+            pub fn close(
+                &mut self,
+                handle: $crate::net::Handle,
+            ) -> ::core::result::Result<(), $crate::net::NetError>
+            where
+                for<'x> AppVocab: $crate::vocab::Yields<$crate::net::NetClose>,
+            {
+                let closed = $crate::run::Run::run(self, |io| io.close(handle));
+                $crate::buffer::HostBuffers::remove(&mut self.buffers, handle);
+                closed
+            }
+        }
+
+        impl<'a> AppModules<'a> {
+            fn dispatch(
+                &mut self,
+                ask: AppYield,
+                answer: $crate::pump::Answer<'_, AppVocab, &mut $crate::buffer::ReadBuffers>,
+            ) {
+                match ask {
+                    $(
+                        AppYield::$f(ask) => {
+                            let front = <
+                                $($p)::+::Module<'a> as $crate::app::Serve<
+                                    $crate::app::VocabOf<'a, $($p)::+::Module<'a>>,
+                                    AppVocab,
+                                >
+                            >::front(&self.$f, $crate::io::Io::new(), ask);
+
+                            match front {
+                                ::core::result::Result::Ok(coroutine) => {
+                                    let coroutine = ::core::pin::pin!(coroutine);
+                                    let mut answer = answer;
+                                    let output = self.nested(coroutine, &mut **answer.buffers());
+                                    answer.reply(output);
+                                }
+                                ::core::result::Result::Err(ask) => <
+                                    $($p)::+::Module<'a> as $crate::app::Serve<
+                                        $crate::app::VocabOf<'a, $($p)::+::Module<'a>>,
+                                        AppVocab,
+                                    >
+                                >::serve(&mut self.$f, ask, answer),
+                            }
+                        }
+                    )+
+                }
+            }
+
+            fn nested(
+                &mut self,
+                coroutine: ::core::pin::Pin<
+                    &mut (dyn ::core::future::Future<Output = AppOutput<'static>> + '_)
+                >,
+                buffers: &mut $crate::buffer::ReadBuffers,
+            ) -> AppOutput<'static> {
+                let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, buffers);
+
+                loop {
+                    match pump.resume() {
+                        $crate::pump::PumpState::Yielded { request, answer } => {
+                            self.dispatch(request, answer);
+                        }
+                        $crate::pump::PumpState::Complete(output) => break output,
+                    }
+                }
+            }
+        }
+
+        impl<'a> $crate::run::Run for App<'a> {
+            type Vocab = AppVocab;
+
+            fn pump<T>(
+                &mut self,
+                coroutine: ::core::pin::Pin<&mut (dyn ::core::future::Future<Output = T> + '_)>,
+            ) -> T {
+                let Self { modules, buffers } = self;
+                let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, buffers);
+
+                loop {
+                    match pump.resume() {
+                        $crate::pump::PumpState::Yielded { request, answer } => {
+                            modules.dispatch(request, answer);
+                        }
+                        $crate::pump::PumpState::Complete(output) => break output,
+                    }
+                }
+            }
+        }
+    };
+    (@async $($f:ident : $($p:ident)::+ ;)+) => {
+        impl<'a> App<'a> {
+            /// Closes a stream and forgets its buffer, clearing its
+            /// out-of-step mark even when the host failed to close it.
+            pub async fn close(
+                &mut self,
+                handle: $crate::net::Handle,
+            ) -> ::core::result::Result<(), $crate::net::NetError>
+            where
+                for<'x> AppVocab: $crate::vocab::Yields<$crate::net::NetClose>,
+            {
+                let closed = $crate::run::RunAsync::run(self, |io| io.close(handle)).await;
+                $crate::buffer::HostBuffers::remove(&mut self.buffers, handle);
+                closed
+            }
+
+            async fn pump<T>(
+                &mut self,
+                coroutine: ::core::pin::Pin<
+                    &mut (dyn ::core::future::Future<Output = T> + ::core::marker::Send + '_)
+                >,
+            ) -> T {
+                let Self { modules, buffers } = self;
+                let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, buffers);
+
+                loop {
+                    let (request, answer) = match pump.resume() {
+                        $crate::pump::PumpState::Yielded { request, answer } => (request, answer),
+                        $crate::pump::PumpState::Complete(output) => break output,
+                    };
+
+                    modules.dispatch(request, answer).await;
+                }
+            }
+        }
+
+        impl<'a> AppModules<'a> {
+            async fn dispatch(
+                &mut self,
+                ask: AppYield,
+                answer: $crate::pump::Answer<'_, AppVocab, &mut $crate::buffer::ReadBuffers>,
+            ) {
+                match ask {
+                    $(
+                        AppYield::$f(ask) => {
+                            let front = <
+                                $($p)::+::Module<'a> as $crate::app::ServeAsync<
+                                    $crate::app::VocabOf<'a, $($p)::+::Module<'a>>,
+                                    AppVocab,
+                                >
+                            >::front(&self.$f, $crate::io::Io::new(), ask);
+
+                            match front {
+                                ::core::result::Result::Ok(coroutine) => {
+                                    let mut answer = answer;
+                                    let output = self
+                                        .nested(coroutine, &mut **answer.buffers())
+                                        .await;
+                                    answer.reply(output);
+                                }
+                                ::core::result::Result::Err(ask) => {
+                                    <
+                                        $($p)::+::Module<'a> as $crate::app::ServeAsync<
+                                            $crate::app::VocabOf<'a, $($p)::+::Module<'a>>,
+                                            AppVocab,
+                                        >
+                                    >::serve(&mut self.$f, ask, answer)
+                                    .await
+                                }
+                            }
+                        }
+                    )+
+                }
+            }
+
+            fn nested<'b, C>(
+                &'b mut self,
+                coroutine: C,
+                buffers: &'b mut $crate::buffer::ReadBuffers,
+            ) -> ::core::pin::Pin<
+                $crate::app::Boxed<
+                    dyn ::core::future::Future<Output = AppOutput<'static>>
+                        + ::core::marker::Send
+                        + 'b,
+                >,
+            >
+            where
+                C: ::core::future::Future<Output = AppOutput<'static>>
+                    + ::core::marker::Send
+                    + 'b,
+            {
+                $crate::app::Boxed::pin(async move {
+                    let coroutine = ::core::pin::pin!(coroutine);
+                    let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, buffers);
+
+                    loop {
+                        let (request, answer) = match pump.resume() {
+                            $crate::pump::PumpState::Yielded { request, answer } => {
+                                (request, answer)
+                            }
+                            $crate::pump::PumpState::Complete(output) => break output,
+                        };
+
+                        self.dispatch(request, answer).await;
+                    }
+                })
+            }
+        }
+
+        impl<'a> $crate::run::RunAsync for App<'a> {
+            type Vocab = AppVocab;
+
+            fn run<F, Fut>(
+                &mut self,
+                f: F,
+            ) -> impl ::core::future::Future<Output = Fut::Output> + ::core::marker::Send
+            where
+                F: FnOnce($crate::io::Io<AppVocab>) -> Fut,
+                Fut: ::core::future::Future + ::core::marker::Send,
+            {
+                let coroutine = f($crate::io::Io::new());
+
+                async move {
+                    let coroutine = ::core::pin::pin!(coroutine);
+                    self.pump(coroutine).await
+                }
+            }
+        }
+    };
+}
+
+/// Declares an application's flat catalogue as [`app!`](crate::app!) does,
+/// run asynchronously ([`RunAsync`](crate::run::RunAsync)).
+///
+/// Every module implements [`ServeAsync`]. `App::close` is an `async fn`,
+/// and each front run is boxed once: the nested dispatch is a recursive
+/// future.
+///
+/// ```rust,ignore
+/// io_free::app_async! {
+///     net: io_free_hosts::net::tokio;
+///     env: io_free_hosts::env::std;
+/// }
+/// ```
+#[macro_export]
+macro_rules! app_async {
+    ($($f:ident : $($p:ident)::+ ;)+) => {
+        $crate::app!(@catalogue $($f: $($p)::+;)+);
+        $crate::app!(@async $($f: $($p)::+;)+);
+    };
+}

@@ -240,3 +240,5 @@ fn wake_reply<'b, V: Yields<NetWait>>(viewed: Viewed, view: ReadView<'b>) -> V::
         woken,
     }))
 }
+
+crate::slot::route!(Datagram: NetWait);

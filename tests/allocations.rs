@@ -517,3 +517,141 @@ fn a_wait_on_unread_bytes_allocates_nothing() {
 
     assert_eq!((heap.allocs, heap.reallocs), (0, 0), "{heap:?}");
 }
+
+/// A clock answering from a fixed time, blocking.
+mod clock {
+    use std::time::Duration;
+
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        pump::Answer,
+        slot,
+        time::*,
+        vocab::Yields,
+    };
+
+    /// Always 42 seconds in.
+    pub struct Clock;
+
+    impl app::Module<'_> for Clock {
+        type Vocab = Time;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self
+        }
+    }
+
+    impl<V: TimeIo> Serve<Time, V> for Clock {
+        fn serve<B: HostBuffers>(&mut self, ask: TimeYield, answer: Answer<'_, V, B>) {
+            match ask {
+                TimeYield::Now(()) => {
+                    answer.reply(<V as Yields<TimeNow>>::reply(Duration::from_secs(42)))
+                }
+                TimeYield::Sleep(_) => answer.reply(<V as Yields<TimeSleep>>::reply(Ok(()))),
+            }
+        }
+    }
+
+    /// The module `app!` reads.
+    pub type Module<'a> = Clock;
+
+    /// Its slot.
+    pub type Slot = slot::Time;
+}
+
+/// A stamp request, answered by a front asking the clock.
+mod stamp {
+    use std::{future::Future, time::Duration};
+
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        io::Io,
+        pump::Answer,
+        slot::Route,
+        time::TimeNow,
+        vocab::{Request, Yields},
+    };
+
+    /// The time a request was stamped.
+    pub enum Stamp {}
+
+    impl Request for Stamp {
+        type Params = ();
+        type Output<'a> = Duration;
+    }
+
+    impl Route for Stamp {
+        type Slot = Stamp;
+    }
+
+    /// Serves every stamp through its front.
+    pub struct Stamper;
+
+    impl app::Module<'_> for Stamper {
+        type Vocab = Stamp;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self
+        }
+    }
+
+    impl<V: Yields<Stamp> + Yields<TimeNow>> Serve<Stamp, V> for Stamper {
+        fn serve<B: HostBuffers>(&mut self, (): (), _: Answer<'_, V, B>) {
+            panic!("a stamp reached the plain host");
+        }
+
+        fn front(
+            &self,
+            io: Io<V>,
+            (): (),
+        ) -> Result<impl Future<Output = V::Output<'static>> + use<V>, ()> {
+            Ok(async move { <V as Yields<Stamp>>::reply(io.now().await) })
+        }
+    }
+
+    /// The module `app!` reads.
+    pub type Module<'a> = Stamper;
+
+    /// Its slot: the request itself.
+    pub type Slot = Stamp;
+}
+
+mod catalogue {
+    io_free::app! {
+        time: crate::clock;
+        stamp: crate::stamp;
+    }
+}
+
+/// A run on a catalogue allocates nothing of its own, a nested front run
+/// included: its pump lives on the stack of the dispatch.
+#[test]
+fn a_catalogue_run_allocates_nothing() {
+    use io_free::run::Run;
+
+    let mut app = catalogue::App::new(&());
+
+    let (stamps, heap) = count(|| {
+        app.run(|io| async move {
+            let now = io.now().await;
+            io.sleep(Duration::from_secs(1)).await.unwrap();
+            let stamp = io.r#yield::<stamp::Stamp, _, _>((), |stamp| stamp).await;
+            (now, stamp)
+        })
+    });
+
+    let secs = Duration::from_secs(42);
+    assert_eq!(stamps, (secs, secs));
+    assert_eq!(
+        heap,
+        Heap {
+            allocs: 0,
+            reallocs: 0,
+            peak: 0
+        }
+    );
+}

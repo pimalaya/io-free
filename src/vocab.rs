@@ -104,6 +104,48 @@ pub trait Yields<Q: Request>: Vocab {
     fn take(ask: Self::Yield) -> Result<Q::Params, Self::Yield>;
 }
 
+/// A request is the vocabulary of itself alone: a module serving one
+/// request names it as its vocabulary.
+impl<Q: Request> Vocab for Q {
+    type Yield = Q::Params;
+    type Output<'a> = Q::Output<'a>;
+
+    fn unread_handles(ask: &Q::Params) -> &[Handle] {
+        Q::unread_handles(ask)
+    }
+
+    fn handles(ask: &Q::Params) -> &[Handle] {
+        Q::handles(ask)
+    }
+
+    fn closes(ask: &Q::Params) -> Option<Handle> {
+        Q::closes(ask)
+    }
+
+    fn refuse(_: &Q::Params, err: NetError) -> Option<Q::Output<'static>> {
+        Q::refuse(err)
+    }
+}
+
+/// A request yields itself.
+impl<Q: Request> Yields<Q> for Q {
+    fn wrap(ask: Q::Params) -> Q::Params {
+        ask
+    }
+
+    fn unwrap<'a>(reply: Q::Output<'a>) -> Option<Q::Output<'a>> {
+        Some(reply)
+    }
+
+    fn reply<'a>(reply: Q::Output<'a>) -> Q::Output<'a> {
+        reply
+    }
+
+    fn take(ask: Q::Params) -> Result<Q::Params, Q::Params> {
+        Ok(ask)
+    }
+}
+
 /// Generates an application's vocabulary and its yield and output sums.
 ///
 /// An entry, `#[cfg]` allowed, is a request or `Name(group path)`, a group in

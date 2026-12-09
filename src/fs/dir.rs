@@ -119,3 +119,5 @@ impl<V: Vocab> Io<V> {
         Yielding::new(path.into(), |reply| reply)
     }
 }
+
+crate::slot::route!(Fs: FsDirRead, FsDirCreate, FsDirRemove, FsDirSync);

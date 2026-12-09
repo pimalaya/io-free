@@ -10,7 +10,7 @@ Where the built-in requests live, how they fail, tell time and draw random bytes
 
 ### Requirement: Requests live in the module of their group
 
-Each request SHALL live in the module of its group, the path naming its domain then its target: streams in `net` (read, write, close), with `net::connect`, `net::tls`, `net::wait` and `net::datagram`; files, directories and paths in `fs::file`, `fs::dir` and `fs::path`; `time`, `random` and `process` alone. Each group's `Io` methods SHALL live beside its requests, the `io` module keeping the token and `Io::r#yield`. No module SHALL re-export another's items.
+Each request SHALL live in the module of its group, the path naming its domain then its target: streams in `net` (read, write, close), with `net::connect`, `net::tls`, `net::wait` and `net::datagram`; files, directories and paths in `fs::file`, `fs::dir` and `fs::path`; `time`, `random`, `process`, `env` and `notify` alone. Each group's `Io` methods SHALL live beside its requests, the `io` module keeping the token and `Io::r#yield`, and each request's `Route` beside its definition. No module SHALL re-export another's items.
 
 #### Scenario: A wait imported
 - GIVEN a coroutine asking a wait
@@ -178,7 +178,7 @@ A datagram socket SHALL be bound with `NetBind` and SHALL send with `NetSendTo`,
 
 ### Requirement: A connection names its network profile
 
-A connection SHALL ask a `NetConnectTo`, its endpoint and a `NetProfile`, an opaque number the application assigns to a set of network settings (TLS, proxy). The host SHALL open the stream with the settings of that profile, and SHALL upgrade a stream to TLS with the settings of the profile it was opened with.
+A connection SHALL ask a `NetConnectTo`, its endpoint and a `NetProfile`, an opaque number the application assigns to a set of TLS settings (trusted certificates, client certificate, provider). The host SHALL open the stream with the settings of that profile, and SHALL upgrade a stream to TLS with the settings of the profile it was opened with. A proxy SHALL NOT be a profile setting: a net module's coroutine decides it.
 
 #### Scenario: Two backends, two profiles
 - GIVEN a host holding profile 0 trusting the system roots and profile 1 trusting a private CA
@@ -250,3 +250,30 @@ Every filesystem reply SHALL be a `Result` over `FsError`: `NotFound` for a miss
 - GIVEN a file holding `hello`
 - WHEN a coroutine copies it to another spelling of its own path
 - THEN the host answers `Failed`, and the file still holds `hello`
+
+### Requirement: The environment is asked of the host
+
+`EnvGet` SHALL ask the value of one environment variable, answered `None` when unset or not valid Unicode, routed to `slot::Env`, asked with `Io::env_get`. It SHALL implement `Forward`, its reply going up as is.
+
+#### Scenario: A proxy named by the environment
+- GIVEN a net module's front deciding a connection's route
+- WHEN it connects
+- THEN it asks the proxy variable through `EnvGet` before opening any stream
+
+### Requirement: Notifications are asked of the host
+
+`NotifySend` SHALL ask the host to show one notification, a summary and a body (`NotifySendParams`), routed to `slot::Notify`, asked with `Io::notify_send`. Its reply SHALL be a `Result` over `NotifySendError`: `Unavailable` when no notification service answers, `Failed` keeping the host's error whole as its source; the coroutine SHALL go on. It SHALL implement `Forward`, its reply going up as is.
+
+#### Scenario: No notification service
+- GIVEN a host with no notification service
+- WHEN a coroutine asks `NotifySend`
+- THEN it gets `NotifySendError::Unavailable` and goes on
+
+### Requirement: A connection is opened as configured, a stream as asked
+
+`NetConnect` SHALL ask a connection to an endpoint as the application's configuration says, through a proxy or not: what libraries ask. `NetOpen` SHALL ask a stream to the endpoint itself, the pair of `NetClose`: what a net module's coroutine asks once it decided the route, served by a plain host. Both SHALL ask a `NetConnectTo` and SHALL never be refused. `NetOpen` SHALL join the `Net` group and route to `slot::Net`, asked with `Io::open`, implement `NetFallible` and `Forward`, and stay out of `NetIo`; `NetOpenIo` SHALL be the stream requests with `NetOpen` in place of `NetConnect`, the bound of a decision coroutine, which can then not ask the request its module fronts.
+
+#### Scenario: A decision coroutine asking a connect
+- GIVEN a decision coroutine bounded by `NetOpenIo`
+- WHEN it asks `Io::connect`
+- THEN it fails to compile

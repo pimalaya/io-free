@@ -1,0 +1,638 @@
+//! # Application catalogue
+//!
+//! Catalogues declared with `app!` running coroutines blocking: a library
+//! coroutine reaching its modules with no match written, a net module
+//! answering connects through a decision coroutine nested on the same
+//! catalogue, an override, a module borrowing a sink, a catalogue
+//! borrowing nothing, and a stream closed out of its out-of-step mark.
+
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    error::Error,
+    panic::{self, AssertUnwindSafe},
+};
+
+use io_free::{
+    buffer::{HostBuffers, ReadBuffers},
+    io::Io,
+    net::{
+        connect::{NetConnect, NetEndpoint, NetProfile},
+        *,
+    },
+    notify::NotifySendError,
+    run::Run,
+    vocab::Yields,
+};
+
+/// A scripted peer and the plain host serving the `Net` group over it.
+mod peer {
+    use std::collections::VecDeque;
+
+    use io_free::{
+        buffer::HostBuffers,
+        net::{
+            connect::{NetConnect, NetEndpoint, NetOpen},
+            *,
+        },
+        pump::Answer,
+        vocab::Yields,
+    };
+
+    /// What the host saw, and what its peer sends, one entry per read.
+    #[derive(Default)]
+    pub struct NetPeer {
+        pub reads: VecDeque<&'static [u8]>,
+        pub seen: Vec<String>,
+        pub next: u32,
+    }
+
+    impl NetPeer {
+        /// Answers a stream request: a silent peer panics, as a host
+        /// giving up mid-command.
+        pub fn answer<V, B>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>)
+        where
+            V: Yields<NetOpen> + NetIo,
+            B: HostBuffers,
+        {
+            match ask {
+                NetYield::Connect(to) => {
+                    self.next += 1;
+                    self.seen.push(format!("connect {}", name(&to.endpoint)));
+                    answer.reply(<V as Yields<NetConnect>>::reply(Ok(Handle(self.next))));
+                }
+                NetYield::Open(to) => {
+                    self.next += 1;
+                    self.seen.push(format!("open {}", name(&to.endpoint)));
+                    answer.reply(<V as Yields<NetOpen>>::reply(Ok(Handle(self.next))));
+                }
+                NetYield::Write(params) => {
+                    let line = String::from_utf8_lossy(&params.bytes);
+                    self.seen
+                        .push(format!("write {} {}", params.handle.0, line.trim()));
+                    answer.reply(<V as Yields<NetWrite>>::reply(Ok(())));
+                }
+                NetYield::Read(params) => {
+                    let handle = params.handle;
+                    self.seen.push(format!("read {}", handle.0));
+                    let bytes = self.reads.pop_front().expect("peer silent");
+
+                    let spare = match answer.spare(handle) {
+                        Ok(spare) => spare,
+                        Err(full) => return answer.fail::<NetRead>(full.into()),
+                    };
+
+                    let (now, later) = bytes.split_at(bytes.len().min(spare.len()));
+                    spare[..now.len()].copy_from_slice(now);
+
+                    if !later.is_empty() {
+                        self.reads.push_front(later);
+                    }
+
+                    answer.filled(handle, now.len());
+                }
+                NetYield::Close(handle) => {
+                    self.seen.push(format!("close {}", handle.0));
+                    answer.buffers().remove(handle);
+                    answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
+                }
+                _ => panic!("unexpected stream request"),
+            }
+        }
+    }
+
+    pub fn name(endpoint: &NetEndpoint) -> String {
+        match endpoint {
+            NetEndpoint::Tcp { host, port } => format!("{host}:{port}"),
+            _ => String::from("unix"),
+        }
+    }
+}
+
+/// A net module deciding each connection's route from the environment:
+/// direct, or through a line-based proxy named by `PROXY`.
+mod net_proxy {
+    use std::future::Future;
+
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        env::EnvGet,
+        io::Io,
+        net::{
+            connect::{NetConnect, NetConnectTo, NetEndpoint},
+            *,
+        },
+        pump::Answer,
+        slot,
+        vocab::Yields,
+    };
+
+    use crate::peer::{NetPeer, name};
+
+    /// What the peer of every stream sends.
+    pub struct NetView {
+        pub reads: Vec<&'static [u8]>,
+    }
+
+    /// The plain host, and the front deciding the route.
+    pub struct NetProxy {
+        pub host: NetPeer,
+    }
+
+    impl<'a> app::Module<'a> for NetProxy {
+        type Vocab = Net;
+        type View = &'a NetView;
+
+        fn new(view: &'a NetView) -> Self {
+            let host = NetPeer {
+                reads: view.reads.iter().copied().collect(),
+                ..Default::default()
+            };
+
+            Self { host }
+        }
+    }
+
+    impl<V> Serve<Net, V> for NetProxy
+    where
+        V: NetIo + NetOpenIo + Yields<EnvGet>,
+    {
+        fn serve<B: HostBuffers>(&mut self, ask: NetYield, answer: Answer<'_, V, B>) {
+            self.host.answer(ask, answer)
+        }
+
+        fn front(
+            &self,
+            io: Io<V>,
+            ask: NetYield,
+        ) -> Result<impl Future<Output = V::Output<'static>> + use<V>, NetYield> {
+            match ask {
+                NetYield::Connect(to) => {
+                    Ok(async move { <V as Yields<NetConnect>>::reply(net_connect(io, to).await) })
+                }
+                ask => Err(ask),
+            }
+        }
+    }
+
+    /// Opens `to` directly, or through the proxy `PROXY` names.
+    pub async fn net_connect<V>(io: Io<V>, to: NetConnectTo) -> Result<Handle, NetError>
+    where
+        V: NetOpenIo + Yields<EnvGet>,
+    {
+        let Some(proxy) = io.env_get(String::from("PROXY")).await else {
+            return io.open(to.endpoint, to.profile).await;
+        };
+
+        let endpoint = NetEndpoint::Tcp {
+            host: proxy,
+            port: 1080,
+        };
+
+        let handle = io.open(endpoint, to.profile).await?;
+        let tunnel = format!("CONNECT {}\n", name(&to.endpoint));
+        io.write(handle, &[tunnel.as_bytes()]).await?;
+
+        io.read_until(handle, |mut view| {
+            let end = view.data().iter().position(|byte| *byte == b'\n')?;
+            view.consume(end + 1);
+            Some(())
+        })
+        .await?;
+
+        Ok(handle)
+    }
+
+    /// The module `app!` reads.
+    pub type Module<'a> = NetProxy;
+
+    /// Its slot.
+    pub type Slot = slot::Net;
+}
+
+/// An environment read from the configuration's own pairs.
+mod env_map {
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        env::EnvGet,
+        pump::Answer,
+        slot,
+        vocab::Yields,
+    };
+
+    /// The variables, as pairs.
+    pub struct EnvView {
+        pub vars: Vec<(&'static str, &'static str)>,
+    }
+
+    /// Answers from the view it borrows.
+    pub struct EnvMap<'a> {
+        vars: &'a [(&'static str, &'static str)],
+    }
+
+    impl<'a> app::Module<'a> for EnvMap<'a> {
+        type Vocab = EnvGet;
+        type View = &'a EnvView;
+
+        fn new(view: &'a EnvView) -> Self {
+            Self { vars: &view.vars }
+        }
+    }
+
+    impl<V: Yields<EnvGet>> Serve<EnvGet, V> for EnvMap<'_> {
+        fn serve<B: HostBuffers>(&mut self, name: String, answer: Answer<'_, V, B>) {
+            let value = self.vars.iter().find(|(key, _)| *key == name);
+            answer.reply(V::reply(value.map(|(_, value)| String::from(*value))));
+        }
+    }
+
+    /// The module `app!` reads.
+    pub type Module<'a> = EnvMap<'a>;
+
+    /// Its slot.
+    pub type Slot = slot::Env;
+}
+
+/// An empty environment, built from nothing.
+mod env_none {
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        env::EnvGet,
+        pump::Answer,
+        slot,
+        vocab::Yields,
+    };
+
+    /// Answers every variable as unset.
+    pub struct EnvNone;
+
+    impl app::Module<'_> for EnvNone {
+        type Vocab = EnvGet;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self
+        }
+    }
+
+    impl<V: Yields<EnvGet>> Serve<EnvGet, V> for EnvNone {
+        fn serve<B: HostBuffers>(&mut self, _: String, answer: Answer<'_, V, B>) {
+            answer.reply(V::reply(None));
+        }
+    }
+
+    /// The module `app!` reads.
+    pub type Module<'a> = EnvNone;
+
+    /// Its slot.
+    pub type Slot = slot::Env;
+}
+
+/// Notifications pushed into a sink the configuration borrows, failing
+/// when it has none.
+mod notify_sink {
+    use std::cell::RefCell;
+
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        notify::{NotifySend, NotifySendError, NotifySendParams},
+        pump::Answer,
+        slot,
+        vocab::Yields,
+    };
+
+    /// The sink, borrowed from the application.
+    pub struct NotifyView<'s> {
+        pub sink: Option<&'s RefCell<Vec<String>>>,
+    }
+
+    /// Holds the borrowed sink.
+    pub struct NotifySink<'a> {
+        sink: Option<&'a RefCell<Vec<String>>>,
+    }
+
+    impl<'a> app::Module<'a> for NotifySink<'a> {
+        type Vocab = NotifySend;
+        type View = &'a NotifyView<'a>;
+
+        fn new(view: &'a NotifyView<'a>) -> Self {
+            Self { sink: view.sink }
+        }
+    }
+
+    impl<V: Yields<NotifySend>> Serve<NotifySend, V> for NotifySink<'_> {
+        fn serve<B: HostBuffers>(&mut self, ask: NotifySendParams, answer: Answer<'_, V, B>) {
+            let reply = match self.sink {
+                Some(sink) => {
+                    sink.borrow_mut()
+                        .push(format!("{}: {}", ask.summary, ask.body));
+                    Ok(())
+                }
+                None => Err(NotifySendError::Unavailable),
+            };
+
+            answer.reply(V::reply(reply));
+        }
+    }
+
+    /// The module `app!` reads.
+    pub type Module<'a> = NotifySink<'a>;
+
+    /// Its slot.
+    pub type Slot = slot::Notify;
+}
+
+mod direct {
+    io_free::app! {
+        net: crate::net_proxy;
+        env: crate::env_none;
+    }
+}
+
+mod proxied {
+    io_free::app! {
+        net: crate::net_proxy;
+        env: crate::env_map;
+        notify: crate::notify_sink;
+    }
+}
+
+mod bare {
+    io_free::app! {
+        env: crate::env_none;
+    }
+}
+
+/// The application's configuration, with a projection per module view.
+struct Config<'s> {
+    net: net_proxy::NetView,
+    env: env_map::EnvView,
+    notify: notify_sink::NotifyView<'s>,
+}
+
+impl AsRef<net_proxy::NetView> for Config<'_> {
+    fn as_ref(&self) -> &net_proxy::NetView {
+        &self.net
+    }
+}
+
+impl AsRef<env_map::EnvView> for Config<'_> {
+    fn as_ref(&self) -> &env_map::EnvView {
+        &self.env
+    }
+}
+
+impl<'s> AsRef<notify_sink::NotifyView<'s>> for Config<'s> {
+    fn as_ref(&self) -> &notify_sink::NotifyView<'s> {
+        &self.notify
+    }
+}
+
+fn config<'s>(
+    reads: Vec<&'static [u8]>,
+    proxy: bool,
+    sink: Option<&'s RefCell<Vec<String>>>,
+) -> Config<'s> {
+    let vars = match proxy {
+        true => vec![("PROXY", "proxy.test")],
+        false => Vec::new(),
+    };
+
+    Config {
+        net: net_proxy::NetView { reads },
+        env: env_map::EnvView { vars },
+        notify: notify_sink::NotifyView { sink },
+    }
+}
+
+/// A library's session: connects, reads a greeting line, says hello,
+/// closes. Bounded by what it asks, never by a catalogue.
+async fn hello<V: NetIo>(io: Io<V>) -> Result<String, NetError> {
+    let handle = connect(io).await?;
+    let greeting = line(io, handle).await?;
+    io.write(handle, &[b"HI\n"]).await?;
+    io.close(handle).await?;
+    Ok(greeting)
+}
+
+async fn connect<V: Yields<NetConnect>>(io: Io<V>) -> Result<Handle, NetError> {
+    let endpoint = NetEndpoint::Tcp {
+        host: String::from("example.org"),
+        port: 143,
+    };
+
+    io.connect(endpoint, NetProfile(0)).await
+}
+
+async fn line<V: Yields<NetRead>>(io: Io<V>, handle: Handle) -> Result<String, NetError> {
+    io.read_until(handle, |mut view| {
+        let end = view.data().iter().position(|byte| *byte == b'\n')?;
+        let line = String::from_utf8_lossy(&view.data()[..end]).into_owned();
+        view.consume(end + 1);
+        Some(line)
+    })
+    .await
+}
+
+#[test]
+fn a_library_coroutine_runs_on_the_catalogue() {
+    let config = config(vec![b"* HELLO\n"], false, None);
+    let mut app = direct::App::new(&config);
+
+    let greeting = app.run(hello).unwrap();
+
+    assert_eq!(greeting, "* HELLO");
+    assert_eq!(
+        app.modules.net.host.seen,
+        ["open example.org:143", "read 1", "write 1 HI", "close 1"],
+    );
+}
+
+/// The front's own requests reach the catalogue: the environment module
+/// answers its `EnvGet`, the plain host its `NetOpen` and the tunnel's
+/// bytes. The greeting came in the proxy's read and reaches the session
+/// through the lent buffer, with no second read.
+#[test]
+fn a_connect_goes_through_the_net_module_front() {
+    let config = config(vec![b"OK\n* HELLO\n"], true, None);
+    let mut app = proxied::App::new(&config);
+
+    let greeting = app.run(hello).unwrap();
+
+    assert_eq!(greeting, "* HELLO");
+    assert_eq!(
+        app.modules.net.host.seen,
+        [
+            "open proxy.test:1080",
+            "write 1 CONNECT example.org:143",
+            "read 1",
+            "write 1 HI",
+            "close 1",
+        ],
+    );
+}
+
+/// The same coroutine on two catalogues differing by their environment
+/// module only: one goes direct, the other through the proxy.
+#[test]
+fn an_overridden_module_answers_in_its_slot() {
+    let config = config(vec![b"OK\n", b"* HELLO\n"], true, None);
+
+    let mut direct = direct::App::new(&config);
+    direct.run(connect).unwrap();
+
+    let mut proxied = proxied::App::new(&config);
+    proxied.run(connect).unwrap();
+
+    assert_eq!(direct.modules.net.host.seen, ["open example.org:143"]);
+    assert_eq!(
+        proxied.modules.net.host.seen,
+        [
+            "open proxy.test:1080",
+            "write 1 CONNECT example.org:143",
+            "read 1",
+        ],
+    );
+}
+
+#[test]
+fn a_module_borrows_its_sink() {
+    let sink = RefCell::new(Vec::new());
+    let config = config(Vec::new(), false, Some(&sink));
+    let mut app = proxied::App::new(&config);
+
+    let notify =
+        |io: Io<proxied::AppVocab>| io.notify_send(String::from("Mail"), String::from("2 new"));
+
+    app.run(notify).unwrap();
+    app.run(notify).unwrap();
+
+    assert_eq!(*sink.borrow(), ["Mail: 2 new", "Mail: 2 new"]);
+}
+
+#[test]
+fn a_notification_without_service_fails_and_the_coroutine_goes_on() {
+    let config = config(Vec::new(), false, None);
+    let mut app = proxied::App::new(&config);
+
+    let (notified, after) = app.run(|io| async move {
+        let notified = io.notify_send(String::from("Mail"), String::new()).await;
+        let after = io.env_get(String::from("PROXY")).await;
+        (notified, after)
+    });
+
+    let err = notified.unwrap_err();
+    assert!(matches!(err, NotifySendError::Unavailable));
+    assert_eq!(err.to_string(), "No notification service on the host");
+    assert!(err.source().is_none());
+    assert_eq!(after, None);
+}
+
+#[test]
+fn a_notification_failure_keeps_the_host_error_whole() {
+    let err = NotifySendError::failed(std::io::Error::other("no bus"));
+
+    assert_eq!(err.to_string(), "Notification request failed");
+    assert_eq!(err.source().unwrap().to_string(), "no bus");
+}
+
+/// Every module borrows nothing: the catalogue still takes the
+/// configuration's lifetime, and any configuration builds it.
+#[test]
+fn a_catalogue_borrowing_nothing_builds_from_any_configuration() {
+    let mut app = bare::App::new(&());
+    let value = app.run(|io| io.env_get(String::from("HOME")));
+    assert_eq!(value, None);
+}
+
+/// A host panicking mid-read drops the run: the stream is out of step,
+/// refused unseen by the host, until `App::close` clears it.
+#[test]
+fn closing_a_stream_clears_its_out_of_step_mark() {
+    let config = config(Vec::new(), false, None);
+    let mut app = direct::App::new(&config);
+    let handle = app.run(connect).unwrap();
+
+    let unwound = panic::catch_unwind(AssertUnwindSafe(|| app.run(|io| line(io, handle))));
+    assert!(unwound.is_err());
+    assert!(app.buffers.out_of_step(handle));
+
+    let err = app.run(|io| line(io, handle)).unwrap_err();
+    let source = err.source().unwrap();
+    assert_eq!(source.downcast_ref::<NetOutOfStep>(), Some(&NetOutOfStep));
+
+    app.close(handle).unwrap();
+    assert!(!app.buffers.out_of_step(handle));
+
+    app.modules.net.host.reads = VecDeque::from([b"* BACK\n".as_slice()]);
+    let greeting = app.run(|io| line(io, handle)).unwrap();
+
+    assert_eq!(greeting, "* BACK");
+    assert_eq!(
+        app.modules.net.host.seen,
+        ["open example.org:143", "read 1", "close 1", "read 1"],
+    );
+}
+
+/// Replacing the buffers before the first run sizes every stream's.
+#[test]
+fn an_application_sizes_the_read_buffers() {
+    let config = config(vec![b"* HELLO, A LONG GREETING\n"], false, None);
+    let mut app = direct::App::new(&config);
+    app.buffers = ReadBuffers::new(4, 8);
+
+    let err = app.run(hello).unwrap_err();
+    assert!(matches!(err, NetError::BufferFull(_)));
+}
+
+io_free::vocab! {
+    Inner, InnerYield, InnerOutput {
+        Open(io_free::net::connect::NetOpen),
+        Env(io_free::env::EnvGet),
+        Notify(io_free::notify::NotifySend),
+    }
+}
+
+/// A layer run on the catalogue passes opens, environment reads and
+/// notifications down as they are.
+#[test]
+fn a_layer_forwards_the_new_requests_into_the_catalogue() {
+    use std::pin::pin;
+
+    use io_free::pump::{Pump, PumpState};
+
+    let sink = RefCell::new(Vec::new());
+    let config = config(Vec::new(), true, Some(&sink));
+    let mut app = proxied::App::new(&config);
+
+    let inner = |io: Io<Inner>| async move {
+        let handle = io.open(NetEndpoint::Unix(String::from("/run/x")), NetProfile(0));
+        let handle = handle.await.unwrap();
+        let proxy = io.env_get(String::from("PROXY")).await;
+        io.notify_send(String::from("Open"), format!("{handle:?}"))
+            .await
+            .unwrap();
+        proxy
+    };
+
+    let proxy = app.run(|io| async move {
+        let inner = pin!(inner(Io::new()));
+        let mut buffers = ReadBuffers::new(0, 0);
+        let mut pump = Pump::<Inner, _, _>::new(inner, &mut buffers);
+
+        loop {
+            match pump.resume() {
+                PumpState::Yielded { request, answer } => request.forward(io, answer).await,
+                PumpState::Complete(output) => break output,
+            }
+        }
+    });
+
+    assert_eq!(proxy.as_deref(), Some("proxy.test"));
+    assert_eq!(app.modules.net.host.seen, ["open unix"]);
+    assert_eq!(*sink.borrow(), ["Open: Handle(1)"]);
+}

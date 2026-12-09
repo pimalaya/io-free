@@ -6,6 +6,7 @@ use core::{future::Future, net::SocketAddr, time::Duration};
 
 use crate::{
     buffer::{HostBuffers, ReadBufferFull},
+    env::EnvGet,
     fs::{
         dir::{FsDirCreate, FsDirRead, FsDirRemove, FsDirSync},
         file::{
@@ -17,11 +18,12 @@ use crate::{
     io::Io,
     net::{
         Handle, NetClose, NetError, NetRead, NetWrite, ReadView,
-        connect::NetConnect,
+        connect::{NetConnect, NetOpen},
         datagram::{NetBind, NetSendTo},
         tls::{NetTlsAccept, NetTlsUpgrade},
         wait::{NetWait, NetWake, NetWoken},
     },
+    notify::NotifySend,
     process::ProcessExec,
     pump::{self, Answer},
     random::RandomBytes,
@@ -216,6 +218,9 @@ macro_rules! forward_owned {
 forward_owned!(
     NetWrite,
     NetConnect,
+    NetOpen,
+    EnvGet,
+    NotifySend,
     ProcessExec,
     TimeNow,
     TimeSleep,

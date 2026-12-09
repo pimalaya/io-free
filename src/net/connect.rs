@@ -39,12 +39,11 @@ pub enum NetEndpoint {
     ),
 }
 
-/// The application's number for a set of network settings: TLS (trusted
-/// certificates, client certificate, provider) and proxy.
+/// The application's number for a set of TLS settings: trusted
+/// certificates, client certificate, provider.
 ///
 /// The host maps each profile to its own settings, and keeps each stream's
-/// for a later TLS upgrade. One set of settings is the default,
-/// `NetProfile(0)`.
+/// for a later TLS upgrade. One set is the default, `NetProfile(0)`.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NetProfile(
     /// The application's own number for the settings.
@@ -60,11 +59,12 @@ pub struct NetConnectTo {
     pub profile: NetProfile,
 }
 
-/// Opens a stream with the settings of a profile; replies with its handle.
+/// Opens a connection to an endpoint as the application's configuration
+/// says, through a proxy or not; replies with its handle.
 ///
-/// Never refused: a new stream is in step. A host minting again the number
-/// of a closed stream forgets its buffer first
-/// ([`HostBuffers::remove`](crate::buffer::HostBuffers::remove)).
+/// What libraries ask. A net module may answer it through a coroutine of
+/// its own deciding the route, which asks [`NetOpen`]. Never refused: a new
+/// stream is in step.
 pub enum NetConnect {}
 
 impl Request for NetConnect {
@@ -72,9 +72,25 @@ impl Request for NetConnect {
     type Output<'a> = Result<Handle, NetError>;
 }
 
-/// The connect request asked through [`Io`].
+/// Opens a stream to the endpoint itself, the pair of
+/// [`NetClose`](crate::net::NetClose); replies with its handle.
+///
+/// What a net module's coroutine asks once it decided the route; only a
+/// plain host serves it. Never refused. A host minting again the number of
+/// a closed stream forgets its buffer first ([`HostBuffers::remove`]).
+///
+/// [`HostBuffers::remove`]: crate::buffer::HostBuffers::remove
+pub enum NetOpen {}
+
+impl Request for NetOpen {
+    type Params = NetConnectTo;
+    type Output<'a> = Result<Handle, NetError>;
+}
+
+/// The connect requests asked through [`Io`].
 impl<V: Vocab> Io<V> {
-    /// Opens a stream with the settings of `profile`.
+    /// Opens a connection to `endpoint` as the configuration says, with the
+    /// TLS settings of `profile`.
     pub fn connect(
         self,
         endpoint: NetEndpoint,
@@ -85,4 +101,19 @@ impl<V: Vocab> Io<V> {
     {
         Yielding::new(NetConnectTo { endpoint, profile }, |reply| reply)
     }
+
+    /// Opens a stream to `endpoint` itself, with the TLS settings of
+    /// `profile`.
+    pub fn open(
+        self,
+        endpoint: NetEndpoint,
+        profile: NetProfile,
+    ) -> Yielding<V, NetOpen, AsIs<Result<Handle, NetError>>>
+    where
+        V: Yields<NetOpen>,
+    {
+        Yielding::new(NetConnectTo { endpoint, profile }, |reply| reply)
+    }
 }
+
+crate::slot::route!(Net: NetConnect, NetOpen);

@@ -48,3 +48,5 @@ impl<V: Vocab> Io<V> {
         Yielding::new(command, |output| output)
     }
 }
+
+crate::slot::route!(Process: ProcessExec);

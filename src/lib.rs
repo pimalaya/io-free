@@ -8,15 +8,16 @@
 //!
 //! A coroutine is a plain `async fn`: each request it awaits (read, write,
 //! connect, TLS upgrade, run a program) suspends it until its host answers.
-//! A host drives it with a [`Pump`](pump::Pump), with no async runtime,
-//! performing each request with its own streams (std, tokio, anything else).
+//! A [`Pump`](pump::Pump) hands each request to a host performing it with
+//! its own streams (std, tokio, anything else); an application runs it on
+//! its catalogue's modules, which pump it ([`app!`]).
 //!
 //! ## Requests and vocabularies
 //!
 //! A request kind ([`vocab::Request`]) names what is asked and what comes
-//! back. An application declares the requests its host answers in one
-//! vocabulary with [`vocab!`], so coroutines of several protocols share one
-//! host, one match and one set of streams.
+//! back. A vocabulary ([`vocab::Vocab`]) is a sum of requests: [`vocab!`]
+//! declares one alone, for io-free's groups, a layer's inner requests and
+//! tests, and an application's comes with its catalogue ([`app!`]).
 //!
 //! A group of requests ([`net_group!`], [`fs_group!`]) embeds in a vocabulary
 //! as one variant holding the group's own sum, which the host can hand to a
@@ -29,12 +30,29 @@
 //! Each module holds a group of requests and their [`Io`](io::Io) methods:
 //! [`net`] for streams, opened in [`net::connect`] and secured in
 //! [`net::tls`]; [`fs`] for files, directories and paths; [`process`],
-//! [`time`] and [`random`].
+//! [`time`], [`random`], [`env`](mod@env) and [`notify`].
 //!
 //! Each vocabulary a coroutine runs over compiles a copy of it. A binary
 //! already driving a protocol over the protocol's vocabulary (a blocking
 //! client) runs it under its own through a layer ([`forward`]): a fraction
 //! of a second copy, plus a copy of each read.
+//!
+//! ## Applications
+//!
+//! An application declares its catalogue with [`app!`], one module per slot
+//! ([`slot`]), and runs coroutines on the `App` it generates ([`run::Run`]);
+//! [`app_async!`] does the same as futures ([`run::RunAsync`]). Each request
+//! names its slot ([`slot::Route`]): any request, whoever asks it, reaches
+//! the module of its slot.
+//!
+//! A module ([`app::Module`]) is plain Rust, built from its view of the
+//! application's configuration, serving what it declares ([`app::Serve`]).
+//! It may answer through a coroutine of its own nested on the same `App`: a
+//! net module decides a connect's route there, then opens the stream.
+//!
+//! A protocol library ships its commands as extension traits over both
+//! runners ([`run_traits!`]), never as a client building its own host. The
+//! application sizes the read buffers ([`app::READ_LIMIT`] by default).
 //!
 //! ## Requests own, replies borrow
 //!
@@ -72,7 +90,8 @@
 //!
 //! The failure is a lost connection ([`NetOutOfStep`](net::NetOutOfStep)):
 //! the session closes the stream, which clears its mark
-//! ([`HostBuffers::remove`]), and opens a new one.
+//! ([`HostBuffers::remove`]), and opens a new one. An application closes it
+//! on its `App` (`App::close`).
 //!
 //! ## The driver
 //!
@@ -178,14 +197,19 @@
 
 extern crate alloc;
 
+pub mod app;
 pub mod buffer;
 pub mod driver;
+pub mod env;
 pub mod forward;
 pub mod fs;
 pub mod io;
 pub mod net;
+pub mod notify;
 pub mod process;
 pub mod pump;
 pub mod random;
+pub mod run;
+pub mod slot;
 pub mod time;
 pub mod vocab;

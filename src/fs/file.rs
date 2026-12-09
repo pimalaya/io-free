@@ -260,3 +260,14 @@ impl<V: Vocab> Io<V> {
         Yielding::new(path.into(), |reply| reply)
     }
 }
+
+crate::slot::route!(
+    Fs: FsFileRead,
+    FsFileWrite,
+    FsFileReadRange,
+    FsFileWriteRange,
+    FsFileTruncate,
+    FsFileRemove,
+    FsFileCopy,
+    FsFileSync,
+);

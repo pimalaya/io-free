@@ -216,3 +216,5 @@ impl<V: Vocab> Io<V> {
         Yielding::new(ask, |reply| reply)
     }
 }
+
+crate::slot::route!(Datagram: NetBind, NetSendTo);

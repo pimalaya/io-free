@@ -139,3 +139,5 @@ impl<V: Vocab> Io<V> {
         }
     }
 }
+
+crate::slot::route!(Net: NetTlsUpgrade, NetTlsAccept);

@@ -101,3 +101,5 @@ impl<V: Vocab> Io<V> {
         Yielding::<V, RandomBytes, _>::new(len, then)
     }
 }
+
+crate::slot::route!(Random: RandomBytes);

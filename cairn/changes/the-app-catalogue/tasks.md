@@ -31,14 +31,17 @@ Smallest real path: io-smtp's send and himalaya's send, through a SOCKS5 proxy.
 
 ## 2. io-free
 
-- [ ] `Serve<Q>` and `ServeAsync<Q>`, `Run` and `RunAsync`
-- [ ] `host!`, exposed
-- [ ] `app!`: the flat catalogue, `App<'a>`, `AppVocab`, `AppYield`, `AppOutput`, `App::new(&config)` bounded by each module's `AsRef<View>`, `impl Run` or `impl RunAsync`, coroutine-backed modules through a nested pump
-- [ ] The macro generating a library's `*Run` and `*RunAsync` extension traits
-- [ ] `EnvGet` and `NotifySend`, with their forwards
-- [ ] Fix the `NetProfile` doc (TLS only)
-- [ ] Tests (tests/macros.rs, a scripted module, a coroutine-backed module, allocation guards), Miri in both models
-- [ ] README and src/lib.rs header on the new model; spec folded; CHANGELOG
+- [x] `Serve<Q, V>` and `ServeAsync<Q, V>` (each with its provided `front`), `Run` and `RunAsync`
+- [x] `host!`, exposed: superseded by the slot form, a module being plain Rust (`Module`, `Route`, `Slot` and two aliases)
+- [x] `app!`: the flat catalogue, `App<'a>`, `AppModules`, `AppVocab`, `AppYield`, `AppOutput`, `App::new(&config)` bounded by each module's view (`FromConfig`), `impl Run`, coroutine-backed modules through a nested pump with no busy mask; `app_async!` for `impl RunAsync`, one `Box::pin` per front run
+- [x] Read buffers sized by the application (`App::buffers` public, `READ_CAPACITY` and `READ_LIMIT` defaults)
+- [x] `App::close`, closing a stream and clearing its out-of-step mark
+- [x] `run_traits!`, generating a library's `*Run` and `*RunAsync` extension traits
+- [x] `NetOpen`, `Io::open` and `NetOpenIo`, in the `Net` group, beside `NetConnect`
+- [x] `EnvGet` and `NotifySend`, with their forwards; the `Time` group
+- [x] Fix the `NetProfile` doc (TLS only)
+- [x] Tests (tests/app.rs, tests/app_async.rs, tests/run_traits.rs, a catalogue guard in tests/allocations.rs), Miri in both models
+- [x] README and src/lib.rs header on the new model; spec folded; log; CHANGELOG
 
 ## 3. io-free-hosts
 

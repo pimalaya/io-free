@@ -5,14 +5,11 @@ I/O-free, runtime-agnostic coroutine core for Rust
 The I/O-free pattern is heavily inspired by [Sans I/O](https://sans-io.readthedocs.io/). It lets you write and compose `no_std` coroutines as plain `async fn`, which yield whenever they need I/O and let the host perform it. In other words, `io-free` is a toolkit for runtime-agnostic libraries: no more dependency on `tokio`, `rustls`, `native-tls` and so on. These dependencies stay at the top, in the host (the app), where they belong.
 
 ```rust
-use std::{io::Read, pin::pin};
-
 use io_free::{
-    buffer::ReadBuffer,
+    app,
     io::Io,
     net::{Handle, NetError, NetRead, NetWrite},
-    pump::{Pump, PumpState},
-    vocab,
+    run::Run,
     vocab::Yields,
 };
 
@@ -32,41 +29,58 @@ where
     .await
 }
 
-// The host I/O vocabulary
-vocab! {
-    App, AppYield, AppOutput {
-        Read(NetRead),
-        Write(NetWrite),
-    }
-}
+/// The net module: canned bytes here, a `TcpStream` or a tokio socket
+/// elsewhere.
+mod canned {
+    use std::io::Read;
 
-/// The host: canned bytes here, a `TcpStream` or a tokio socket elsewhere.
-fn main() {
-    let mut peer: &[u8] = b"WORLD\r\n";
-    let mut buffer = ReadBuffer::new(1024, 64 * 1024);
-
-    let coroutine = pin!(hello(Io::<App>::new(), Handle(0)));
-    let mut pump = Pump::<App, _, _>::new(coroutine, &mut buffer);
-
-    let reply = loop {
-        match pump.resume() {
-            PumpState::Yielded {
-                request,
-                mut answer,
-            } => match request {
-                AppYield::Write(params) => {
-                    print!("> {}", String::from_utf8_lossy(&params.bytes));
-                    answer.reply(AppOutput::Write(Ok(())));
-                }
-                AppYield::Read(params) => {
-                    let n = peer.read(answer.spare(params.handle).unwrap()).unwrap();
-                    answer.filled(params.handle, n);
-                }
-            },
-            PumpState::Complete(reply) => break reply,
-        }
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        net::{Net, NetRead, NetWrite, NetYield},
+        pump::Answer,
+        slot,
+        vocab::Yields,
     };
 
+    pub struct Canned(&'static [u8]);
+
+    impl app::Module<'_> for Canned {
+        type Vocab = Net;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self(b"WORLD\r\n")
+        }
+    }
+
+    impl<V: Yields<NetRead> + Yields<NetWrite>> Serve<Net, V> for Canned {
+        fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
+            match ask {
+                NetYield::Write(params) => {
+                    print!("> {}", String::from_utf8_lossy(&params.bytes));
+                    answer.reply(<V as Yields<NetWrite>>::reply(Ok(())));
+                }
+                NetYield::Read(params) => {
+                    let n = self.0.read(answer.spare(params.handle).unwrap()).unwrap();
+                    answer.filled(params.handle, n);
+                }
+                _ => unimplemented!(),
+            }
+        }
+    }
+
+    pub type Module<'a> = Canned;
+    pub type Slot = slot::Net;
+}
+
+app! {
+    net: canned;
+}
+
+fn main() {
+    let mut app = App::new(&());
+    let reply = app.run(|io| hello(io, Handle(0)));
     println!("< {}", reply.unwrap());
 }
 ```
@@ -86,8 +100,10 @@ fn main() {
 
 - **Coroutines as `async fn`**: the code asks for reads and writes, it never touches a socket.
 - **Any I/O**: the same coroutine runs from std, tokio or a test, with no async runtime.
-- **One host for every protocol**: an app lists the requests it answers once, and all its protocols share them.
-- **Built-in requests**: network, files, clock, random bytes and programs, so protocols stay `no_std`.
+- **One catalogue for every protocol**: an app declares its modules once with `app!`, and runs the coroutines of all its protocols on them.
+- **Swappable modules**: a module is plain Rust serving one slot (network, environment, clock), so an app or a test replaces one in a line.
+- **Libraries without clients**: a protocol ships its commands as extension traits over `Run` and `RunAsync`, blocking or async, from one list.
+- **Built-in requests**: network, files, clock, random bytes, programs, environment and notifications, so protocols stay `no_std`.
 - **Layers**: a coroutine can answer another one's requests (a cipher, HTTP, a proxy) without the host knowing.
 - **Bounded memory**: read buffers grow up to a limit you set, and writes go out in chunks of 64 KiB.
 

@@ -7,6 +7,7 @@ use core::{error::Error, fmt, time::Duration};
 use crate::{
     driver::Yielding,
     io::{AsIs, Io},
+    vocab,
     vocab::{Request, Vocab, Yields},
 };
 
@@ -45,6 +46,13 @@ pub trait TimeIo: Yields<TimeNow> + Yields<TimeSleep> {}
 
 impl<V> TimeIo for V where V: Yields<TimeNow> + Yields<TimeSleep> {}
 
+vocab! {
+    Time, TimeYield, TimeOutput {
+        Now(TimeNow),
+        Sleep(TimeSleep),
+    }
+}
+
 /// The time requests asked through [`Io`].
 impl<V: Vocab> Io<V> {
     /// Reads the host's monotonic clock.
@@ -66,3 +74,5 @@ impl<V: Vocab> Io<V> {
         Yielding::new(duration, |reply| reply)
     }
 }
+
+crate::slot::route!(Time: TimeNow, TimeSleep);

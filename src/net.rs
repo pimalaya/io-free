@@ -20,7 +20,7 @@ use crate::{
     driver::{Peek, PeekOrRead, Yielding},
     io::{AsIs, Io, WRITE_CHUNK},
     net::{
-        connect::NetConnect,
+        connect::{NetConnect, NetOpen},
         datagram::{NetBind, NetSendTo},
         tls::{NetTlsAccept, NetTlsUpgrade},
         wait::NetWait,
@@ -261,11 +261,31 @@ impl<V> NetIo for V where
 {
 }
 
+/// The stream requests with [`NetOpen`] in place of [`NetConnect`]: what a
+/// net module's coroutine deciding a connection's route asks.
+///
+/// Bounded by it alone, that coroutine cannot ask [`NetConnect`], which
+/// would reach its own module's coroutine again, and again.
+pub trait NetOpenIo:
+    Yields<NetRead> + Yields<NetWrite> + Yields<NetOpen> + Yields<NetTlsUpgrade> + Yields<NetClose>
+{
+}
+
+impl<V> NetOpenIo for V where
+    V: Yields<NetRead>
+        + Yields<NetWrite>
+        + Yields<NetOpen>
+        + Yields<NetTlsUpgrade>
+        + Yields<NetClose>
+{
+}
+
 vocab! {
     Net, NetYield, NetOutput {
         Read(NetRead),
         Write(NetWrite),
         Connect(NetConnect),
+        Open(NetOpen),
         TlsUpgrade(NetTlsUpgrade),
         Close(NetClose),
     }
@@ -283,6 +303,7 @@ macro_rules! net_group {
             $crate::net::NetRead,
             $crate::net::NetWrite,
             $crate::net::connect::NetConnect,
+            $crate::net::connect::NetOpen,
             $crate::net::tls::NetTlsUpgrade,
             $crate::net::NetClose,
         ], $($args)*);
@@ -305,6 +326,7 @@ net_fallible!(
     NetRead,
     NetWrite,
     NetConnect,
+    NetOpen,
     NetTlsUpgrade,
     NetTlsAccept,
     NetClose,
@@ -485,3 +507,5 @@ impl<V: Vocab> Io<V> {
         Yielding::new(handle, |reply| reply)
     }
 }
+
+crate::slot::route!(Net: NetRead, NetWrite, NetClose);

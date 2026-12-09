@@ -1,16 +1,14 @@
 //! # Hello
 //!
-//! A coroutine saying hello and reading the reply line, driven by a host
-//! answering from canned bytes. README.md shows this file as is.
-
-use std::{io::Read, pin::pin};
+//! A coroutine saying hello and reading the reply line, run on an
+//! application whose net module answers from canned bytes. README.md shows
+//! this file as is.
 
 use io_free::{
-    buffer::ReadBuffer,
+    app,
     io::Io,
     net::{Handle, NetError, NetRead, NetWrite},
-    pump::{Pump, PumpState},
-    vocab,
+    run::Run,
     vocab::Yields,
 };
 
@@ -30,40 +28,57 @@ where
     .await
 }
 
-// The host I/O vocabulary
-vocab! {
-    App, AppYield, AppOutput {
-        Read(NetRead),
-        Write(NetWrite),
-    }
-}
+/// The net module: canned bytes here, a `TcpStream` or a tokio socket
+/// elsewhere.
+mod canned {
+    use std::io::Read;
 
-/// The host: canned bytes here, a `TcpStream` or a tokio socket elsewhere.
-fn main() {
-    let mut peer: &[u8] = b"WORLD\r\n";
-    let mut buffer = ReadBuffer::new(1024, 64 * 1024);
-
-    let coroutine = pin!(hello(Io::<App>::new(), Handle(0)));
-    let mut pump = Pump::<App, _, _>::new(coroutine, &mut buffer);
-
-    let reply = loop {
-        match pump.resume() {
-            PumpState::Yielded {
-                request,
-                mut answer,
-            } => match request {
-                AppYield::Write(params) => {
-                    print!("> {}", String::from_utf8_lossy(&params.bytes));
-                    answer.reply(AppOutput::Write(Ok(())));
-                }
-                AppYield::Read(params) => {
-                    let n = peer.read(answer.spare(params.handle).unwrap()).unwrap();
-                    answer.filled(params.handle, n);
-                }
-            },
-            PumpState::Complete(reply) => break reply,
-        }
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        net::{Net, NetRead, NetWrite, NetYield},
+        pump::Answer,
+        slot,
+        vocab::Yields,
     };
 
+    pub struct Canned(&'static [u8]);
+
+    impl app::Module<'_> for Canned {
+        type Vocab = Net;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self(b"WORLD\r\n")
+        }
+    }
+
+    impl<V: Yields<NetRead> + Yields<NetWrite>> Serve<Net, V> for Canned {
+        fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
+            match ask {
+                NetYield::Write(params) => {
+                    print!("> {}", String::from_utf8_lossy(&params.bytes));
+                    answer.reply(<V as Yields<NetWrite>>::reply(Ok(())));
+                }
+                NetYield::Read(params) => {
+                    let n = self.0.read(answer.spare(params.handle).unwrap()).unwrap();
+                    answer.filled(params.handle, n);
+                }
+                _ => unimplemented!(),
+            }
+        }
+    }
+
+    pub type Module<'a> = Canned;
+    pub type Slot = slot::Net;
+}
+
+app! {
+    net: canned;
+}
+
+fn main() {
+    let mut app = App::new(&());
+    let reply = app.run(|io| hello(io, Handle(0)));
     println!("< {}", reply.unwrap());
 }
