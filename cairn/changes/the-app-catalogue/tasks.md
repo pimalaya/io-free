@@ -9,8 +9,8 @@ Order matters: the spike settles the mechanics before any syntax is frozen, the 
 
 ## 0. Review
 
-- [ ] Owner review of this proposal and of the reversed rulings
-- [ ] Record the reversals in io-proxy's and io-free-hosts' cairns as changes pointing here
+- [x] Owner review of this proposal and of the reversed rulings (2026-12-09)
+- [x] Record the reversals in io-proxy's and io-free-hosts' cairns as changes pointing here (io-proxy retired-for-io-socks, io-free-hosts the-net-module)
 
 ## 1. Spike (a lane outside the branches)
 
