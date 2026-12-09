@@ -95,9 +95,7 @@ The `host!` baseline also works (a module exports a `macro_rules!` that `app!` c
 
 ### To rule
 
-1. Re-entry. Recommended: typed layers plus the mask kept as a guard that fails the request loudly (`NetError::Failed`, a re-entry error) instead of falling back to the plain host. The types make the right path the only one, the guard turns a misuse into a clear error instead of a stack overflow or a silent direct connect, and the depth stays bounded by the number of fronted modules.
-2. Async nesting: one `Box::pin` per front run (a connect, not a read), under either form; with the guard bounding the depth, `app!` could unroll the levels instead, at one match per level.
-3. Out of step per stream, as prototyped; a synchronous `App` method closing a stream and clearing its mark covers a session dropped without closing.
+1. The names of the two connects. Recommended: `NetConnect` stays what libraries yield (a connection per the configuration, proxy or not) and the raw socket becomes `NetConnectDirect`, yielded only by the decision coroutine, so no library changes. A misuse (a front yielding `NetConnect`) overflows the stack at its first run; the decision coroutine is written as a function bounded without `Yields<NetConnect>` so the compiler refuses it there.
 
 ### Left for phase 2 and 3
 
