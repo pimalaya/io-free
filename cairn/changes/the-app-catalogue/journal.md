@@ -33,7 +33,15 @@ Run of the plan from 2026-12-09, autonomous (owner: "va en autonomie à travers 
 - io-gtasks e48cb1b, io-gcal 87141c5, io-gpeople 105a317, io-gmail 36dfa67: `*Run` over `*Session`; `raw` and Gmail's `batch` stay coroutines.
 - io-pim-discovery ebb24b3: `DiscoveryRun`, `DiscoverySession` (HTTP and DNS profiles); the compose orchestrator takes the application's runners. 123 tests.
 
+- io-free-hosts 72cda6c: deadlines per profile (`NetProfileView` connect, read, write overrides); io-pim-discovery 5dbb4c6 gives DNS its 10 s connect back, config 26c6d69 follows.
+- io-vdir 349bb00, io-maildir 722c118, io-mbox 43ab795: `*Run` over the fs module. io-mbox ships its lock module (`fs: io_mbox::lock::host;`, owning `FsHostStd` so locks share its descriptors) and a `MboxLocksAbort` request after a failed write; `skip_sync` and `entry_read_many_par` go (no application used them).
+- mml ab125d9, comodoro 36aab9c: configuration and hooks on the catalogue; comodoro's hook commands stay children of the server built from `argv()` (they inherit stdio and get variables as environment, which `ProcessExec` cannot carry).
+
 ## Follow-ups noted
+
+- File locks are I/O: io-free could ask them (`FsFileLock`) of `fs::std`, so io-mbox would not ship a module of its own.
+- io-free has no wall-clock, pid or hostname request: io-mbox takes `now`, io-maildir takes a `MaildirUnique` drawn by the application.
+- `ProcessExec` carries no environment and no inherited stdio.
 
 - SCRAM nonce: io-smtp and io-imap refuse an empty nonce, io-managesieve draws one from the catalogue's random module. Align.
 - carillon loses its notification sound: `NotifySendParams` carries only summary and body.
