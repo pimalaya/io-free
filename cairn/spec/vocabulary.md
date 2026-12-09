@@ -94,12 +94,17 @@ The crate SHALL document a layer as taking its inner coroutine pinned by its cal
 
 ### Requirement: A request names its slot
 
-Each request SHALL name the slot of the catalogue serving it through `Route`, implemented by the crate defining the request. io-free SHALL route its own: `slot::Net` (the `Net` group and `NetTlsAccept`), `slot::Datagram` (the datagram group and `NetWait`), `slot::Fs`, `slot::Process`, `slot::Time` (the new `Time` group), `slot::Random`, `slot::Env` and `slot::Notify`. A request served alone MAY be its own slot. A request SHALL be the vocabulary of itself alone (`Vocab` and `Yields<Q>` for every `Q: Request`), so a module serving one request names it as its vocabulary.
+Each request SHALL name the slot of the catalogue serving it through `Route`, implemented by the crate defining the request. io-free SHALL route its own: `slot::Net` (the `Net` group, which SHALL hold every network request: `NetRead`, `NetWrite`, `NetConnect`, `NetOpen`, `NetTlsUpgrade`, `NetTlsAccept`, `NetClose`, `NetBind`, `NetSendTo` and `NetWait`), `slot::Fs`, `slot::Process`, `slot::Time` (the `Time` group), `slot::Random`, `slot::Env` and `slot::Notify`. Streams and datagram sockets SHALL share one slot, so one module holds every handle in one table and `NetClose` closes either kind. A request served alone MAY be its own slot. A request SHALL be the vocabulary of itself alone (`Vocab` and `Yields<Q>` for every `Q: Request`), so a module serving one request names it as its vocabulary.
 
 #### Scenario: An application's own request
 - GIVEN an application defining a request routed to itself as its slot
 - WHEN a module serving it is named in the catalogue
 - THEN a coroutine asking it reaches that module, with no `vocab!` written
+
+#### Scenario: One table for streams and sockets
+- GIVEN a catalogue whose only module serves the `Net` group
+- WHEN a coroutine connects a stream, binds a socket, accepts TLS on the stream, waits on both and closes both
+- THEN every request reaches that module, the socket numbered from the same table as the stream
 
 ### Requirement: A module serves what it declares
 

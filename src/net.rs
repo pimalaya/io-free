@@ -4,7 +4,9 @@
 //! the host's unread bytes.
 //!
 //! Opening a stream is in [`connect`], TLS in [`tls`], the multi-handle wait
-//! in [`wait`] and sockets keeping message boundaries in [`datagram`].
+//! in [`wait`] and sockets keeping message boundaries in [`datagram`]. Every
+//! network request belongs to the [`Net`] group and to
+//! [`slot::Net`](crate::slot::Net), so one module owns every handle.
 
 pub mod connect;
 pub mod datagram;
@@ -287,11 +289,16 @@ vocab! {
         Connect(NetConnect),
         Open(NetOpen),
         TlsUpgrade(NetTlsUpgrade),
+        TlsAccept(NetTlsAccept),
         Close(NetClose),
+        Bind(NetBind),
+        SendTo(NetSendTo),
+        Wait(NetWait),
     }
 }
 
-/// The [`Net`] group of requests, for a vocabulary entry.
+/// The [`Net`] group of requests, for a vocabulary entry: every network
+/// request, streams and datagram sockets alike.
 ///
 /// Embedded by an entry written `Net(group io_free::net_group)`.
 #[macro_export]
@@ -305,7 +312,11 @@ macro_rules! net_group {
             $crate::net::connect::NetConnect,
             $crate::net::connect::NetOpen,
             $crate::net::tls::NetTlsUpgrade,
+            $crate::net::tls::NetTlsAccept,
             $crate::net::NetClose,
+            $crate::net::datagram::NetBind,
+            $crate::net::datagram::NetSendTo,
+            $crate::net::wait::NetWait,
         ], $($args)*);
     };
 }

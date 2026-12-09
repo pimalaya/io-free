@@ -4,7 +4,8 @@
 //! coroutine reaching its modules with no match written, a net module
 //! answering connects through a decision coroutine nested on the same
 //! catalogue, an override, a module borrowing a sink, a catalogue
-//! borrowing nothing, and a stream closed out of its out-of-step mark.
+//! borrowing nothing, a stream closed out of its out-of-step mark, and one
+//! net module owning streams and datagram sockets alike.
 
 use std::{
     cell::RefCell,
@@ -346,6 +347,102 @@ mod notify_sink {
     pub type Slot = slot::Notify;
 }
 
+/// A net module serving the whole `Net` group from one handle table:
+/// streams and datagram sockets numbered by one counter, closed alike.
+mod net_table {
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        net::{
+            connect::{NetConnect, NetOpen},
+            datagram::{NetBind, NetBindData},
+            tls::NetTlsAccept,
+            wait::NetWait,
+            *,
+        },
+        pump::Answer,
+        slot,
+        vocab::Yields,
+    };
+
+    /// What the host saw, and the handles it holds.
+    #[derive(Default)]
+    pub struct NetTable {
+        pub seen: Vec<String>,
+        pub open: Vec<u32>,
+        next: u32,
+    }
+
+    impl NetTable {
+        fn mint(&mut self) -> Handle {
+            self.next += 1;
+            self.open.push(self.next);
+            Handle(self.next)
+        }
+    }
+
+    impl app::Module<'_> for NetTable {
+        type Vocab = Net;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self::default()
+        }
+    }
+
+    impl<V> Serve<Net, V> for NetTable
+    where
+        V: NetIo + Yields<NetOpen> + Yields<NetBind> + Yields<NetTlsAccept> + Yields<NetWait>,
+    {
+        fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
+            match ask {
+                NetYield::Connect(_) => {
+                    let handle = self.mint();
+                    self.seen.push(format!("connect {}", handle.0));
+                    answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle)));
+                }
+                NetYield::Bind(local) => {
+                    let handle = self.mint();
+                    self.seen.push(format!("bind {}", handle.0));
+                    let bound = NetBindData { handle, local };
+                    answer.reply(<V as Yields<NetBind>>::reply(Ok(bound)));
+                }
+                NetYield::TlsAccept(params) => {
+                    self.seen.push(format!("accept {}", params.handle.0));
+                    answer.reply(<V as Yields<NetTlsAccept>>::reply(Ok(())));
+                }
+                NetYield::Wait(wait) => {
+                    let handle = *wait.handles.as_slice().last().unwrap();
+                    self.seen.push(format!("wait {}", handle.0));
+                    let spare = answer.spare(handle).unwrap();
+                    spare[..4].copy_from_slice(b"ping");
+                    let from = "192.0.2.9:3478".parse().unwrap();
+                    answer.received(handle, from, 4, Default::default());
+                }
+                NetYield::Close(handle) => {
+                    self.seen.push(format!("close {}", handle.0));
+                    self.open.retain(|open| *open != handle.0);
+                    answer.buffers().remove(handle);
+                    answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
+                }
+                _ => panic!("unexpected network request"),
+            }
+        }
+    }
+
+    /// The module `app!` reads.
+    pub type Module<'a> = NetTable;
+
+    /// Its slot.
+    pub type Slot = slot::Net;
+}
+
+mod whole {
+    io_free::app! {
+        net: crate::net_table;
+    }
+}
+
 mod direct {
     io_free::app! {
         net: crate::net_proxy;
@@ -587,6 +684,54 @@ fn an_application_sizes_the_read_buffers() {
 
     let err = app.run(hello).unwrap_err();
     assert!(matches!(err, NetError::BufferFull(_)));
+}
+
+/// Streams, datagram sockets, TLS accept and the wait all reach the one net
+/// module: a socket gets the next number of the same table, and `NetClose`
+/// closes either kind.
+#[test]
+fn one_net_module_owns_streams_and_sockets() {
+    use io_free::net::wait::{NetHandles, NetWaitFor, NetWoken};
+
+    let mut app = whole::App::new(&());
+
+    let datagram = app.run(|io| async move {
+        let stream = connect(io).await?;
+        let socket = io.bind("0.0.0.0:0".parse().unwrap()).await?.handle;
+        io.tls_accept(stream, Vec::new()).await?;
+
+        let mut handles = NetHandles::one(stream);
+        handles.push(socket);
+        let wait = NetWaitFor {
+            handles,
+            ..Default::default()
+        };
+
+        let datagram = io
+            .wait(wait, |wake| match wake.woken {
+                NetWoken::Datagram { view, .. } => view.data().to_vec(),
+                _ => Vec::new(),
+            })
+            .await?;
+
+        io.close(socket).await?;
+        io.close(stream).await?;
+        Ok::<_, NetError>(datagram)
+    });
+
+    assert_eq!(datagram.unwrap(), b"ping");
+    assert!(app.modules.net.open.is_empty());
+    assert_eq!(
+        app.modules.net.seen,
+        [
+            "connect 1",
+            "bind 2",
+            "accept 1",
+            "wait 2",
+            "close 2",
+            "close 1"
+        ],
+    );
 }
 
 io_free::vocab! {

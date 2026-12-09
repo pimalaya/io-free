@@ -42,6 +42,7 @@ Smallest real path: io-smtp's send and himalaya's send, through a SOCKS5 proxy.
 - [x] Fix the `NetProfile` doc (TLS only)
 - [x] Tests (tests/app.rs, tests/app_async.rs, tests/run_traits.rs, a catalogue guard in tests/allocations.rs), Miri in both models
 - [x] README and src/lib.rs header on the new model; spec folded; log; CHANGELOG
+- [x] One net slot, one net group: `NetTlsAccept`, `NetBind`, `NetSendTo` and `NetWait` join the `Net` group in `slot::Net`; the `Datagram` group, `datagram_group!` and `slot::Datagram` removed, so one net module owns every handle
 
 ## 3. io-free-hosts
 

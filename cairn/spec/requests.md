@@ -122,7 +122,7 @@ A TLS upgrade SHALL ask the stream, the name the server's certificate must carry
 
 ### Requirement: A server accepts TLS with its own settings
 
-`NetTlsAccept` SHALL ask the server side of a TLS handshake on an open stream, naming the stream and the application protocols the coroutine accepts through ALPN, most preferred first, none skipping ALPN. The host SHALL handshake with its own server settings (certificate, key, client authentication), which the request SHALL NOT carry. The request SHALL fail as any network request, SHALL implement `Forward`, its protocols going down as asked, and SHALL stay out of the `Net` group and of `NetIo`, which every client vocabulary carries: a server's vocabulary SHALL list it as an entry of its own.
+`NetTlsAccept` SHALL ask the server side of a TLS handshake on an open stream, naming the stream and the application protocols the coroutine accepts through ALPN, most preferred first, none skipping ALPN. The host SHALL handshake with its own server settings (certificate, key, client authentication), which the request SHALL NOT carry. The request SHALL fail as any network request, SHALL implement `Forward`, its protocols going down as asked. It SHALL belong to the `Net` group and route to `slot::Net`, served by the module owning the stream, and SHALL stay out of `NetIo`, which client coroutines are bounded by: a client never accepts TLS.
 
 #### Scenario: STARTTLS on a server
 - GIVEN an SMTP server coroutine reading STARTTLS and answering that it is ready

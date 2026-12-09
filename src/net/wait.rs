@@ -20,9 +20,10 @@ use crate::{
 
 /// The most handles one wait watches.
 ///
-/// Every request of a vocabulary holding the wait is as large as it, so it
-/// stays small. More handles take several waits in a layer, or one socket
-/// shared through [`NetFilter`]s.
+/// Every request of a vocabulary holding the wait, any embedding the
+/// [`Net`](crate::net::Net) group, is as large as it, so it stays small.
+/// More handles take several waits in a layer, or one socket shared through
+/// [`NetFilter`]s.
 pub const NET_WAIT_HANDLES: usize = 4;
 
 /// The handles a wait watches, held inline: a wait allocates nothing.
@@ -241,4 +242,4 @@ fn wake_reply<'b, V: Yields<NetWait>>(viewed: Viewed, view: ReadView<'b>) -> V::
     }))
 }
 
-crate::slot::route!(Datagram: NetWait);
+crate::slot::route!(Net: NetWait);

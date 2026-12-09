@@ -78,8 +78,9 @@ pub struct NetTlsAcceptParams {
 
 /// Accepts TLS on an open stream, as the server.
 ///
-/// The host brings its own certificate and key. Out of the
-/// [`Net`](crate::net::Net) group: a client never accepts TLS.
+/// The host brings its own certificate and key. In the
+/// [`Net`](crate::net::Net) group, served by the module owning the stream,
+/// but out of [`NetIo`](crate::net::NetIo): a client never accepts TLS.
 pub enum NetTlsAccept {}
 
 impl Request for NetTlsAccept {

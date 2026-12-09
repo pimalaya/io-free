@@ -16,11 +16,9 @@ pub trait Route: Request {
     type Slot: 'static;
 }
 
-/// Streams: the [`Net`](crate::net::Net) group, and TLS accept.
+/// The network: the [`Net`](crate::net::Net) group, streams and datagram
+/// sockets in one handle table.
 pub enum Net {}
-
-/// Datagram sockets and the multi-handle wait.
-pub enum Datagram {}
 
 /// Files, directories and paths.
 pub enum Fs {}

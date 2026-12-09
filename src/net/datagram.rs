@@ -15,7 +15,6 @@ use crate::{
     driver::Yielding,
     io::{AsIs, Io},
     net::{Handle, NetError, wait::NetWait},
-    vocab,
     vocab::{Request, Vocab, Yields},
 };
 
@@ -153,34 +152,10 @@ impl Request for NetSendTo {
     }
 }
 
-/// Every datagram request: what a host with datagram sockets answers.
+/// Every datagram request: what a coroutine with datagram sockets asks.
 pub trait DatagramIo: Yields<NetBind> + Yields<NetSendTo> + Yields<NetWait> {}
 
 impl<V> DatagramIo for V where V: Yields<NetBind> + Yields<NetSendTo> + Yields<NetWait> {}
-
-vocab! {
-    Datagram, DatagramYield, DatagramOutput {
-        Bind(NetBind),
-        SendTo(NetSendTo),
-        Wait(NetWait),
-    }
-}
-
-/// The [`Datagram`] group of requests, for a vocabulary entry.
-///
-/// Embedded by an entry written `Datagram(group io_free::datagram_group)`.
-#[macro_export]
-macro_rules! datagram_group {
-    (@yield) => { $crate::net::datagram::DatagramYield };
-    (@output $a:lifetime) => { $crate::net::datagram::DatagramOutput<$a> };
-    (@embed $($args:tt)*) => {
-        $crate::vocab!(@embed $crate::net::datagram::Datagram, [
-            $crate::net::datagram::NetBind,
-            $crate::net::datagram::NetSendTo,
-            $crate::net::wait::NetWait,
-        ], $($args)*);
-    };
-}
 
 /// The datagram requests asked through [`Io`].
 impl<V: Vocab> Io<V> {
@@ -217,4 +192,4 @@ impl<V: Vocab> Io<V> {
     }
 }
 
-crate::slot::route!(Datagram: NetBind, NetSendTo);
+crate::slot::route!(Net: NetBind, NetSendTo);

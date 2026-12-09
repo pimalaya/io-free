@@ -149,12 +149,11 @@ impl<Q: Request> Yields<Q> for Q {
 /// Generates an application's vocabulary and its yield and output sums.
 ///
 /// An entry, `#[cfg]` allowed, is a request or `Name(group path)`, a group in
-/// one variant ([`net_group!`], [`fs_group!`], [`datagram_group!`]). Without
-/// groups, the sum gets a `forward` method and the vocabulary [`Relay`].
+/// one variant ([`net_group!`], [`fs_group!`]). Without groups, the sum gets
+/// a `forward` method and the vocabulary [`Relay`].
 ///
 /// [`net_group!`]: crate::net_group
 /// [`fs_group!`]: crate::fs_group
-/// [`datagram_group!`]: crate::datagram_group
 /// [`Relay`]: crate::forward::Relay
 ///
 /// ```rust,ignore

@@ -21,12 +21,17 @@ Capability: vocabulary. `app!` SHALL take one line per module, `field: path;`, e
 
 ### Requirement: A request names its slot
 
-Capability: vocabulary. Each request SHALL name the slot of the catalogue serving it through `Route`, implemented by the crate defining the request. io-free SHALL route its own: `slot::Net` (the `Net` group and `NetTlsAccept`), `slot::Datagram` (the datagram group and `NetWait`), `slot::Fs`, `slot::Process`, `slot::Time` (the new `Time` group), `slot::Random`, `slot::Env` and `slot::Notify`. A request served alone MAY be its own slot. A request SHALL be the vocabulary of itself alone (`Vocab` and `Yields<Q>` for every `Q: Request`), so a module serving one request names it as its vocabulary.
+Capability: vocabulary. Each request SHALL name the slot of the catalogue serving it through `Route`, implemented by the crate defining the request. io-free SHALL route its own: `slot::Net` (the `Net` group, which SHALL hold every network request: `NetRead`, `NetWrite`, `NetConnect`, `NetOpen`, `NetTlsUpgrade`, `NetTlsAccept`, `NetClose`, `NetBind`, `NetSendTo` and `NetWait`), `slot::Fs`, `slot::Process`, `slot::Time` (the `Time` group), `slot::Random`, `slot::Env` and `slot::Notify`. Streams and datagram sockets SHALL share one slot, so one module holds every handle in one table and `NetClose` closes either kind. A request served alone MAY be its own slot. A request SHALL be the vocabulary of itself alone (`Vocab` and `Yields<Q>` for every `Q: Request`), so a module serving one request names it as its vocabulary.
 
 #### Scenario: An application's own request
 - GIVEN an application defining a request routed to itself as its slot
 - WHEN a module serving it is named in the catalogue
 - THEN a coroutine asking it reaches that module, with no `vocab!` written
+
+#### Scenario: One table for streams and sockets
+- GIVEN a catalogue whose only module serves the `Net` group
+- WHEN a coroutine connects a stream, binds a socket, accepts TLS on the stream, waits on both and closes both
+- THEN every request reaches that module, the socket numbered from the same table as the stream
 
 ### Requirement: A module serves what it declares
 
@@ -200,6 +205,20 @@ A pump dropped once resumed and before its coroutine completed (an async host's 
 - GIVEN a run that already touched `RUN_STREAMS` open streams
 - WHEN it asks a request on one more
 - THEN the request is refused with `NetTooManyStreams`, until the run closes a stream
+
+### Requirement: A server accepts TLS with its own settings
+
+Capability: requests. `NetTlsAccept` SHALL ask the server side of a TLS handshake on an open stream, naming the stream and the application protocols the coroutine accepts through ALPN, most preferred first, none skipping ALPN. The host SHALL handshake with its own server settings (certificate, key, client authentication), which the request SHALL NOT carry. The request SHALL fail as any network request, SHALL implement `Forward`, its protocols going down as asked. It SHALL belong to the `Net` group and route to `slot::Net`, served by the module owning the stream, and SHALL stay out of `NetIo`, which client coroutines are bounded by: a client never accepts TLS.
+
+#### Scenario: STARTTLS on a server
+- GIVEN an SMTP server coroutine reading STARTTLS and answering that it is ready
+- WHEN it accepts TLS with `Io::tls_accept`, accepting `smtp`
+- THEN the host receives the stream and `smtp`, and no certificate name
+
+#### Scenario: A server accept through a layer
+- GIVEN a layer forwarding every request of a server coroutine below
+- WHEN the coroutine accepts TLS
+- THEN the host below receives the accept with the protocols the coroutine asked
 
 ## REMOVED Requirements
 

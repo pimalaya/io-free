@@ -504,12 +504,12 @@ fn a_pump_runs_a_dyn_future() {
 vocab! {
     Grouped, GroupedYield, GroupedOutput {
         Net(group io_free::net_group),
-        Datagram(group io_free::datagram_group),
     }
 }
 
-/// A vocabulary embedding the datagram group: its waits are answered from
-/// unread bytes too, and `take` reaches into the group.
+/// A vocabulary embedding the net group, datagram requests included: its
+/// waits are answered from unread bytes too, and `take` reaches into the
+/// group.
 #[test]
 fn a_grouped_wait_takes_unread_bytes() {
     let io = Io::<Grouped>::new();
