@@ -24,8 +24,9 @@ Smallest real path: io-smtp's send and himalaya's send, through a SOCKS5 proxy.
 - [x] Read the compile errors of a missing module, a duplicated group and a wrong module, and judge them
 - [x] The macro-free module question, answered (slot form)
 - [x] Write what the spike settled back into proposal.md
-- [ ] Owner rulings on the four points of "To rule"
-- [ ] Second pass: the chosen module form with fronts, the busy mask and async nesting, out-of-step recovery
+- [x] Owner rulings: the slot form with the slot written once, no `RunLocal`
+- [x] Second pass: the slot form with fronts, typed layers beside the busy mask, out of step per stream
+- [ ] Owner rulings on re-entry, async nesting and out of step per stream
 
 ## 2. io-free
 
