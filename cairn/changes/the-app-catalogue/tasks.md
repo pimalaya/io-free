@@ -46,41 +46,43 @@ Smallest real path: io-smtp's send and himalaya's send, through a SOCKS5 proxy.
 
 ## 3. io-free-hosts
 
-- [ ] `Serve` for every host; modules declared with `host!`: `net::std`, `fs::std`, `process::std`, `time::std`, `random`, `env::std`, `notify::*`
-- [ ] `NetHostStd` built from the net module's view: TLS per profile, timeouts; no constructor argument left for an application to pass
-- [ ] The net decision coroutine: direct, SOCKS5 (io-socks), HTTP `CONNECT` (io-http), `System` through `EnvGet`, `no_proxy` as a pure function, then `NetTlsUpgrade` to the target; URL and environment parsing taken back from ccb8bfb src/proxy/
-- [ ] The net module's view type (profiles: TLS, proxy, credentials as `SecretString`)
-- [ ] Notify backends by feature: notify-rust with libdbus (`vendored`), zbus, zbus async, Android
-- [ ] Live proxy tests (Docker SOCKS5 and HTTP proxies) through `app!`, never against a real account
-- [ ] Spec, log, CHANGELOG
+- [x] `Serve` for every host; modules declared with `host!`: `net::std`, `fs::std`, `process::std`, `time::std`, `random`, `env::std`, `notify::*`
+- [x] `NetHostStd` built from the net module's view: TLS per profile, timeouts; no constructor argument left for an application to pass
+- [x] The net decision coroutine: direct, SOCKS5 (io-socks), HTTP `CONNECT` (io-http), `System` through `EnvGet`, `no_proxy` as a pure function, then `NetTlsUpgrade` to the target; URL and environment parsing taken back from ccb8bfb src/proxy/
+- [x] The net module's view type (profiles: TLS, proxy, credentials as `SecretString`)
+- [x] Notify backends by feature: `notify::dbus` (libdbus, `vendored`), `notify::zbus` (blocking and async), `notify::rust` for macOS and Windows; Android supplies its own
+- [x] Live proxy tests (Docker SOCKS5 and HTTP proxies) through `app!`, never against a real account
+- [x] Spec, log, CHANGELOG
 
 ## 4. Protocol crates
 
-- [ ] io-socks: new crate from io-proxy's `socks::v5` (no_std, `socks5_connect`, credentials zeroized), tests, CI on the family workflow, cairn, README on io-free's shape; the owner creates the repository
-- [ ] io-http: `http_connect` from io-proxy 6d05b53 (on `http11_headers_read`, `HttpAuthBasic`); `url` made optional so that `http_connect` builds without it; client/std.rs and the pimalaya-stream dependency removed; `HttpRun` and `HttpRunAsync` generated; re-pinned on io-free master
-- [ ] io-proxy: deprecation README pointing at io-socks and io-http, the repository archived after the wave; its 6 local commits never released
-- [ ] io-imap, io-smtp, io-managesieve, io-oauth and every other crate with a client: std clients removed (with their `tls` and `proxy` options), `*Run` and `*RunAsync` generated, session state as a no_std value, re-pinned on io-free master; io-smtp's uncommitted port folded in first
-- [ ] `HttpAuthBasic::new` callers fixed (calendula src/caldav/client.rs:275, cardamum src/carddav/client.rs:304, io-oauth src/client/std.rs:216, linux-old src/sync/connector.rs:453, neverest src/dav/auth.rs:25, io-jmap tests/stalwart.rs:25, io-webdav tests/common/mod.rs:81 and examples/list_calendars.rs:36)
-- [ ] Each crate: spec, log, CHANGELOG
+- [x] io-socks: new crate from io-proxy's `socks::v5` (no_std, `socks5_connect`, credentials zeroized), tests, CI on the family workflow, cairn, README on io-free's shape (local repository a023914)
+- [ ] io-socks: the owner creates the GitHub repository
+- [x] io-http: `http_connect` from io-proxy 6d05b53 (on `http11_headers_read`, `HttpAuthBasic`); `url` made optional so that `http_connect` builds without it; client/std.rs and the pimalaya-stream dependency removed; `HttpRun` and `HttpRunAsync` generated; re-pinned on io-free master
+- [ ] io-proxy: deprecation README pointing at io-socks and io-http, the repository archived after the wave; its local commits never released (left for the push, with the owner)
+- [x] io-imap, io-smtp, io-managesieve, io-oauth and every other crate with a client: std clients removed (with their `tls` and `proxy` options), `*Run` and `*RunAsync` generated, session state as a no_std value, re-pinned on io-free master; io-smtp's uncommitted port folded in first
+- [x] `HttpAuthBasic::new` callers fixed (calendula src/caldav/client.rs:275, cardamum src/carddav/client.rs:304, io-oauth src/client/std.rs:216, linux-old src/sync/connector.rs:453, neverest src/dav/auth.rs:25, io-jmap tests/stalwart.rs:25, io-webdav tests/common/mod.rs:81 and examples/list_calendars.rs:36)
+- [x] Each crate: spec, log, CHANGELOG
 
 ## 5. pimalaya-config
 
-- [ ] `duration` pure no_std
-- [ ] Config loading as a coroutine (`FsFileRead`, `EnvGet`), TOML parsing and deep merge pure
-- [ ] `Secret::Command` as a coroutine yielding `ProcessExec`, resolved once before any session
-- [ ] Notifications through `NotifySend`
-- [ ] The family's proxy and TLS configuration shapes and their projection onto the net module's view, replacing himalaya/src/proxy.rs and carillon/src/config/proxy.rs
-- [ ] Spec, log, CHANGELOG
+- [x] `duration` pure no_std
+- [x] Config loading as a coroutine (`FsFileRead`, `EnvGet`), TOML parsing and deep merge pure
+- [x] `Secret::Command` as a coroutine yielding `ProcessExec`, resolved once before any session
+- [x] Notifications through `NotifySend`
+- [x] The family's proxy and TLS configuration shapes and their projection onto the net module's view, replacing himalaya/src/proxy.rs and carillon/src/config/proxy.rs
+- [x] Spec, log, CHANGELOG
 
 ## 6. Applications
 
 One rewrite each: `app!`, `App::new(&config)`, controllers on `app.run` or the extension traits, pump loops, host construction and proxy glue removed, pins moved from pimalaya-stream to io-free-hosts.
 
-- [ ] himalaya first, as the reference
-- [ ] neverest, with its pool as N `App`
-- [ ] calendula, cardamum, carillon, comodoro, ortie, sirup, unfog, mml, journal
-- [ ] android and linux, the origin of this change
-- [ ] Each: cairn, CHANGELOG
+- [x] himalaya first, as the reference
+- [x] neverest, with its pool as N `App`
+- [x] calendula, cardamum, carillon, comodoro, ortie, sirup, unfog, mml
+- [ ] journal: holds the owner's uncommitted work, left untouched
+- [x] android and linux, the origin of this change
+- [x] Each: cairn, CHANGELOG
 
 ## 7. Close
 

@@ -51,6 +51,14 @@ Run of the plan from 2026-12-09, autonomous (owner: "va en autonomie à travers 
 - himalaya 370de9d6: one catalogue, one net profile per backend, secrets resolved once; 2,030 lines of hosts and glue removed. 937 tests.
 - carillon 9a2c859: one `App` per connection with its own net (silence, shutdown), time and watch modules; credentials stay resolved per attempt (daemon spec, owner fix CRL-1: OAuth tokens expire), only the proxy password once per session; the `AUDIO` alarm sound hint is gone. 250 tests, oracle identical.
 
+- android 7c915b3e: the bridge on one `app!` over its own net module (the Java transport, a `NetUrlOpen` request keyed by URL), io-imap's tag and body modules; IMAP and SMTP on the extension traits; HTTP backends and discovery keep a layer coroutine of their own (io-http's `HttpSend` has no slot). 771 tests, `cargo ndk` check green. The owner's 5 uncommitted cairn files there left untouched.
+
+## Left for the owner
+
+- Push, in order: io-free, io-socks (once its GitHub repository exists), io-free-hosts, io-http, io-oauth, the other libraries, pimalaya-config, the applications; relock each on the pushed revisions (every lock holds local path entries).
+- io-proxy's deprecation README and archive; pimalaya/stream's `coroutine-v2` deleted and the repository archived; io-free's `coroutine-v2` deleted.
+- journal, ported once its pending work is committed.
+
 ## Follow-ups noted
 
 - The environment's proxy, ruled by io-free-hosts: IMAP, SMTP and ManageSieve read only `all_proxy`, HTTPS targets `https_proxy` before `all_proxy`; before, every backend read `all_proxy` then `https_proxy`. A user relying on `https_proxy` alone for IMAP now connects directly (himalaya, neverest flag it BREAKING). To rule.
