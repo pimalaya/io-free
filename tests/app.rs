@@ -12,19 +12,30 @@ use std::{
     collections::VecDeque,
     error::Error,
     panic::{self, AssertUnwindSafe},
+    sync::Arc,
 };
 
 use io_free::{
     buffer::{HostBuffers, ReadBuffers},
+    env::EnvGetError,
     io::Io,
     net::{
         connect::{NetConnect, NetEndpoint, NetProfile},
         *,
     },
-    notify::NotifySendError,
+    notify::{NotifySendError, NotifySendParams},
     run::Run,
     vocab::Yields,
 };
+
+/// A notification of `summary` over `body`, with no sound.
+fn notification(summary: &str, body: &str) -> NotifySendParams {
+    NotifySendParams {
+        summary: String::from(summary),
+        body: String::from(body),
+        sound_name: None,
+    }
+}
 
 /// A scripted peer and the plain host serving the `Net` group over it.
 mod peer {
@@ -182,7 +193,7 @@ mod net_proxy {
     where
         V: NetOpenIo + Yields<EnvGet>,
     {
-        let Some(proxy) = io.env_get(String::from("PROXY")).await else {
+        let Ok(Some(proxy)) = io.env_get(String::from("PROXY")).await else {
             return io.open(to.endpoint, to.profile).await;
         };
 
@@ -245,7 +256,7 @@ mod env_map {
     impl<V: Yields<EnvGet>> Serve<EnvGet, V> for EnvMap<'_> {
         fn serve<B: HostBuffers>(&mut self, name: String, answer: Answer<'_, V, B>) {
             let value = self.vars.iter().find(|(key, _)| *key == name);
-            answer.reply(V::reply(value.map(|(_, value)| String::from(*value))));
+            answer.reply(V::reply(Ok(value.map(|(_, value)| String::from(*value)))));
         }
     }
 
@@ -281,7 +292,7 @@ mod env_none {
 
     impl<V: Yields<EnvGet>> Serve<EnvGet, V> for EnvNone {
         fn serve<B: HostBuffers>(&mut self, _: String, answer: Answer<'_, V, B>) {
-            answer.reply(V::reply(None));
+            answer.reply(V::reply(Ok(None)));
         }
     }
 
@@ -329,8 +340,12 @@ mod notify_sink {
         fn serve<B: HostBuffers>(&mut self, ask: NotifySendParams, answer: Answer<'_, V, B>) {
             let reply = match self.sink {
                 Some(sink) => {
-                    sink.borrow_mut()
-                        .push(format!("{}: {}", ask.summary, ask.body));
+                    let shown = match &ask.sound_name {
+                        Some(sound) => format!("{}: {} ({sound})", ask.summary, ask.body),
+                        None => format!("{}: {}", ask.summary, ask.body),
+                    };
+
+                    sink.borrow_mut().push(shown);
                     Ok(())
                 }
                 None => Err(NotifySendError::Unavailable),
@@ -461,6 +476,89 @@ mod proxied {
 mod bare {
     io_free::app! {
         env: crate::env_none;
+    }
+}
+
+/// An environment read from pairs the configuration shares.
+mod env_shared {
+    use std::sync::Arc;
+
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        env::EnvGet,
+        pump::Answer,
+        slot,
+        vocab::Yields,
+    };
+
+    use crate::env_map::EnvView;
+
+    /// Answers from the view it shares.
+    pub struct EnvShared {
+        pub view: Arc<EnvView>,
+    }
+
+    impl app::Module<'_> for EnvShared {
+        type Vocab = EnvGet;
+        type View = Arc<EnvView>;
+
+        fn new(view: Arc<EnvView>) -> Self {
+            Self { view }
+        }
+    }
+
+    impl<V: Yields<EnvGet>> Serve<EnvGet, V> for EnvShared {
+        fn serve<B: HostBuffers>(&mut self, name: String, answer: Answer<'_, V, B>) {
+            let value = self.view.vars.iter().find(|(key, _)| *key == name);
+            answer.reply(V::reply(Ok(value.map(|(_, value)| String::from(*value)))));
+        }
+    }
+
+    /// The module `app!` reads.
+    pub type Module<'a> = EnvShared;
+
+    /// Its slot.
+    pub type Slot = slot::Env;
+}
+
+mod shared {
+    io_free::app! {
+        env: crate::env_shared;
+    }
+}
+
+mod mixed {
+    io_free::app! {
+        env: crate::env_shared;
+        notify: crate::notify_sink;
+    }
+}
+
+/// A configuration sharing its environment view, lending its sink.
+struct SharedConfig<'s> {
+    env: Arc<env_map::EnvView>,
+    notify: notify_sink::NotifyView<'s>,
+}
+
+impl AsRef<Arc<env_map::EnvView>> for SharedConfig<'_> {
+    fn as_ref(&self) -> &Arc<env_map::EnvView> {
+        &self.env
+    }
+}
+
+impl<'s> AsRef<notify_sink::NotifyView<'s>> for SharedConfig<'s> {
+    fn as_ref(&self) -> &notify_sink::NotifyView<'s> {
+        &self.notify
+    }
+}
+
+fn shared_config<'s>(sink: Option<&'s RefCell<Vec<String>>>) -> SharedConfig<'s> {
+    let vars = vec![("PROXY", "proxy.test")];
+
+    SharedConfig {
+        env: Arc::new(env_map::EnvView { vars }),
+        notify: notify_sink::NotifyView { sink },
     }
 }
 
@@ -602,13 +700,29 @@ fn a_module_borrows_its_sink() {
     let config = config(Vec::new(), false, Some(&sink));
     let mut app = proxied::App::new(&config);
 
-    let notify =
-        |io: Io<proxied::AppVocab>| io.notify_send(String::from("Mail"), String::from("2 new"));
+    let notify = |io: Io<proxied::AppVocab>| io.notify_send(notification("Mail", "2 new"));
 
     app.run(notify).unwrap();
     app.run(notify).unwrap();
 
     assert_eq!(*sink.borrow(), ["Mail: 2 new", "Mail: 2 new"]);
+}
+
+/// The sound a notification asks reaches its module.
+#[test]
+fn a_notification_carries_its_sound_name() {
+    let sink = RefCell::new(Vec::new());
+    let config = config(Vec::new(), false, Some(&sink));
+    let mut app = proxied::App::new(&config);
+
+    let alarm = NotifySendParams {
+        sound_name: Some(String::from("alarm-clock-elapsed")),
+        ..notification("Alarm", "Standup")
+    };
+
+    app.run(|io| io.notify_send(alarm)).unwrap();
+
+    assert_eq!(*sink.borrow(), ["Alarm: Standup (alarm-clock-elapsed)"]);
 }
 
 #[test]
@@ -617,7 +731,7 @@ fn a_notification_without_service_fails_and_the_coroutine_goes_on() {
     let mut app = proxied::App::new(&config);
 
     let (notified, after) = app.run(|io| async move {
-        let notified = io.notify_send(String::from("Mail"), String::new()).await;
+        let notified = io.notify_send(notification("Mail", "")).await;
         let after = io.env_get(String::from("PROXY")).await;
         (notified, after)
     });
@@ -626,7 +740,7 @@ fn a_notification_without_service_fails_and_the_coroutine_goes_on() {
     assert!(matches!(err, NotifySendError::Unavailable));
     assert_eq!(err.to_string(), "No notification service on the host");
     assert!(err.source().is_none());
-    assert_eq!(after, None);
+    assert_eq!(after, Ok(None));
 }
 
 #[test]
@@ -643,7 +757,47 @@ fn a_notification_failure_keeps_the_host_error_whole() {
 fn a_catalogue_borrowing_nothing_builds_from_any_configuration() {
     let mut app = bare::App::new(&());
     let value = app.run(|io| io.env_get(String::from("HOME")));
-    assert_eq!(value, None);
+    assert_eq!(value, Ok(None));
+}
+
+/// A module sharing its view borrows nothing of the configuration: an
+/// `App<'static>` is built from one dropped right after.
+#[test]
+fn an_app_owning_its_views_outlives_its_configuration() {
+    let mut app: shared::App<'static> = {
+        let config = shared_config(None);
+        shared::App::new(&config)
+    };
+
+    assert_eq!(Arc::strong_count(&app.modules.env.view), 1);
+
+    let value = app.run(|io| io.env_get(String::from("PROXY")));
+    assert_eq!(value, Ok(Some(String::from("proxy.test"))));
+}
+
+/// A shared view and a borrowed one sit in one catalogue, each module
+/// built from its own.
+#[test]
+fn a_shared_view_and_a_borrowed_one_build_one_app() {
+    let sink = RefCell::new(Vec::new());
+    let config = shared_config(Some(&sink));
+    let mut app = mixed::App::new(&config);
+
+    assert_eq!(Arc::strong_count(&config.env), 2);
+
+    app.run(|io| async move {
+        let proxy = io.env_get(String::from("PROXY")).await.unwrap().unwrap();
+        io.notify_send(notification("Proxy", &proxy)).await
+    })
+    .unwrap();
+
+    assert_eq!(*sink.borrow(), ["Proxy: proxy.test"]);
+}
+
+#[test]
+fn an_environment_variable_not_unicode_shows_why() {
+    let err = EnvGetError::NotUnicode;
+    assert_eq!(err.to_string(), "Environment variable is not valid Unicode");
 }
 
 /// A host panicking mid-read drops the run: the stream is out of step,
@@ -758,7 +912,7 @@ fn a_layer_forwards_the_new_requests_into_the_catalogue() {
         let handle = io.open(NetEndpoint::Unix(String::from("/run/x")), NetProfile(0));
         let handle = handle.await.unwrap();
         let proxy = io.env_get(String::from("PROXY")).await;
-        io.notify_send(String::from("Open"), format!("{handle:?}"))
+        io.notify_send(notification("Open", &format!("{handle:?}")))
             .await
             .unwrap();
         proxy
@@ -777,7 +931,7 @@ fn a_layer_forwards_the_new_requests_into_the_catalogue() {
         }
     });
 
-    assert_eq!(proxy.as_deref(), Some("proxy.test"));
+    assert_eq!(proxy, Ok(Some(String::from("proxy.test"))));
     assert_eq!(app.modules.net.host.seen, ["open unix"]);
     assert_eq!(*sink.borrow(), ["Open: Handle(1)"]);
 }

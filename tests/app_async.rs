@@ -108,8 +108,8 @@ mod net_async {
             match ask {
                 NetYield::Connect(to) => Ok(async move {
                     let endpoint = match io.env_get(String::from("TARGET")).await {
-                        Some(path) => NetEndpoint::Unix(path),
-                        None => to.endpoint,
+                        Ok(Some(path)) => NetEndpoint::Unix(path),
+                        _ => to.endpoint,
                     };
 
                     <V as Yields<NetConnect>>::reply(io.open(endpoint, to.profile).await)
@@ -165,7 +165,7 @@ mod env_async {
 
             ready.await;
             let value = (name == "TARGET").then(|| String::from("/run/target"));
-            answer.reply(V::reply(value));
+            answer.reply(V::reply(Ok(value)));
         }
     }
 

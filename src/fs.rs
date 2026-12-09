@@ -17,6 +17,11 @@
 //! it with U+FFFD in place of the invalid bytes, and a request naming that
 //! lossy name reaches the file having it, if any, never the entry listed.
 //!
+//! Two requests reach paths given by the user, such as a configuration
+//! file named on the command line, and take any path of the host's
+//! platform ([`FsPath`](path::FsPath)): [`FsFileRead`] and [`FsPathMeta`].
+//! A text path converts into one as is.
+//!
 //! ## What is not here
 //!
 //! Locks are the protocol's own requests, as anything one format alone

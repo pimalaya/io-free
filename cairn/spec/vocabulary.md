@@ -108,7 +108,7 @@ Each request SHALL name the slot of the catalogue serving it through `Route`, im
 
 ### Requirement: A module serves what it declares
 
-A module SHALL implement `Module<'a>`, naming what it serves (a request or a group) and its view, `&'a View` or `()`, and `Serve<Q, V>`, or `ServeAsync<Q, V>` under an asynchronous runtime, for what it serves, `V` being the application's vocabulary. The Rust module holding it SHALL export `pub type Module<'a>` and `pub type Slot`, the slot written only there; a module claiming the wrong slot SHALL fail to compile, its own requests then reaching no module. `ServeAsync::serve` SHALL be a plain `async fn`: only the catalogue calls it, on concrete types, which see its `Send`.
+A module SHALL implement `Module<'a>`, naming what it serves (a request or a group) and its view, `Arc<View>`, `&'a View` or `()`, and `Serve<Q, V>`, or `ServeAsync<Q, V>` under an asynchronous runtime, for what it serves, `V` being the application's vocabulary. The Rust module holding it SHALL export `pub type Module<'a>` and `pub type Slot`, the slot written only there; a module claiming the wrong slot SHALL fail to compile, its own requests then reaching no module. `ServeAsync::serve` SHALL be a plain `async fn`: only the catalogue calls it, on concrete types, which see its `Send`.
 
 #### Scenario: One module for both runtimes
 - GIVEN a module implementing `Serve` and `ServeAsync`
@@ -136,12 +136,22 @@ A module MAY answer a request through a coroutine of its own (`Serve::front`, `S
 
 ### Requirement: The configuration is the only argument
 
-`App::new` SHALL take the application's configuration only, each module's view taken from it through `FromConfig`: `()` from any configuration, `&'a View` where the configuration is `AsRef<View>`. A module needing settings SHALL get them from its view, never from a setter.
+`App::new` SHALL take the application's configuration only, borrowed for `'c`, decoupled from the modules' `'a`, each module's view taken from it through `FromConfig`: `()` from any configuration, `Arc<View>` cloned where the configuration is `AsRef<Arc<View>>`, `&'a View` where it is `AsRef<View>` and outlives `'a`. A module owning its view (`()`, `Arc<View>`) SHALL leave the `App` free of the configuration's borrow, so an `App<'static>` is built from a configuration living less and kept beside a long-lived session without leaking anything; a module borrowing its view SHALL keep working, the `App` then living as long as that borrow. A module needing settings SHALL get them from its view, never from a setter.
 
 #### Scenario: A configuration missing a view
 - GIVEN a catalogue whose module declares a view
 - WHEN the application's configuration does not implement `AsRef` of that view
 - THEN `App::new` fails to compile, naming the missing `AsRef`
+
+#### Scenario: An App outliving its configuration
+- GIVEN a catalogue whose modules share their views (`Arc<View>`)
+- WHEN an `App<'static>` is built from a configuration dropped right after
+- THEN coroutines run on it with that configuration's views
+
+#### Scenario: A shared view beside a borrowed one
+- GIVEN a catalogue holding a module sharing its view and one borrowing a sink from the configuration
+- WHEN the `App` is built and a coroutine asks both
+- THEN each module answers from its own view
 
 ### Requirement: The application sizes the read buffers
 

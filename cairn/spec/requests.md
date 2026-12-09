@@ -187,12 +187,17 @@ A connection SHALL ask a `NetConnectTo`, its endpoint and a `NetProfile`, an opa
 
 ### Requirement: Filesystem requests name one path each
 
-The `fs` module SHALL offer one request per filesystem operation, each naming one path (two for a rename or a copy), never a set of paths: whole files read and written, ranges read and written at an offset, files truncated, removed, copied and synced, directories read, created with their parents, removed (empty or recursively) and synced, paths renamed, their metadata read and canonicalized. A path SHALL be a `String` whose components are separated by `/`, which a host passes to its filesystem as is. A directory's entries SHALL carry their names only, a name that is not valid UTF-8 converted lossily (a request naming that lossy name reaches the file which has it, if any, never the entry listed), their kind with symbolic links followed, and whether the entry is itself a link: a symbolic link leading nowhere SHALL be `Missing` with `link` set, and an entry renamed or removed between the listing and the reading of its kind SHALL be `Missing` with `link` unset, a link included. The group SHALL embed in a vocabulary as `Fs(group io_free::fs_group)`, and every request SHALL implement `Forward`, so the group forwards from any vocabulary embedding it. Locks, the clock, randomness and the identity of the process SHALL NOT be filesystem requests.
+The `fs` module SHALL offer one request per filesystem operation, each naming one path (two for a rename or a copy), never a set of paths: whole files read and written, ranges read and written at an offset, files truncated, removed, copied and synced, directories read, created with their parents, removed (empty or recursively) and synced, paths renamed, their metadata read and canonicalized. A path SHALL be a `String` whose components are separated by `/`, which a host passes to its filesystem as is, except for `FsFileRead` and `FsPathMeta`, the two requests a path given by the user reaches (a configuration file named on the command line), whose path SHALL be an `FsPath`: the bytes of the platform's spelling (`OsStr::as_encoded_bytes`, bytes on Unix, WTF-8 on Windows), a text path converting into one as is (`From<String>`, `From<&str>`), shown lossily, so a path that is not UTF-8 reaches its file exactly. A directory's entries SHALL carry their names only, a name that is not valid UTF-8 converted lossily (a request naming that lossy name reaches the file which has it, if any, never the entry listed), their kind with symbolic links followed, and whether the entry is itself a link: a symbolic link leading nowhere SHALL be `Missing` with `link` set, and an entry renamed or removed between the listing and the reading of its kind SHALL be `Missing` with `link` unset, a link included. The group SHALL embed in a vocabulary as `Fs(group io_free::fs_group)`, and every request SHALL implement `Forward`, so the group forwards from any vocabulary embedding it. Locks, the clock, randomness and the identity of the process SHALL NOT be filesystem requests.
 
 #### Scenario: A batch of paths
 - GIVEN a coroutine needing the content of three files
 - WHEN it reads them
 - THEN it asks three `FsFileRead`, each answered on its own
+
+#### Scenario: A path that is not UTF-8
+- GIVEN an `FsPath` holding the byte `0xFF`
+- WHEN a coroutine asks `FsPathMeta` then `FsFileRead` of it
+- THEN the host receives the same bytes in both, and the path shows with U+FFFD in place of the byte
 
 #### Scenario: A layer over a filesystem coroutine
 - GIVEN a layer answering the clock itself and forwarding the filesystem group below
@@ -253,21 +258,31 @@ Every filesystem reply SHALL be a `Result` over `FsError`: `NotFound` for a miss
 
 ### Requirement: The environment is asked of the host
 
-`EnvGet` SHALL ask the value of one environment variable, answered `None` when unset or not valid Unicode, routed to `slot::Env`, asked with `Io::env_get`. It SHALL implement `Forward`, its reply going up as is.
+`EnvGet` SHALL ask the value of one environment variable, answered `Ok(None)` when unset and `Err(EnvGetError::NotUnicode)` when set to a value that is not valid Unicode, so a coroutine tells the two apart (the system's proxy fails on the latter, naming the variable), routed to `slot::Env`, asked with `Io::env_get`. It SHALL implement `Forward`, its reply going up as is.
 
 #### Scenario: A proxy named by the environment
 - GIVEN a net module's front deciding a connection's route
 - WHEN it connects
 - THEN it asks the proxy variable through `EnvGet` before opening any stream
 
+#### Scenario: A value that is not valid Unicode
+- GIVEN a host whose variable holds bytes that are not UTF-8
+- WHEN a coroutine asks it through `EnvGet`
+- THEN it gets `EnvGetError::NotUnicode`, never `None`
+
 ### Requirement: Notifications are asked of the host
 
-`NotifySend` SHALL ask the host to show one notification, a summary and a body (`NotifySendParams`), routed to `slot::Notify`, asked with `Io::notify_send`. Its reply SHALL be a `Result` over `NotifySendError`: `Unavailable` when no notification service answers, `Failed` keeping the host's error whole as its source; the coroutine SHALL go on. It SHALL implement `Forward`, its reply going up as is.
+`NotifySend` SHALL ask the host to show one notification, a summary, a body and an optional sound named by the freedesktop sound naming specification (`NotifySendParams::sound_name`, such as `alarm-clock-elapsed`), routed to `slot::Notify`, asked with `Io::notify_send(params)`. Its reply SHALL be a `Result` over `NotifySendError`: `Unavailable` when no notification service answers, `Failed` keeping the host's error whole as its source; the coroutine SHALL go on. It SHALL implement `Forward`, its reply going up as is.
 
 #### Scenario: No notification service
 - GIVEN a host with no notification service
 - WHEN a coroutine asks `NotifySend`
 - THEN it gets `NotifySendError::Unavailable` and goes on
+
+#### Scenario: An alarm asking its sound
+- GIVEN a coroutine asking `NotifySend` with `sound_name` set to `alarm-clock-elapsed`
+- WHEN its notify module answers it
+- THEN the module sees the sound name with the summary and the body
 
 ### Requirement: A connection is opened as configured, a stream as asked
 

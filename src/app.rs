@@ -25,7 +25,7 @@
 
 use core::future::{Future, Pending};
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 
 use crate::{buffer::HostBuffers, io::Io, pump::Answer, vocab::Vocab};
 
@@ -42,33 +42,51 @@ pub trait Module<'a>: Sized {
     /// [`Net`](crate::net::Net).
     type Vocab: Vocab;
 
-    /// What it is built from: `&'a View` for a view the application's
-    /// configuration projects onto (`AsRef<View>`), `()` for nothing.
+    /// What it is built from: `Arc<View>` for a view the application's
+    /// configuration shares (`AsRef<Arc<View>>`), `&'a View` for one it
+    /// lends (`AsRef<View>`), `()` for nothing.
+    ///
+    /// A module owning its view leaves the `App` free of the configuration's
+    /// borrow: an `App<'static>` is built from a configuration living less.
     type View;
 
     /// Builds the module.
     fn new(view: Self::View) -> Self;
 }
 
-/// A module's [`Module::View`], taken from the application's configuration.
-pub trait FromConfig<'a, C: ?Sized> {
+/// A module's [`Module::View`], taken from the application's configuration
+/// borrowed for `'c`.
+pub trait FromConfig<'c, C: ?Sized> {
     /// Takes the view out of `config`.
-    fn from_config(config: &'a C) -> Self;
+    fn from_config(config: &'c C) -> Self;
 }
 
 /// No view: any configuration builds it.
-impl<'a, C: ?Sized> FromConfig<'a, C> for () {
-    fn from_config(_: &'a C) -> Self {}
+impl<'c, C: ?Sized> FromConfig<'c, C> for () {
+    fn from_config(_: &'c C) -> Self {}
 }
 
-/// A borrowed view: the configuration projects onto it.
-impl<'a, C, T> FromConfig<'a, C> for &'a T
+/// A borrowed view: the configuration projects onto it, for as long as
+/// the module borrows it at most.
+impl<'a, 'c: 'a, C, T> FromConfig<'c, C> for &'a T
 where
     C: ?Sized + AsRef<T>,
     T: ?Sized,
 {
-    fn from_config(config: &'a C) -> Self {
+    fn from_config(config: &'c C) -> Self {
         config.as_ref()
+    }
+}
+
+/// A shared view: the configuration's `Arc`, cloned, so the module borrows
+/// nothing.
+impl<'c, C, T> FromConfig<'c, C> for Arc<T>
+where
+    C: ?Sized + AsRef<Arc<T>>,
+    T: ?Sized,
+{
+    fn from_config(config: &'c C) -> Self {
+        Arc::clone(config.as_ref())
     }
 }
 
@@ -354,12 +372,15 @@ macro_rules! app {
 
         impl<'a> App<'a> {
             /// Builds every module from its view of `config`.
-            pub fn new<C>(config: &'a C) -> Self
+            ///
+            /// A module owning its view borrows nothing of `config`: an
+            /// `App` of such modules outlives it.
+            pub fn new<'c, C>(config: &'c C) -> Self
             where
                 C: ?Sized,
                 $(
                     <$($p)::+::Module<'a> as $crate::app::Module<'a>>::View:
-                        $crate::app::FromConfig<'a, C>,
+                        $crate::app::FromConfig<'c, C>,
                 )+
             {
                 Self {

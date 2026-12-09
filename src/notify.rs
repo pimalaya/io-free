@@ -54,6 +54,10 @@ pub struct NotifySendParams {
     pub summary: String,
     /// The text under it.
     pub body: String,
+    /// The sound played with it, a name of the freedesktop sound naming
+    /// specification such as `alarm-clock-elapsed` (the `sound-name`
+    /// hint); `None` for the service's own choice.
+    pub sound_name: Option<String>,
 }
 
 /// Shows one desktop notification.
@@ -66,16 +70,15 @@ impl Request for NotifySend {
 
 /// The notification request asked through [`Io`].
 impl<V: Vocab> Io<V> {
-    /// Shows a notification of `summary` over `body`.
+    /// Shows the notification `params` describe.
     pub fn notify_send(
         self,
-        summary: String,
-        body: String,
+        params: NotifySendParams,
     ) -> Yielding<V, NotifySend, AsIs<Result<(), NotifySendError>>>
     where
         V: Yields<NotifySend>,
     {
-        Yielding::new(NotifySendParams { summary, body }, |reply| reply)
+        Yielding::new(params, |reply| reply)
     }
 }
 

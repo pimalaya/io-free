@@ -7,7 +7,10 @@ use alloc::{string::String, vec::Vec};
 
 use crate::{
     driver::Yielding,
-    fs::{FsError, path::FsPathPair},
+    fs::{
+        FsError,
+        path::{FsPath, FsPathPair},
+    },
     io::{AsIs, Io},
     vocab::{Request, Vocab, Yields},
 };
@@ -77,7 +80,7 @@ pub struct FsFileTruncateParams {
 pub enum FsFileRead {}
 
 impl Request for FsFileRead {
-    type Params = String;
+    type Params = FsPath;
     type Output<'a> = Result<Vec<u8>, FsError>;
 }
 
@@ -160,7 +163,7 @@ impl<V: Vocab> Io<V> {
     /// Reads the whole file at `path`.
     pub fn file_read(
         self,
-        path: impl Into<String>,
+        path: impl Into<FsPath>,
     ) -> Yielding<V, FsFileRead, AsIs<Result<Vec<u8>, FsError>>>
     where
         V: Yields<FsFileRead>,

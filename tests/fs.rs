@@ -78,7 +78,7 @@ async fn tour<V: FsIo>(io: Io<V>) -> Vec<String> {
 /// Answers each request of the group with a reply naming what it asked.
 fn reply(ask: FsYield) -> FsOutput<'static> {
     match ask {
-        FsYield::FileRead(path) => FsOutput::FileRead(Ok(path.into_bytes())),
+        FsYield::FileRead(path) => FsOutput::FileRead(Ok(path.0)),
         FsYield::FileWrite(params) => {
             let expected = FsFileWriteParams {
                 path: String::from("w"),
@@ -350,4 +350,52 @@ fn a_replaced_path_reaches_the_coroutine_as_such() {
     );
     assert!(replaced.source().is_none());
     assert!(matches!(synced, Err(FsError::Failed(_))));
+}
+
+/// A path that is not UTF-8 reaches the host byte for byte, and shows
+/// with U+FFFD in place of each invalid sequence.
+#[test]
+fn a_path_not_utf8_reaches_the_host_exactly() {
+    let raw = b"conf\xffig.toml".to_vec();
+    let path = FsPath(raw.clone());
+
+    assert_eq!(path.to_str(), None);
+    assert_eq!(path.to_string(), "conf\u{FFFD}ig.toml");
+    assert_eq!(FsPath::from("a/b"), "a/b");
+    assert_eq!(FsPath::from(String::from("a/b")).to_str(), Some("a/b"));
+
+    let read = |io: Io<Files>| async move {
+        let meta = io.path_meta(path.clone()).await.map(|meta| meta.len);
+        let bytes = io.file_read(path).await;
+        (meta, bytes)
+    };
+
+    let coroutine = pin!(read(Io::new()));
+    let mut pump = Pump::<Files, _, _>::new(coroutine, ReadBuffer::new(4, 64));
+    let mut seen = Vec::new();
+
+    let (meta, bytes) = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: FilesYield::Fs(FsYield::PathMeta(path)),
+                answer,
+            } => {
+                seen.push(path.0);
+                answer.reply(FilesOutput::Fs(FsOutput::PathMeta(Ok(meta()))));
+            }
+            PumpState::Yielded {
+                request: FilesYield::Fs(FsYield::FileRead(path)),
+                answer,
+            } => {
+                seen.push(path.0);
+                answer.reply(FilesOutput::Fs(FsOutput::FileRead(Ok(b"x".to_vec()))));
+            }
+            PumpState::Yielded { .. } => panic!("unexpected request"),
+            PumpState::Complete(output) => break output,
+        }
+    };
+
+    assert_eq!(meta.unwrap(), 5);
+    assert_eq!(bytes.unwrap(), b"x");
+    assert_eq!(seen, [raw.clone(), raw]);
 }

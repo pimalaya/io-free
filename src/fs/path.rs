@@ -2,9 +2,9 @@
 //!
 //! Paths to rename, inspect and resolve, whatever they lead to.
 
-use core::time::Duration;
+use core::{fmt, str, time::Duration};
 
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 
 use crate::{
     driver::Yielding,
@@ -12,6 +12,69 @@ use crate::{
     io::{AsIs, Io},
     vocab::{Request, Vocab, Yields},
 };
+
+/// A path as the host's platform spells it, any path included: the bytes
+/// of std's `OsStr::as_encoded_bytes`, a Unix path's own bytes, WTF-8 on
+/// Windows.
+///
+/// A path that is UTF-8 is the text path every other request carries, the
+/// same to every host. One that is not names a file only to a host of the
+/// platform it came from, such as a path given on its command line.
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct FsPath(pub Vec<u8>);
+
+impl FsPath {
+    /// The path as text, `None` when it is not UTF-8.
+    pub fn to_str(&self) -> Option<&str> {
+        str::from_utf8(&self.0).ok()
+    }
+}
+
+impl From<String> for FsPath {
+    fn from(path: String) -> Self {
+        Self(path.into_bytes())
+    }
+}
+
+impl From<&String> for FsPath {
+    fn from(path: &String) -> Self {
+        Self(path.as_bytes().to_vec())
+    }
+}
+
+impl From<&str> for FsPath {
+    fn from(path: &str) -> Self {
+        Self(path.as_bytes().to_vec())
+    }
+}
+
+impl PartialEq<str> for FsPath {
+    fn eq(&self, path: &str) -> bool {
+        self.0 == path.as_bytes()
+    }
+}
+
+impl PartialEq<&str> for FsPath {
+    fn eq(&self, path: &&str) -> bool {
+        self.0 == path.as_bytes()
+    }
+}
+
+/// Shows the path as text, U+FFFD in place of each byte sequence that is
+/// not UTF-8.
+impl fmt::Display for FsPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for chunk in self.0.utf8_chunks() {
+            f.write_str(chunk.valid())?;
+
+            if !chunk.invalid().is_empty() {
+                f.write_str("\u{FFFD}")?;
+            }
+        }
+
+        Ok(())
+    }
+}
 
 /// What a path is, symbolic links followed.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -68,7 +131,7 @@ impl Request for FsPathRename {
 pub enum FsPathMeta {}
 
 impl Request for FsPathMeta {
-    type Params = String;
+    type Params = FsPath;
     type Output<'a> = Result<FsMeta, FsError>;
 }
 
@@ -102,7 +165,7 @@ impl<V: Vocab> Io<V> {
     /// Reads the metadata of `path`.
     pub fn path_meta(
         self,
-        path: impl Into<String>,
+        path: impl Into<FsPath>,
     ) -> Yielding<V, FsPathMeta, AsIs<Result<FsMeta, FsError>>>
     where
         V: Yields<FsPathMeta>,
