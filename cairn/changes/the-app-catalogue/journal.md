@@ -62,6 +62,13 @@ Run of the plan from 2026-12-09, autonomous (owner: "va en autonomie à travers 
 - Kept, with the owner's earlier rulings: the device wait polling through network errors (io-oauth audit 2026-12-06).
 - Also restored: carillon's alarm sound (`NotifySendParams::sound_name`), exact non-UTF-8 configuration paths (`FsPath` for `FsFileRead` and `FsPathMeta`, pimalaya-config 1db01d3), a non-Unicode proxy variable failing again (`EnvGetError`).
 
+## No user-visible change, applied
+
+- io-imap d12d5e1, io-smtp 7d37c57, io-managesieve 1a85505: the SCRAM coroutine draws its nonce (`RandomBytes`); bounds named `*RunIo`.
+- Libraries follow the core (owned views, `FsPath`): io-oauth 47dcc4d, io-jmap 1ef14aa, io-msgraph 84ab2a8, io-webdav 09fed30, io-gcal 346ef0a, io-gpeople 0ce4230, io-gtasks c0cf94c, io-gmail 6aa9bed, io-maildir c6090e8, io-mbox 10966b6, io-vdir dc79deb, io-pim-discovery b486adb.
+- Applications, each with a cairn log 2026-12-09-no-user-visible-change: neverest b39bd71, himalaya ed28f1dd (SMTP proxy password at the send again), ortie 21634de (`alpn` as before), sirup 8482c8e (60 s reads at open, 90 s keepalive), linux 2141e9e, carillon 2a096db (alarm sound, proxy password per connection), comodoro c163976, mml cd53fdb, calendula 16714f4, cardamum e5ee588, unfog 9af0416 (refused proxy URL as the error itself, no password command for a refused table), android 8f86cedb.
+- Still different, to rule: proxy error texts are capitalised (family message rule) and describe a malformed URL with io-free-hosts' own parser instead of the url crate's words; sirup's ManageSieve `repl` refuses a socket path that is not UTF-8 (`ManagesieveSessionTransport::Unix` holds a `String`); unfog jumps from pimalaya-stream 0.4.1, so it also gets the proxy hardenings calendula and cardamum already list as security fixes (an `https://` proxy refused, URL credentials percent-decoded, a SOCKS5 user without password refused, a malformed variable failing instead of trying the next).
+
 ## Left for the owner
 
 - Push, in order: io-free, io-socks (once its GitHub repository exists), io-free-hosts, io-http, io-oauth, the other libraries, pimalaya-config, the applications; relock each on the pushed revisions (every lock holds local path entries).
