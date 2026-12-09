@@ -14,6 +14,11 @@ Run of the plan from 2026-12-09, autonomous (owner: "va en autonomie à travers 
 - io-free dabf772: the app catalogue (`app!`, `app_async!`, `run_traits!`, `NetOpen`, `EnvGet`, `NotifySend`, `Time` group, `App::close`). 168 tests, Miri clean in both aliasing models.
 - io-socks a023914: new local repository (no remote), carved out of io-proxy f10aff8. Its Cargo.lock points at a path snapshot of io-free: relock once io-free is pushed.
 
+- io-smtp d31b738: its pending port of 2026-12-08 (follow io-free master) committed as found, before phase 4.
+- io-http bd9d5ce: io-free master paths, `http11_connect` (named with the `Http11` prefix of io-http's wire-format rule, not `http_connect`) behind a new `connect` feature needing no `url`; `url` a feature of its own, implied by `client` and `serde`.
+- io-http 435d79e: `HttpRun`/`HttpRunAsync` replace the std client, the `std` feature and pimalaya-stream go; a reused connection left out of step is reopened for any method. 360 tests. A subagent ran `git checkout -- Cargo.lock` there by mistake, discarding only its own build's lock rewrite.
+- io-free-hosts fa35597: every host a slot-form module built from its view; `net::std` serves `NetConnect` through the decision coroutine (direct, SOCKS5, system proxy via `EnvGet`, `no_proxy`); `env::std`, `notify::dbus` (the dbus crate, not notify-rust, whose errors cannot tell an absent service from a failure), `notify::zbus`. `tls_upgrade` verifies the name its request asks (io-free's spec requirement). 110 tests, live SOCKS5 against Docker 4/4.
+
 ## Lead decisions on the phase 2 open questions
 
 - MSRV 1.87 for precise capturing in `front`: kept (the family sits at 1.87 to 1.92).
