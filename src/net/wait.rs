@@ -13,7 +13,7 @@ use crate::{
     buffer::HostBuffers,
     driver::Yielding,
     io::Io,
-    net::{Handle, NetError, ReadView, datagram::NetFilter, out_of_step},
+    net::{Handle, NetError, ReadView, datagram::NetFilter},
     pump::{Answer, Viewed},
     vocab::{Request, Vocab, Yields},
 };
@@ -174,8 +174,12 @@ impl Request for NetWait {
         })
     }
 
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
+    fn handles(ask: &NetWaitFor) -> &[Handle] {
+        ask.handles.as_slice()
+    }
+
+    fn refuse<'a>(err: NetError) -> Option<Self::Output<'a>> {
+        Some(Err(err))
     }
 }
 

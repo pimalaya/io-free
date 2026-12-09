@@ -8,7 +8,7 @@ use alloc::{string::String, vec::Vec};
 use crate::{
     driver::Yielding,
     io::{AsIs, Io},
-    net::{Handle, NetError, out_of_step},
+    net::{Handle, NetError},
     vocab::{Request, Vocab, Yields},
 };
 
@@ -61,15 +61,15 @@ pub struct NetConnectTo {
 }
 
 /// Opens a stream with the settings of a profile; replies with its handle.
+///
+/// Never refused: a new stream is in step. A host minting again the number
+/// of a closed stream forgets its buffer first
+/// ([`HostBuffers::remove`](crate::buffer::HostBuffers::remove)).
 pub enum NetConnect {}
 
 impl Request for NetConnect {
     type Params = NetConnectTo;
     type Output<'a> = Result<Handle, NetError>;
-
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
-    }
 }
 
 /// The connect request asked through [`Io`].

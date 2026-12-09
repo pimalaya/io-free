@@ -3,7 +3,7 @@
 //! What a coroutine asks, and the sums of requests an application's host
 //! answers.
 
-use crate::net::{Handle, ReadView};
+use crate::net::{Handle, NetError, ReadView};
 
 /// A request kind: what is asked, what comes back.
 ///
@@ -34,12 +34,28 @@ pub trait Request: 'static {
         panic!("a request with unread handles must implement wake")
     }
 
-    /// The reply refusing the request on a stream out of step, for a
-    /// request touching a stream; `None`, the default, for any other.
+    /// The streams the request touches: a run dropped after asking it marks
+    /// them out of step, and it is refused while one of them is. None by
+    /// default.
+    fn handles(ask: &Self::Params) -> &[Handle] {
+        let _ = ask;
+        &[]
+    }
+
+    /// The stream the request closes, `None` by default: never refused, and
+    /// no longer the run's to mark once asked.
+    fn closes(ask: &Self::Params) -> Option<Handle> {
+        let _ = ask;
+        None
+    }
+
+    /// The reply failing the request with `err`, unseen by the host, for a
+    /// request with [`Self::handles`]; `None`, the default, for any other.
     ///
-    /// A pump on buffers out of step answers it itself, unseen by the host:
-    /// a reply of the run dropped before may still be on the stream.
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
+    /// A pump answers it so when one of its streams is out of step: a reply
+    /// of the run dropped before may still be on the stream.
+    fn refuse<'a>(err: NetError) -> Option<Self::Output<'a>> {
+        let _ = err;
         None
     }
 }
@@ -59,11 +75,17 @@ pub trait Vocab: Sized + 'static {
     /// keep the default.
     fn unread_handles(ask: &Self::Yield) -> &[Handle];
 
-    /// The reply a pump out of step answers `r#yield` with, unseen by the
-    /// host ([`Request::refuse`] of the request it holds).
-    ///
-    /// `vocab!` generates it.
-    fn refuse(ask: &Self::Yield) -> Option<Self::Output<'static>>;
+    /// The streams `r#yield` touches ([`Request::handles`] of the request
+    /// it holds). `vocab!` generates it.
+    fn handles(ask: &Self::Yield) -> &[Handle];
+
+    /// The stream `r#yield` closes ([`Request::closes`] of the request it
+    /// holds). `vocab!` generates it.
+    fn closes(ask: &Self::Yield) -> Option<Handle>;
+
+    /// The reply failing `r#yield` with `err`, unseen by the host
+    /// ([`Request::refuse`] of the request it holds). `vocab!` generates it.
+    fn refuse(ask: &Self::Yield, err: NetError) -> Option<Self::Output<'static>>;
 }
 
 /// The host answers `Q` itself: it travels in the vocabulary's sums.
@@ -147,8 +169,19 @@ macro_rules! vocab {
                 ask.unread_handles()
             }
 
-            fn refuse(ask: &$y) -> ::core::option::Option<$r<'static>> {
-                ask.refuse()
+            fn handles(ask: &$y) -> &[$crate::net::Handle] {
+                ask.handles()
+            }
+
+            fn closes(ask: &$y) -> ::core::option::Option<$crate::net::Handle> {
+                ask.closes()
+            }
+
+            fn refuse(
+                ask: &$y,
+                err: $crate::net::NetError,
+            ) -> ::core::option::Option<$r<'static>> {
+                ask.refuse(err)
             }
         }
 
@@ -171,20 +204,53 @@ macro_rules! vocab {
                 }
             }
 
-            /// The reply refusing this request on a stream out of step, its
+            /// The streams this request touches, its `Request::handles`.
+            #[allow(unused_variables)]
+            pub fn handles(&self) -> &[$crate::net::Handle] {
+                match *self {
+                    $(
+                        $(#[$ym])*
+                        $y::$yv(ref ask) => <$yq as $crate::vocab::Request>::handles(ask),
+                    )*
+                    $(
+                        $(#[$gm])*
+                        $y::$gv(ref ask) => ask.handles(),
+                    )*
+                }
+            }
+
+            /// The stream this request closes, its `Request::closes`.
+            #[allow(unused_variables)]
+            pub fn closes(&self) -> ::core::option::Option<$crate::net::Handle> {
+                match *self {
+                    $(
+                        $(#[$ym])*
+                        $y::$yv(ref ask) => <$yq as $crate::vocab::Request>::closes(ask),
+                    )*
+                    $(
+                        $(#[$gm])*
+                        $y::$gv(ref ask) => ask.closes(),
+                    )*
+                }
+            }
+
+            /// The reply failing this request with `err`, its
             /// `Request::refuse`, `None` for a request touching no stream.
             #[allow(unused_variables)]
-            pub fn refuse(&self) -> ::core::option::Option<$r<'static>> {
+            pub fn refuse(
+                &self,
+                err: $crate::net::NetError,
+            ) -> ::core::option::Option<$r<'static>> {
                 match *self {
                     $(
                         $(#[$ym])*
                         $y::$yv(_) => {
-                            <$yq as $crate::vocab::Request>::refuse().map($r::$yv)
+                            <$yq as $crate::vocab::Request>::refuse(err).map($r::$yv)
                         }
                     )*
                     $(
                         $(#[$gm])*
-                        $y::$gv(ref ask) => ask.refuse().map($r::$gv),
+                        $y::$gv(ref ask) => ask.refuse(err).map($r::$gv),
                     )*
                 }
             }

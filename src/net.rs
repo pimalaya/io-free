@@ -11,7 +11,7 @@ pub mod datagram;
 pub mod tls;
 pub mod wait;
 
-use core::{error::Error, fmt, future::Future, mem, time::Duration};
+use core::{error::Error, fmt, future::Future, mem, slice, time::Duration};
 
 use alloc::{sync::Arc, vec::Vec};
 
@@ -90,9 +90,10 @@ impl From<ReadBufferFull> for NetError {
 
 /// A stream request refused because a run before was dropped mid-command.
 ///
-/// A pump started on buffers out of step fails every stream request with it
-/// as [`NetError::Failed`]'s source, unseen by the host: a reply of the
-/// dropped run may still be on the stream, so the host opens a new one.
+/// A pump fails every request on a stream out of step with it as
+/// [`NetError::Failed`]'s source, unseen by the host: a reply of the dropped
+/// run may still be on the stream, so the session closes it and opens a new
+/// one. Requests on other streams, and connects, go through.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NetOutOfStep;
 
@@ -103,6 +104,23 @@ impl fmt::Display for NetOutOfStep {
 }
 
 impl Error for NetOutOfStep {}
+
+/// A stream request refused because its run already touches the most open
+/// streams a pump keeps track of ([`RUN_STREAMS`](crate::pump::RUN_STREAMS)).
+///
+/// A pump fails it with it as [`NetError::Failed`]'s source, unseen by the
+/// host: dropped, the run could not mark that stream out of step. Closing a
+/// stream makes room.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NetTooManyStreams;
+
+impl fmt::Display for NetTooManyStreams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Too many open streams in one run")
+    }
+}
+
+impl Error for NetTooManyStreams {}
 
 /// An open stream, minted by the host.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -177,8 +195,12 @@ impl Request for NetRead {
     type Params = NetReadParams;
     type Output<'a> = Result<ReadView<'a>, NetError>;
 
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
+    fn handles(ask: &NetReadParams) -> &[Handle] {
+        slice::from_ref(&ask.handle)
+    }
+
+    fn refuse<'a>(err: NetError) -> Option<Self::Output<'a>> {
+        Some(Err(err))
     }
 }
 
@@ -198,20 +220,29 @@ impl Request for NetWrite {
     type Params = NetWriteParams;
     type Output<'a> = Result<(), NetError>;
 
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
+    fn handles(ask: &NetWriteParams) -> &[Handle] {
+        slice::from_ref(&ask.handle)
+    }
+
+    fn refuse<'a>(err: NetError) -> Option<Self::Output<'a>> {
+        Some(Err(err))
     }
 }
 
-/// Closes a stream; its unread bytes go with it.
+/// Closes a stream; its unread bytes and its out-of-step mark go with it.
+///
+/// Never refused: closing a stream out of step is how a session recovers.
+/// The host forgets the stream's buffer ([`HostBuffers::remove`]).
+///
+/// [`HostBuffers::remove`]: crate::buffer::HostBuffers::remove
 pub enum NetClose {}
 
 impl Request for NetClose {
     type Params = Handle;
     type Output<'a> = Result<(), NetError>;
 
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
+    fn closes(ask: &Handle) -> Option<Handle> {
+        Some(*ask)
     }
 }
 
@@ -453,10 +484,4 @@ impl<V: Vocab> Io<V> {
     {
         Yielding::new(handle, |reply| reply)
     }
-}
-
-/// The reply refusing a stream request on buffers out of step
-/// ([`Request::refuse`]).
-pub(crate) fn out_of_step<T>() -> Option<Result<T, NetError>> {
-    Some(Err(NetError::failed(NetOutOfStep)))
 }

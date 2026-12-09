@@ -86,16 +86,12 @@ The `host!` baseline also works (a module exports a `macro_rules!` that `app!` c
 - 2026-12-09, no `RunLocal`: `Run` asks no `Send`, and linux already runs its I/O in `gio::spawn_blocking`; a host bound to the GTK thread is not in sight.
 - 2026-12-09, async nesting: one `Box::pin` per front run, the sync side keeping its allocation-free recursion.
 - 2026-12-09, out of step per stream, as prototyped (lane 1af473e), plus a synchronous `App` method closing a stream and clearing its mark.
-- 2026-12-09, no busy mask: re-entry is solved by explicit request types only (naming pending, see "To rule").
+- 2026-12-09, no busy mask: re-entry is solved by explicit request types. `NetConnect` stays what libraries yield (a connection per the configuration, proxy or not); `NetOpen` opens a stream to an endpoint, the pair of `NetClose`, yielded only by the decision coroutine and served by the plain host. A misuse (a front yielding `NetConnect`) overflows the stack at its first run; the decision coroutine is bounded without `Yields<NetConnect>` so the compiler refuses it there.
 
 ### Second pass (lane 26898c4 and 1af473e)
 
 - **Typed layers.** `NetConnect` had two meanings: a library's "a connection to this endpoint, per the configuration" and the decision coroutine's "open this socket". Prototyped as two requests: `NetConnect` always served through the net module's front, `NetDial` (placeholder) yielded by the decision coroutine and served by the plain host. The 6 tests pass with the busy mask removed. Misuse is not caught at compile time (no negative bounds; a front's `V` yields everything): a front asking `NetConnect` overflows the stack under typed layers, and silently dials direct under the mask, skipping the proxy.
 - **Out of step per stream.** A pump dropped mid-run marks the open streams its run touched (a stream holding no byte yet may still owe a reply, so marking buffered streams only fails 4 tests); requests on a marked stream are refused, connects and other streams go through, `NetClose` clears the mark. The neverest case passes: a FETCH dropped on stream 1, a connect on stream 2 succeeds, stream 1 refused until closed. 152 tests, Miri clean in both aliasing models. Breaking for `HostBuffers` and `Request::refuse`; a run touches at most 8 open streams (`NetTooManyStreams`). No family crate uses the set-wide API.
-
-### To rule
-
-1. The names of the two connects. Recommended: `NetConnect` stays what libraries yield (a connection per the configuration, proxy or not) and the raw socket becomes `NetConnectDirect`, yielded only by the decision coroutine, so no library changes. A misuse (a front yielding `NetConnect`) overflows the stack at its first run; the decision coroutine is written as a function bounded without `Yields<NetConnect>` so the compiler refuses it there.
 
 ### Left for phase 2 and 3
 

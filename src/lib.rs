@@ -66,12 +66,13 @@
 //!
 //! A pump dropped mid-command (an async host's timeout or `select`, a
 //! blocking host returning early) leaves the reply on the stream, where the
-//! next command would read it as its own. So it marks its buffers out of
-//! step, and a pump started on them fails every stream request.
+//! next command would read it as its own. So it marks the open streams its
+//! run touched out of step, and every later request on one of them fails;
+//! other streams, and new ones, run.
 //!
 //! The failure is a lost connection ([`NetOutOfStep`](net::NetOutOfStep)):
-//! the host opens a new stream and clears the mark
-//! ([`HostBuffers::set_out_of_step`]).
+//! the session closes the stream, which clears its mark
+//! ([`HostBuffers::remove`]), and opens a new one.
 //!
 //! ## The driver
 //!
@@ -163,7 +164,7 @@
 //! requests it answers itself with [`Yields::take`], and a pump runs a
 //! `dyn Future`, so one layer runs coroutines of several types side by side.
 //!
-//! [`HostBuffers::set_out_of_step`]: buffer::HostBuffers::set_out_of_step
+//! [`HostBuffers::remove`]: buffer::HostBuffers::remove
 //! [`Io::peek`]: io::Io::peek
 //! [`Io::random_bytes`]: io::Io::random_bytes
 //! [`Io::read_until`]: io::Io::read_until

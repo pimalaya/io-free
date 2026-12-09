@@ -290,12 +290,12 @@ impl HostBuffers for EmptySpare {
         self.buffer.remove(handle);
     }
 
-    fn out_of_step(&self) -> bool {
-        self.buffer.out_of_step()
+    fn out_of_step(&self, handle: Handle) -> bool {
+        self.buffer.out_of_step(handle)
     }
 
-    fn set_out_of_step(&mut self, out_of_step: bool) {
-        self.buffer.set_out_of_step(out_of_step);
+    fn mark_out_of_step(&mut self, handle: Handle) {
+        self.buffer.mark_out_of_step(handle);
     }
 }
 

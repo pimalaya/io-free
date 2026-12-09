@@ -6,13 +6,13 @@
 //! Both refuse while the stream holds unread bytes: they came in plaintext,
 //! and read after the handshake they would pass for bytes sent over TLS.
 
-use core::{error::Error, fmt};
+use core::{error::Error, fmt, slice};
 
 use alloc::{string::String, vec::Vec};
 
 use crate::{
     io::Io,
-    net::{Handle, NetError, out_of_step},
+    net::{Handle, NetError},
     vocab::{Request, Vocab, Yields},
 };
 
@@ -57,8 +57,12 @@ impl Request for NetTlsUpgrade {
     type Params = NetTlsUpgradeParams;
     type Output<'a> = Result<(), NetError>;
 
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
+    fn handles(ask: &NetTlsUpgradeParams) -> &[Handle] {
+        slice::from_ref(&ask.handle)
+    }
+
+    fn refuse<'a>(err: NetError) -> Option<Self::Output<'a>> {
+        Some(Err(err))
     }
 }
 
@@ -82,8 +86,12 @@ impl Request for NetTlsAccept {
     type Params = NetTlsAcceptParams;
     type Output<'a> = Result<(), NetError>;
 
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
+    fn handles(ask: &NetTlsAcceptParams) -> &[Handle] {
+        slice::from_ref(&ask.handle)
+    }
+
+    fn refuse<'a>(err: NetError) -> Option<Self::Output<'a>> {
+        Some(Err(err))
     }
 }
 

@@ -7,7 +7,7 @@ use core::{future::Future, mem, net::SocketAddr, pin::Pin, time::Duration};
 use crate::{
     buffer::{HostBuffers, ReadBufferFull},
     driver::{CoroutineState, Driver},
-    net::{Handle, NetError, NetFallible, NetRead, ReadView},
+    net::{Handle, NetError, NetFallible, NetOutOfStep, NetRead, NetTooManyStreams, ReadView},
     vocab::{Vocab, Yields},
 };
 
@@ -42,7 +42,7 @@ enum Pending<V: Vocab> {
     Read(Handle, ReadOutput<V>),
     Viewed(Viewed, ViewedOutput<V>),
     Peek(Handle),
-    /// A peek on buffers out of step, lent no byte: those held belong to
+    /// A peek on a stream out of step, lent no byte: those held belong to
     /// the run dropped before.
     Withheld,
     /// A wait the pump answers with the unread bytes of a stream.
@@ -83,11 +83,66 @@ pub struct Pump<'f, V: Vocab, F: Future + ?Sized, B: HostBuffers> {
     driver: Driver<'f, V, F>,
     buffers: B,
     pending: Pending<V>,
-    /// Started on buffers out of step: every stream request is refused.
-    refused: bool,
-    /// Resumed and not complete: dropped so, it leaves its buffers out of
-    /// step.
+    /// The open streams the run touched: dropped mid-run, it marks them.
+    touched: Touched,
+    /// Resumed and not complete: dropped so, it marks what it touched.
     running: bool,
+}
+
+/// The most open streams one run touches at once: past it, a request on
+/// another stream fails with [`NetTooManyStreams`] until the run closes one.
+pub const RUN_STREAMS: usize = 8;
+
+/// The open streams a run touched, held inline: tracking allocates nothing.
+struct Touched {
+    len: u8,
+    handles: [Handle; RUN_STREAMS],
+}
+
+impl Touched {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            handles: [Handle(0); RUN_STREAMS],
+        }
+    }
+
+    fn as_slice(&self) -> &[Handle] {
+        &self.handles[..self.len as usize]
+    }
+
+    /// Records `handle`, failing when full.
+    fn insert(&mut self, handle: Handle) -> Result<(), NetError> {
+        if self.as_slice().contains(&handle) {
+            return Ok(());
+        }
+
+        if self.len as usize == RUN_STREAMS {
+            return Err(NetError::failed(NetTooManyStreams));
+        }
+
+        self.handles[self.len as usize] = handle;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Forgets a stream the run closes.
+    fn remove(&mut self, handle: Handle) {
+        if let Some(i) = self.as_slice().iter().position(|h| *h == handle) {
+            self.len -= 1;
+            self.handles[i] = self.handles[self.len as usize];
+        }
+    }
+
+    /// Records every handle of a request, refused when one is out of step
+    /// or past [`RUN_STREAMS`].
+    fn touch<B: HostBuffers>(&mut self, buffers: &B, handles: &[Handle]) -> Result<(), NetError> {
+        if handles.iter().any(|handle| buffers.out_of_step(*handle)) {
+            return Err(NetError::failed(NetOutOfStep));
+        }
+
+        handles.iter().try_for_each(|handle| self.insert(*handle))
+    }
 }
 
 impl<'f, V, F, B> Pump<'f, V, F, B>
@@ -99,17 +154,17 @@ where
     /// Wraps a pinned future and the buffers its reads go to, lent (`&mut`)
     /// so unread bytes reach the next coroutine on the same streams.
     ///
-    /// On buffers out of step ([`HostBuffers::out_of_step`]), it fails every
-    /// stream request with [`NetError::Failed`] unseen by the host, and lends
-    /// no byte to peeks. Nested in a live pump's answer, it runs as usual.
+    /// A request on a stream out of step ([`HostBuffers::out_of_step`])
+    /// fails with [`NetError::Failed`] unseen by the host, a peek on it is
+    /// lent no byte; a close and requests on other streams go through.
+    /// Nested in a live pump's answer, it runs as usual: marks come from
+    /// dropped pumps only.
     pub fn new(future: Pin<&'f mut F>, buffers: B) -> Self {
-        let refused = buffers.out_of_step();
-
         Self {
             driver: Driver::new(future),
             buffers,
             pending: Pending::Nothing,
-            refused,
+            touched: Touched::new(),
             running: false,
         }
     }
@@ -124,7 +179,7 @@ where
             driver,
             buffers,
             pending,
-            refused,
+            touched,
             running,
         } = self;
 
@@ -168,23 +223,22 @@ where
             };
 
             match state {
-                CoroutineState::Peeking(_) if *refused => *pending = Pending::Withheld,
-                CoroutineState::PeekingOr(handle, read) if *refused => {
-                    *pending = match V::refuse(&read(handle)) {
-                        Some(reply) => Pending::Output(reply),
-                        None => Pending::Withheld,
+                CoroutineState::Peeking(handle) => {
+                    *pending = match touched.touch(&*buffers, &[handle]) {
+                        Ok(()) => Pending::Peek(handle),
+                        Err(_) => Pending::Withheld,
                     };
                 }
-                CoroutineState::Yielded(request) if *refused => match V::refuse(&request) {
-                    Some(reply) => *pending = Pending::Output(reply),
-                    None => {
-                        *pending = Pending::Asked;
-                        let answer = Answer { buffers, pending };
-                        return PumpState::Yielded { request, answer };
-                    }
-                },
-                CoroutineState::Peeking(handle) => *pending = Pending::Peek(handle),
                 CoroutineState::PeekingOr(handle, read) => {
+                    if let Err(err) = touched.touch(&*buffers, &[handle]) {
+                        *pending = match V::refuse(&read(handle), err) {
+                            Some(reply) => Pending::Output(reply),
+                            None => Pending::Withheld,
+                        };
+
+                        continue;
+                    }
+
                     let view = buffers.view(handle);
 
                     if view.data().is_empty() && !view.eof() {
@@ -199,6 +253,19 @@ where
                     *pending = Pending::Peek(handle);
                 }
                 CoroutineState::Yielded(request) => {
+                    let touch = match V::closes(&request) {
+                        Some(handle) => {
+                            touched.remove(handle);
+                            Ok(())
+                        }
+                        None => touched.touch(&*buffers, V::handles(&request)),
+                    };
+
+                    if let Some(reply) = touch.err().and_then(|err| V::refuse(&request, err)) {
+                        *pending = Pending::Output(reply);
+                        continue;
+                    }
+
                     let unread = V::unread_handles(&request)
                         .iter()
                         .copied()
@@ -243,8 +310,9 @@ where
     }
 }
 
-/// A pump dropped mid-run (a timeout, an early return, a panic) marks its
-/// buffers out of step: a reply of its command may still be on the stream.
+/// A pump dropped mid-run (a timeout, an early return, a panic) marks the
+/// open streams its run touched out of step: a reply of its command may
+/// still be on them, buffered or not even sent yet.
 impl<V, F, B> Drop for Pump<'_, V, F, B>
 where
     V: Vocab,
@@ -253,7 +321,9 @@ where
 {
     fn drop(&mut self) {
         if self.running {
-            self.buffers.set_out_of_step(true);
+            for handle in self.touched.as_slice() {
+                self.buffers.mark_out_of_step(*handle);
+            }
         }
     }
 }

@@ -4,14 +4,17 @@
 //! through a [`NetWait`], with a [`NetFilter`] telling apart the datagrams
 //! of sub-protocols sharing one socket.
 
-use core::net::{IpAddr, SocketAddr};
+use core::{
+    net::{IpAddr, SocketAddr},
+    slice,
+};
 
 use alloc::vec::Vec;
 
 use crate::{
     driver::Yielding,
     io::{AsIs, Io},
-    net::{Handle, NetError, out_of_step, wait::NetWait},
+    net::{Handle, NetError, wait::NetWait},
     vocab,
     vocab::{Request, Vocab, Yields},
 };
@@ -111,15 +114,13 @@ pub struct NetBindData {
 
 /// Binds a datagram socket on a local address; replies with its handle and
 /// the address bound.
+///
+/// Never refused: a new socket is in step.
 pub enum NetBind {}
 
 impl Request for NetBind {
     type Params = SocketAddr;
     type Output<'a> = Result<NetBindData, NetError>;
-
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
-    }
 }
 
 /// What [`NetSendTo`] asks.
@@ -143,8 +144,12 @@ impl Request for NetSendTo {
     type Params = NetSendToParams;
     type Output<'a> = Result<Vec<u8>, NetError>;
 
-    fn refuse<'a>() -> Option<Self::Output<'a>> {
-        out_of_step()
+    fn handles(ask: &NetSendToParams) -> &[Handle] {
+        slice::from_ref(&ask.handle)
+    }
+
+    fn refuse<'a>(err: NetError) -> Option<Self::Output<'a>> {
+        Some(Err(err))
     }
 }
 
