@@ -53,6 +53,15 @@ Run of the plan from 2026-12-09, autonomous (owner: "va en autonomie à travers 
 
 - android 7c915b3e: the bridge on one `app!` over its own net module (the Java transport, a `NetUrlOpen` request keyed by URL), io-imap's tag and body modules; IMAP and SMTP on the extension traits; HTTP backends and discovery keep a layer coroutine of their own (io-http's `HttpSend` has no slot). 771 tests, `cargo ndk` check green. The owner's 5 uncommitted cairn files there left untouched.
 
+## Owner rulings after the run (2026-12-09)
+
+- No user-visible break: the change is internal machinery, every behaviour stays what it was. The environment's proxy is the old one for every connection (first of `all_proxy`, `ALL_PROXY`, `https_proxy`, `HTTPS_PROXY`, old `no_proxy` and loopback rules): io-free-hosts fe5300a.
+- Owned views (no `Box::leak`): io-free 84df986 (`App::new<'c>`, `FromConfig` for `Arc<T>`), io-free-hosts fe5300a (`NetHostStd` from `Arc<NetView>`).
+- SCRAM: the coroutine itself yields `RandomBytes` when it has no nonce, the same in io-imap, io-smtp and io-managesieve.
+- A Basic user-id holding a colon stays refused (RFC 7617 §2): a bug fix, not a break.
+- Kept, with the owner's earlier rulings: the device wait polling through network errors (io-oauth audit 2026-12-06).
+- Also restored: carillon's alarm sound (`NotifySendParams::sound_name`), exact non-UTF-8 configuration paths (`FsPath` for `FsFileRead` and `FsPathMeta`, pimalaya-config 1db01d3), a non-Unicode proxy variable failing again (`EnvGetError`).
+
 ## Left for the owner
 
 - Push, in order: io-free, io-socks (once its GitHub repository exists), io-free-hosts, io-http, io-oauth, the other libraries, pimalaya-config, the applications; relock each on the pushed revisions (every lock holds local path entries).
