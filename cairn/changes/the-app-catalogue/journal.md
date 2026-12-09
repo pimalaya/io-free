@@ -43,7 +43,12 @@ Run of the plan from 2026-12-09, autonomous (owner: "va en autonomie à travers 
 - io-free-hosts 880ffdd and comodoro 6a86230: `notify::rust` for macOS and Windows (not cross-compiled here: no target installed), chosen per target.
 - journal: not touched. It holds the owner's uncommitted work (92 staged files since its initial commit, Cargo.toml changed 2026-11-04).
 
+- unfog 1491102: CalDAV and vdir on the catalogue; a CalDAV net view leaked once per distinct setting for the process.
+- cardamum c59a021, calendula 46fdf35: backends on the catalogue, one `App` per backend beside the library's session; the HTTP hosts and their pumps go.
+
 ## Follow-ups noted
+
+- `App<'a>` borrows its configuration, so an application keeping an `App` beside a long-lived session (REPL, MCP, workers) `Box::leak`s its `NetView`: neverest once per run, unfog once per distinct setting, cardamum and calendula once per backend build (again after a REPL failure), the proxy password inside never zeroized. Root fix to rule: `App::new<'c>(&'c C)` decoupled from the modules' `'a`, a `FromConfig` for `Arc<T>`, and `net::std` viewing an `Arc<NetView>`, so an `App<'static>` needs no leak; every application then swaps its `AsRef<NetView>` for `AsRef<Arc<NetView>>`.
 
 - comodoro's lock carries serde_json 1.0.154 (RUSTSEC-2026-0649, -0650) and a yanked serde 1.0.229, already there before: relock fixes both.
 
