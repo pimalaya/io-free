@@ -26,7 +26,8 @@ Smallest real path: io-smtp's send and himalaya's send, through a SOCKS5 proxy.
 - [x] Write what the spike settled back into proposal.md
 - [x] Owner rulings: the slot form with the slot written once, no `RunLocal`
 - [x] Second pass: the slot form with fronts, typed layers beside the busy mask, out of step per stream
-- [ ] Owner rulings on re-entry, async nesting and out of step per stream
+- [x] Owner rulings on async nesting (`Box::pin` per front run) and out of step per stream; no busy mask
+- [ ] Owner ruling on the names of the logical and direct connects
 
 ## 2. io-free
 

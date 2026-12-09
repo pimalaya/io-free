@@ -84,6 +84,9 @@ The `host!` baseline also works (a module exports a `macro_rules!` that `app!` c
 
 - 2026-12-09, the slot form, with the slot written once: a module publishes `pub type Module<'a>` and `pub type Slot`, and `Module` carries no `Slot` (lane 26898c4). A lying alias still fails to compile: the module's own requests no longer reach it (`AppVocab: Yields<EnvGet>` unsatisfied).
 - 2026-12-09, no `RunLocal`: `Run` asks no `Send`, and linux already runs its I/O in `gio::spawn_blocking`; a host bound to the GTK thread is not in sight.
+- 2026-12-09, async nesting: one `Box::pin` per front run, the sync side keeping its allocation-free recursion.
+- 2026-12-09, out of step per stream, as prototyped (lane 1af473e), plus a synchronous `App` method closing a stream and clearing its mark.
+- 2026-12-09, no busy mask: re-entry is solved by explicit request types only (naming pending, see "To rule").
 
 ### Second pass (lane 26898c4 and 1af473e)
 
