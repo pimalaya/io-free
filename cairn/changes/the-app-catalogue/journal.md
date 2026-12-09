@@ -37,7 +37,15 @@ Run of the plan from 2026-12-09, autonomous (owner: "va en autonomie à travers 
 - io-vdir 349bb00, io-maildir 722c118, io-mbox 43ab795: `*Run` over the fs module. io-mbox ships its lock module (`fs: io_mbox::lock::host;`, owning `FsHostStd` so locks share its descriptors) and a `MboxLocksAbort` request after a failed write; `skip_sync` and `entry_read_many_par` go (no application used them).
 - mml ab125d9, comodoro 36aab9c: configuration and hooks on the catalogue; comodoro's hook commands stay children of the server built from `argv()` (they inherit stdio and get variables as environment, which `ProcessExec` cannot carry).
 
+- sirup a43ee2f: sessions on the catalogue, one TLS profile per protocol; upstream reads wait at most 90 s, the session open included.
+- io-imap 314429d: the SCRAM nonce doc says the caller draws it.
+- ortie c7f3b07: OAuth commands on `Oauth20Run`; an account naming no ALPN offers `http/1.1` (so `https_proxy` applies), `alpn = []` no longer turns ALPN off; the device wait keeps polling through network errors (io-oauth's ruling), so `auth resume` against an unreachable endpoint waits until the code expires.
+- io-free-hosts 880ffdd and comodoro 6a86230: `notify::rust` for macOS and Windows (not cross-compiled here: no target installed), chosen per target.
+- journal: not touched. It holds the owner's uncommitted work (92 staged files since its initial commit, Cargo.toml changed 2026-11-04).
+
 ## Follow-ups noted
+
+- comodoro's lock carries serde_json 1.0.154 (RUSTSEC-2026-0649, -0650) and a yanked serde 1.0.229, already there before: relock fixes both.
 
 - File locks are I/O: io-free could ask them (`FsFileLock`) of `fs::std`, so io-mbox would not ship a module of its own.
 - io-free has no wall-clock, pid or hostname request: io-mbox takes `now`, io-maildir takes a `MaildirUnique` drawn by the application.
