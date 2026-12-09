@@ -18,8 +18,21 @@ Run of the plan from 2026-12-09, autonomous (owner: "va en autonomie à travers 
 - io-http bd9d5ce: io-free master paths, `http11_connect` (named with the `Http11` prefix of io-http's wire-format rule, not `http_connect`) behind a new `connect` feature needing no `url`; `url` a feature of its own, implied by `client` and `serde`.
 - io-http 435d79e: `HttpRun`/`HttpRunAsync` replace the std client, the `std` feature and pimalaya-stream go; a reused connection left out of step is reopened for any method. 360 tests. A subagent ran `git checkout -- Cargo.lock` there by mistake, discarding only its own build's lock rewrite.
 - io-free-hosts fa35597: every host a slot-form module built from its view; `net::std` serves `NetConnect` through the decision coroutine (direct, SOCKS5, system proxy via `EnvGet`, `no_proxy`); `env::std`, `notify::dbus` (the dbus crate, not notify-rust, whose errors cannot tell an absent service from a failure), `notify::zbus`. `tls_upgrade` verifies the name its request asks (io-free's spec requirement). 110 tests, live SOCKS5 against Docker 4/4.
-- io-free, uncommitted: one net slot, one net group (`NetTlsAccept` and the datagram requests join the `Net` group; the `Datagram` group, `datagram_group!` and `slot::Datagram` removed). 169 tests, Miri clean in both models. Log cairn/log/2026-12-09-one-net-slot.md.
-- io-free-hosts, uncommitted: `net::std` serves the whole `Net` group (no `Serve<Datagram>` nor `Serve<NetTlsAccept>`); HTTP `CONNECT` through io-http's `http11_connect`; `System` reads `https_proxy` for HTTPS targets (ALPN `http/1.0`, `http/1.1`, `h2`) only. 121 tests, live 8/8 (SOCKS5 and HTTP) against Docker. the-net-module archived, log cairn/log/2026-12-09-http-connect.md.
+- io-free 3bc6759: one net slot, one net group (`NetTlsAccept` and the datagram requests join the `Net` group; the `Datagram` group, `datagram_group!` and `slot::Datagram` removed). 169 tests, Miri clean in both models.
+- io-free-hosts 1d85c50: `net::std` serves the whole `Net` group; HTTP `CONNECT` through io-http's `http11_connect`; `System` reads `https_proxy` for HTTPS targets (ALPN `http/1.0`, `http/1.1`, `h2`) before `all_proxy`, never `http_proxy`. 121 tests, live 8/8 (SOCKS5 and HTTP) against Docker. the-net-module archived.
+- io-http 3f87dde: examples and scripted module name the requests the `Net` group gained.
+- io-oauth 8b3e4f7: `Oauth20Run`, `Oauth20Session` (lent `HttpLayer`, profile stamped through the request params); `std` only gates random generators and the redirect listener. 122 tests.
+- io-msgraph 128061c: `MsgraphRun`, `MsgraphSession`; `raw` and `page_get` stay coroutines run with `app.run` (`run_traits!` takes no generics). 194 tests.
+- io-jmap 93ef78e: `JmapRun`, `JmapClientState`. 313 tests.
+
+## Follow-ups noted
+
+- io-http callers offer no ALPN on their TLS endpoints, so the net module's `https_proxy` path is unused until they offer `http/1.1`.
+- `http_layer` cannot stamp a `NetProfile`: io-msgraph wrote its own small pump for it; io-oauth carries the profile in its request params. Give io-http one way.
+- `run_traits!` takes no generic methods.
+- io-http defines no slot for `HttpSend`, so an application with a platform HTTP stack (Android) cannot plug an HTTP module into `app!`; it keeps running the coroutines over its own vocabulary.
+- Manifests now patch io-socks by git (`pimalaya/io-socks`), which does not exist yet: the owner creates the repository, then every lock is relocked.
+- io-time is still on io-socket (pre io-free), outside this change.
 
 ## Lead decisions on the phase 2 open questions
 
