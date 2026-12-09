@@ -25,7 +25,20 @@ Run of the plan from 2026-12-09, autonomous (owner: "va en autonomie à travers 
 - io-msgraph 128061c: `MsgraphRun`, `MsgraphSession`; `raw` and `page_get` stay coroutines run with `app.run` (`run_traits!` takes no generics). 194 tests.
 - io-jmap 93ef78e: `JmapRun`, `JmapClientState`. 313 tests.
 
+- io-smtp f965807: `SmtpRun`, `SmtpSession`; a failed start closes its stream; empty SCRAM nonce refused (`NonceEmpty`); live tokens minted through `Oauth20Run`. 413 tests.
+- io-managesieve f58331f: `ManagesieveRun`; the SCRAM nonce is drawn from the catalogue's random module. 184 tests.
+- io-webdav 604aef0: `WebdavRun`, `WebdavSession` (with a `redirect_decide` policy). 352 tests.
+- pimalaya-config 12d684f: loading as a coroutine, `SecretResolver`, `Notification::send`, `net` feature with the family's TLS and proxy tables projected onto `NetView` (partly reverses ruling A1 of 2026-11-20, which had each binary repeat its TLS table: the plan put these shapes in config). 76 tests.
+- io-imap 469f2f4: `ImapRun`, `ImapBodyRun` (bodies through a catalogue module), `ImapWatchRun`, `ImapSession`, a tag module; empty SCRAM nonce refused before connecting. 574 tests.
+- io-gtasks e48cb1b, io-gcal 87141c5, io-gpeople 105a317, io-gmail 36dfa67: `*Run` over `*Session`; `raw` and Gmail's `batch` stay coroutines.
+- io-pim-discovery ebb24b3: `DiscoveryRun`, `DiscoverySession` (HTTP and DNS profiles); the compose orchestrator takes the application's runners. 123 tests.
+
 ## Follow-ups noted
+
+- SCRAM nonce: io-smtp and io-imap refuse an empty nonce, io-managesieve draws one from the catalogue's random module. Align.
+- carillon loses its notification sound: `NotifySendParams` carries only summary and body.
+- DNS of io-pim-discovery follows the application's profile 0 (and its proxy) unless the application maps a direct profile; per-profile timeouts being added to io-free-hosts.
+- io-smtp's server requests have no `Route`, so its server session runs on its own vocabulary, not on `app!`.
 
 - io-http callers offer no ALPN on their TLS endpoints, so the net module's `https_proxy` path is unused until they offer `http/1.1`.
 - `http_layer` cannot stamp a `NetProfile`: io-msgraph wrote its own small pump for it; io-oauth carries the profile in its request params. Give io-http one way.
