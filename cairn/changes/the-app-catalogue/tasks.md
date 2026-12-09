@@ -16,13 +16,16 @@ Order matters: the spike settles the mechanics before any syntax is frozen, the 
 
 Smallest real path: io-smtp's send and himalaya's send, through a SOCKS5 proxy.
 
-- [ ] `Serve<Q>`, `Run`, a minimal `host!` and `app!` on a copy of io-free
-- [ ] A std net module: `NetHostStd` plus a decision coroutine doing direct and SOCKS5, served through a nested pump on the same `App`
-- [ ] Prove the borrows: the outer pump holding its coroutine while the nested pump takes `&mut App`, buffers lent through `Answer::buffers`
-- [ ] `App<'a>` with a borrowed sink, a pool of two `App` on two threads, the `dyn Future` trick keeping one loop per output type
-- [ ] `RunAsync` over a minimal tokio net module, to fix the trait shapes before they freeze
-- [ ] Read the compile errors of a missing module, a duplicated group and a wrong module, and judge them
-- [ ] Write what the spike settled back into proposal.md
+- [x] `Serve<Q>`, `Run`, a minimal `host!` and `app!` on a copy of io-free
+- [x] A std net module: `NetHostStd` plus a decision coroutine doing direct and SOCKS5, served through a nested pump on the same `App`
+- [x] Prove the borrows: the outer pump holding its coroutine while the nested pump takes `&mut App`, buffers lent through `Answer::buffers`
+- [x] `App<'a>` with a borrowed sink, a pool of two `App` on two threads, the `dyn Future` trick keeping one loop per output type
+- [x] `RunAsync` over a minimal tokio net module, to fix the trait shapes before they freeze
+- [x] Read the compile errors of a missing module, a duplicated group and a wrong module, and judge them
+- [x] The macro-free module question, answered (slot form)
+- [x] Write what the spike settled back into proposal.md
+- [ ] Owner rulings on the four points of "To rule"
+- [ ] Second pass: the chosen module form with fronts, the busy mask and async nesting, out-of-step recovery
 
 ## 2. io-free
 

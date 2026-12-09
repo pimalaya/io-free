@@ -60,6 +60,37 @@ Becomes the applications' I/O-free domain layer, std only through io-free-hosts:
 - `EnvGet`: reads an environment variable.
 - `NotifySend`: shows a desktop notification; io-free-hosts backends by feature (notify-rust over libdbus with `vendored`, zbus, zbus async, Android).
 
+## What the spike settled
+
+Spike of 2026-12-09 in the lane .lanes/app-catalogue-2026-12-09 (lane commit b09d2ef): a sync core with `host!` and `app!` (spike/), the async shapes written by hand (async-spike/), and the macro-free module question (module-spike/). All green: io-smtp's real session and send coroutines ran on an `App` directly and through SOCKS5 against 127.0.0.1 servers; io-free's 148 tests pass with the additions.
+
+### Settled
+
+- **Trait shapes shared by both runtimes.** `Served` (blanket over `Request`, ask = `Params`; one impl per group, ask = its sum), `Serve<Q: Served, V: Vocab>` and `ServeAsync<Q, V>` with `&mut self`, the `Answer` by value, `()` returned. `V` is a trait parameter: a group bounds it wider (`NetIo`) than one request, and only the impl knows which. `ServeAsync::serve` is a plain `async fn`: its callers are concrete, so `Send` is seen through; a `+ Send` on the trait forces `B: Send` bounds on every host.
+- **`Run` and `RunAsync`.** `Run::pump` takes `Pin<&mut (dyn Future<Output = T> + '_)>`, `run` pins and calls it: one pump loop per output type (checked with `nm`). `RunAsync::run` returns `impl Future + Send`, not `async fn`: an extension trait's generic body loses `Send` otherwise. The coroutine sits behind `dyn Future + Send`.
+- **`Send` needs no core change.** `Pump`, `Driver`, `Answer` and `Io` are `Send` when the coroutine, the buffers and the outputs are. A pool of two `App` ran as two `tokio::spawn` tasks and on two threads, each `App` borrowing an `Arc` config. One trap for hosts: never await inside the `match pump.resume()` arm, the `PumpState` then requires `T: Send`; destructure first.
+- **A coroutine-backed module** gives a `Front` future that must not borrow the module (`use<..>` precise capturing), since the nested dispatch takes `&mut` on every module; it copies out what it needs (`&'a NetView`).
+- **Re-entry: a busy mask, not "plain hosts only".** A nested yield reaches every module through its front, except modules already running their front on that path, which answer with their plain host. The rule "a module coroutine reaches plain hosts only" leaks: a second coroutine-backed module that connects (a DoH resolver, a notifier) would bypass the proxy decision. A module never re-enters itself; nesting depth is bounded by the number of fronted modules.
+- **Buffers.** The nested pump runs over `&mut **answer.buffers()`; `dispatch` is fixed to `&mut ReadBuffers` (a generic `B` monomorphizes without end). Unread bytes left by the proxy handshake reach the protocol through the lent buffer, no extra read.
+- **Compile errors through `macro_rules!`.** Bound errors read well (a missing request lists every `Yields` the App has; a missing view names the missing `AsRef`); a path that is not a module is clear. A duplicated module is noisy (8 errors) under the `host!` form, one E0119 under the slot form below. No proc-macro needed.
+
+### Macro-free modules: possible
+
+A module can be plain Rust while coroutine bounds stay `V: Yields<Q>`. Each request names its slot through a `Route` trait implemented by the crate defining the request (`impl Route for NetRead { type Slot = slot::Net; }`); a module implements `Module { type Slot; type Vocab; }` and `Serve` for what it serves, and publishes a concrete `pub type Slot` alias (coherence does not normalize `<M as Module>::Slot` across crates, E0119). `app!` writes one blanket `impl<Q: Route> Yields<Q> for App` and one `impl Slot<path::Slot> for App` per line; `AppYield` holds one variant per module with the module's own sum, the same nesting as groups today. Costs: a request belongs to one slot fixed by its crate (overriding replaces a whole slot, which is the model anyway), a module crate cannot route io-free's requests (E0117), and a crate adding requests still uses `vocab!` and writes its `Route` impls. Every other path fails: disjoint blanket impls (E0119), frunk indexes (E0207, or an index per request in every coroutine bound), associated const equality (E0658), negative impls (E0658), `TypeId` dispatch (borrowed outputs are not `'static`).
+
+The `host!` baseline also works (a module exports a `macro_rules!` that `app!` calls by continuation) but needs a crate-unique macro name and injects `Host`, `Config` and `module` into the user's module.
+
+### To rule
+
+1. Slot form (macro-free) or `host!` form. Recommended: the slot form, the owner's preference, with a single clear duplicate error; it needs a second spike pass with fronts, the busy mask and async.
+2. Async nesting under the busy mask: the mask recurses, and an async recursion must be boxed (E0733). Recommended: one `Box::pin` per nested front run (a connect, not a read), which also shrinks every run future (1.5 to 2 KB today, the nested pump inlined into every run).
+3. Out-of-step recovery has no owner under `App`: a run dropped mid-pump leaves the buffers out of step, and the next stream request is refused unseen by the host, which no longer owns the buffers. Recommended: tie it to the library session's lost flag (the session drops its handle, the App clears the mark when no live handle remains), to be spiked.
+4. `!Send` hosts (GTK's `spawn_local` for Linux): a `RunLocal` beside `RunAsync`, extension traits generated thrice.
+
+### Left for phase 2 and 3
+
+Read buffer sizes from the configuration (hard-coded in the spike); fixed `App*` names allow one `app!` per Rust module; TLS profiles from the view; per-profile proxies, `no_proxy`, credentials, HTTP `CONNECT` and TLS through a proxy not exercised; himalaya's send not run (io-smtp's was).
+
 ## Rulings this reverses
 
 - 2026-12-08, keep io-proxy and no io-socks: io-socks is created and io-proxy retired, the handshakes sitting at the protocol level now that the decision lives in the net module.
