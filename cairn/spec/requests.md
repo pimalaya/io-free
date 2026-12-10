@@ -6,7 +6,7 @@ status: current
 
 # Requests
 
-Where the built-in requests live, how they fail, tell time and draw random bytes: the network and filesystem ones answer a `Result` the host fills, and time and randomness come from the host, so coroutines stay `no_std` with no clock and no source of randomness of their own.
+Where the built-in requests live and how they fail. Network and filesystem replies are a `Result` the host fills; time and randomness come from the host, coroutines staying `no_std`.
 
 ### Requirement: Requests live in the module of their group
 
@@ -33,7 +33,7 @@ A request asking more than one value SHALL ask a struct named after it with the 
 
 ### Requirement: Network requests fail without ending the coroutine
 
-Every network reply SHALL be a `Result` over `NetError`. The host SHALL be able to answer any network request with an error instead of dropping the pump, and the coroutine SHALL receive it at the request it asked. A `Failed` error SHALL keep the host's error whole: its source SHALL be that error, so its chain and its concrete type survive. The end of a stream SHALL NOT be an error for a plain read; `Io::read_until` SHALL fail with `Eof` when the stream ends before its closure completed.
+Every network reply SHALL be a `Result` over `NetError`. The host SHALL be able to answer any network request with an error instead of dropping the pump, and the coroutine SHALL receive it at the request it asked. A `Failed` error SHALL keep the host's error whole as its source. The end of a stream SHALL NOT be an error for a plain read; `Io::read_until` SHALL fail with `Eof` when the stream ends before its closure completed.
 
 #### Scenario: A read failing mid-command
 - GIVEN a coroutine awaiting a read
@@ -52,7 +52,9 @@ Every network reply SHALL be a `Result` over `NetError`. The host SHALL be able 
 
 ### Requirement: A zero read timeout reads only what is there
 
-A network read asking a zero timeout SHALL take only the bytes, or the end of the stream, already there on the stream when the host reads, waiting for none: with none, the host SHALL answer `TimedOut` at once, arming no timer. The bytes an earlier read left unread in the buffer SHALL NOT count, the host answering from the stream, not from the buffer it lent: a coroutine asking whether any byte is there SHALL peek first, as io-http's reuse probe does. A TLS stream MAY fall short in two cases, both true of pimalaya-stream's `NetHost` on Rustls: plaintext the session just decrypted MAY wait for the next read when the session's pending records cannot be written (a full send buffer), the read answering `TimedOut`; and a peer closing without close_notify MAY read as `Failed`, a truncation, rather than as the end of the stream (Native TLS reads it as the end).
+A network read asking a zero timeout SHALL take only the bytes, or the end of the stream, already there on the stream when the host reads, waiting for none: with none, the host SHALL answer `TimedOut` at once, arming no timer. Bytes an earlier read left unread in the buffer SHALL NOT count: a coroutine asking whether any byte is there SHALL peek first.
+
+A TLS stream MAY fall short in two cases: plaintext just decrypted MAY wait for the next read when the session's pending records cannot be written, the read answering `TimedOut`; and a peer closing without close_notify MAY read as `Failed` rather than as the end of the stream.
 
 #### Scenario: An idle connection checked before reuse
 - GIVEN a connection on which the peer sent nothing and which it did not close
@@ -75,7 +77,9 @@ The `time` module SHALL offer `TimeNow`, a monotonic duration since an origin of
 
 ### Requirement: Random bytes are asked of the host
 
-The `random` module SHALL offer `RandomBytes`, which asks a number of bytes: the host SHALL reply with exactly that many, drawn from a cryptographically secure source, or with a `RandomError`. A host without such a source SHALL answer `Unavailable`, never bytes from a weaker one, and a source failing SHALL be `Failed`, keeping the host's error whole as its source. `Io::random_bytes` SHALL fail with `Length` when the host gave another number of bytes than asked, so a short reply never reaches the coroutine as its bytes. `RandomError` SHALL be `#[non_exhaustive]`. Coroutines SHALL need no source of randomness of their own, and the core SHALL name the request only, depending on no crate to answer it. The request SHALL implement `Forward`, its reply going up as is.
+The `random` module SHALL offer `RandomBytes`, which asks a number of bytes: the host SHALL reply with exactly that many, drawn from a cryptographically secure source, or with a `RandomError`. A host without such a source SHALL answer `Unavailable`, never bytes from a weaker one, and a source failing SHALL be `Failed`, keeping the host's error whole as its source. `Io::random_bytes` SHALL fail with `Length` when the host gave another number of bytes than asked.
+
+`RandomError` SHALL be `#[non_exhaustive]`. Coroutines SHALL need no source of randomness of their own, and the core SHALL name the request only, depending on no crate to answer it. The request SHALL implement `Forward`, its reply going up as is.
 
 #### Scenario: A nonce drawn
 - GIVEN a coroutine needing an 18-byte nonce
@@ -136,7 +140,7 @@ A TLS upgrade SHALL ask the stream, the name the server's certificate must carry
 
 ### Requirement: Datagrams keep their boundaries
 
-A datagram socket SHALL be bound with `NetBind` and SHALL send with `NetSendTo`, whose reply hands the emptied buffer back so that sending at packet rate allocates nothing. The host SHALL send a datagram whole or fail. A datagram received SHALL reach the coroutine whole and alone, in one wake carrying its peer: what the coroutine leaves unconsumed SHALL be dropped once the wake returns, so the next wake starts on the next datagram. A layer SHALL move a datagram up whole, or drop it and fail the inner wait with `NetError::BufferFull` when its buffer cannot hold it, never cut it.
+A datagram socket SHALL be bound with `NetBind` and SHALL send with `NetSendTo`, whose reply hands the emptied buffer back. The host SHALL send a datagram whole or fail. A datagram received SHALL reach the coroutine whole and alone, in one wake carrying its peer: what the coroutine leaves unconsumed SHALL be dropped once the wake returns, so the next wake starts on the next datagram. A layer SHALL move a datagram up whole, or drop it and fail the inner wait with `NetError::BufferFull` when its buffer cannot hold it, never cut it.
 
 #### Scenario: A datagram half read
 - GIVEN a coroutine consuming 2 bytes of a 4-byte datagram
@@ -155,7 +159,9 @@ A datagram socket SHALL be bound with `NetBind` and SHALL send with `NetSendTo`,
 
 ### Requirement: A wait is asked again after every wake
 
-`NetWait` SHALL end at the first of a datagram or a stream's bytes on one of its handles (at most `NET_WAIT_HANDLES`), its deadline, or a notification. The deadline SHALL be absolute, on the host's clock (`TimeNow`). Each wake the host answers SHALL carry the host's clock, so a coroutine keeps its timers as values, asks the wait again after each wake with its earliest deadline, and leaves nothing in flight to cancel. A wake the pump answers itself SHALL carry no clock (`None`), the host not having been asked. A `NetFilter` SHALL describe the datagrams a wait takes as plain data (a peer compared by address and port, a first-byte range, bytes at an offset), which a host or a layer applies without running the coroutine; bytes of a stream SHALL never be filtered.
+`NetWait` SHALL end at the first of a datagram or a stream's bytes on one of its handles (at most `NET_WAIT_HANDLES`), its deadline, or a notification. The deadline SHALL be absolute, on the host's clock (`TimeNow`). Each wake the host answers SHALL carry the host's clock, a coroutine asking the wait again after each wake with its earliest deadline, nothing left in flight to cancel. A wake the pump answers itself SHALL carry no clock (`None`).
+
+A `NetFilter` SHALL describe the datagrams a wait takes as plain data (a peer compared by address and port, a first-byte range, bytes at an offset), which a host or a layer applies without running the coroutine; bytes of a stream SHALL never be filtered.
 
 #### Scenario: A retransmission timer
 - GIVEN a coroutine waiting for a response until a deadline it computed from the last wake's clock
@@ -187,7 +193,13 @@ A connection SHALL ask a `NetConnectTo`, its endpoint and a `NetProfile`, an opa
 
 ### Requirement: Filesystem requests name one path each
 
-The `fs` module SHALL offer one request per filesystem operation, each naming one path (two for a rename or a copy), never a set of paths: whole files read and written, ranges read and written at an offset, files truncated, removed, copied and synced, directories read, created with their parents, removed (empty or recursively) and synced, paths renamed, their metadata read and canonicalized. A path SHALL be a `String` whose components are separated by `/`, which a host passes to its filesystem as is, except for `FsFileRead` and `FsPathMeta`, the two requests a path given by the user reaches (a configuration file named on the command line), whose path SHALL be an `FsPath`: the bytes of the platform's spelling (`OsStr::as_encoded_bytes`, bytes on Unix, WTF-8 on Windows), a text path converting into one as is (`From<String>`, `From<&str>`), shown lossily, so a path that is not UTF-8 reaches its file exactly. A directory's entries SHALL carry their names only, a name that is not valid UTF-8 converted lossily (a request naming that lossy name reaches the file which has it, if any, never the entry listed), their kind with symbolic links followed, and whether the entry is itself a link: a symbolic link leading nowhere SHALL be `Missing` with `link` set, and an entry renamed or removed between the listing and the reading of its kind SHALL be `Missing` with `link` unset, a link included. The group SHALL embed in a vocabulary as `Fs(group io_free::fs_group)`, and every request SHALL implement `Forward`, so the group forwards from any vocabulary embedding it. Locks, the clock, randomness and the identity of the process SHALL NOT be filesystem requests.
+The `fs` module SHALL offer one request per filesystem operation, each naming one path (two for a rename or a copy), never a set of paths: whole files read and written, ranges read and written at an offset, files truncated, removed, copied and synced, directories read, created with their parents, removed (empty or recursively) and synced, paths renamed, their metadata read and canonicalized.
+
+A path SHALL be a `String` whose components are separated by `/`, which a host passes to its filesystem as is, except for `FsFileRead` and `FsPathMeta`, the two requests a path given by the user reaches (a configuration file named on the command line), whose path SHALL be an `FsPath`: the bytes of the platform's spelling (`OsStr::as_encoded_bytes`, bytes on Unix, WTF-8 on Windows), a text path converting into one as is (`From<String>`, `From<&str>`), shown lossily, a path that is not UTF-8 reaching its file exactly.
+
+A directory's entries SHALL carry their names only, a name that is not valid UTF-8 converted lossily (a request naming that lossy name reaches the file which has it, if any, never the entry listed), their kind with symbolic links followed, and whether the entry is itself a link: a symbolic link leading nowhere SHALL be `Missing` with `link` set, and an entry renamed or removed between the listing and the reading of its kind SHALL be `Missing` with `link` unset, a link included.
+
+The group SHALL embed in a vocabulary as `Fs(group io_free::fs_group)`, and every request SHALL implement `Forward`. Locks, the clock, randomness and the identity of the process SHALL NOT be filesystem requests.
 
 #### Scenario: A batch of paths
 - GIVEN a coroutine needing the content of three files
@@ -206,7 +218,9 @@ The `fs` module SHALL offer one request per filesystem operation, each naming on
 
 ### Requirement: Filesystem requests fail without ending the coroutine
 
-Every filesystem reply SHALL be a `Result` over `FsError`: `NotFound` for a missing path or parent, a file standing where a directory is expected counting as missing (a directory renamed over a file is no missing path: it fails with `Failed`), `AlreadyExists` for a path taken, `PermissionDenied`, `Replaced` when the path no longer leads to the file the host holds open at it, `Interrupted` when the host wants the coroutine to stop, and `Failed` keeping the host's error whole as its source. A missing path SHALL fail with `NotFound`, never be answered as an empty directory or a missing flag, so the coroutine decides what it means. A host holding a file open across requests (for a lock taken on it) SHALL answer `Replaced` to a request on the path it was held at once that path leads elsewhere or nowhere, the request having read and written nothing, so a coroutine tells it without knowing the host's own error type. `FsFallible` SHALL build the failed reply of any request of the group.
+Every filesystem reply SHALL be a `Result` over `FsError`: `NotFound` for a missing path or parent, a file standing where a directory is expected counting as missing (a directory renamed over a file is no missing path: it fails with `Failed`), `AlreadyExists` for a path taken, `PermissionDenied`, `Replaced` when the path no longer leads to the file the host holds open at it, `Interrupted` when the host wants the coroutine to stop, and `Failed` keeping the host's error whole as its source.
+
+A missing path SHALL fail with `NotFound`, never be answered as an empty directory or a missing flag. A host holding a file open across requests (for a lock taken on it) SHALL answer `Replaced` to a request on the path it was held at once that path leads elsewhere or nowhere, the request having read and written nothing. `FsFallible` SHALL build the failed reply of any request of the group.
 
 #### Scenario: A file read failing
 - GIVEN a coroutine reading a file
@@ -239,7 +253,9 @@ Every filesystem reply SHALL be a `Result` over `FsError`: `NotFound` for a miss
 
 ### Requirement: A file is written whole or at a range
 
-`FsFileWrite` SHALL write a file's whole content, creating it or emptying the one there (`Create`), creating it only when none is there in one step (`CreateNew`, failing with `AlreadyExists`), or emptying an existing one only (`Truncate`, failing with `NotFound`), and SHALL create it readable and writable by its owner alone when asked `private`, where the platform has such permissions. `FsFileReadRange` SHALL read at most the asked length from an offset, fewer bytes meaning the end of the file. `FsFileWriteRange` SHALL write into an existing file at an offset, extending it past its end, and a write starting at or past the end that fails SHALL leave the file at its former length. `FsFileCopy` onto the file itself, both paths leading to one file however spelled, SHALL be refused with `Failed`, the file left whole.
+`FsFileWrite` SHALL write a file's whole content, creating it or emptying the one there (`Create`), creating it only when none is there in one step (`CreateNew`, failing with `AlreadyExists`), or emptying an existing one only (`Truncate`, failing with `NotFound`), and SHALL create it readable and writable by its owner alone when asked `private`, where the platform has such permissions.
+
+`FsFileReadRange` SHALL read at most the asked length from an offset, fewer bytes meaning the end of the file. `FsFileWriteRange` SHALL write into an existing file at an offset, extending it past its end, and a write starting at or past the end that fails SHALL leave the file at its former length. `FsFileCopy` onto the file itself, both paths leading to one file however spelled, SHALL be refused with `Failed`, the file left whole.
 
 #### Scenario: A temporary file
 - GIVEN a coroutine needing a private file of its own beside another
@@ -258,7 +274,7 @@ Every filesystem reply SHALL be a `Result` over `FsError`: `NotFound` for a miss
 
 ### Requirement: The environment is asked of the host
 
-`EnvGet` SHALL ask the value of one environment variable, answered `Ok(None)` when unset and `Err(EnvGetError::NotUnicode)` when set to a value that is not valid Unicode, so a coroutine tells the two apart (the system's proxy fails on the latter, naming the variable), routed to `slot::Env`, asked with `Io::env_get`. It SHALL implement `Forward`, its reply going up as is.
+`EnvGet` SHALL ask the value of one environment variable, answered `Ok(None)` when unset and `Err(EnvGetError::NotUnicode)` when set to a value that is not valid Unicode, routed to `slot::Env`, asked with `Io::env_get`. It SHALL implement `Forward`, its reply going up as is.
 
 #### Scenario: A proxy named by the environment
 - GIVEN a net module's front deciding a connection's route
@@ -286,7 +302,9 @@ Every filesystem reply SHALL be a `Result` over `FsError`: `NotFound` for a miss
 
 ### Requirement: A connection is opened as configured, a stream as asked
 
-`NetConnect` SHALL ask a connection to an endpoint as the application's configuration says, through a proxy or not: what libraries ask. `NetOpen` SHALL ask a stream to the endpoint itself, the pair of `NetClose`: what a net module's coroutine asks once it decided the route, served by a plain host. Both SHALL ask a `NetConnectTo` and SHALL never be refused. `NetOpen` SHALL join the `Net` group and route to `slot::Net`, asked with `Io::open`, implement `NetFallible` and `Forward`, and stay out of `NetIo`; `NetOpenIo` SHALL be the stream requests with `NetOpen` in place of `NetConnect`, the bound of a decision coroutine, which can then not ask the request its module fronts.
+`NetConnect` SHALL ask a connection to an endpoint as the application's configuration says, through a proxy or not: what libraries ask. `NetOpen` SHALL ask a stream to the endpoint itself, the pair of `NetClose`: what a net module's coroutine asks once it decided the route. Both SHALL ask a `NetConnectTo` and SHALL never be refused.
+
+`NetOpen` SHALL join the `Net` group and route to `slot::Net`, asked with `Io::open`, implement `NetFallible` and `Forward`, and stay out of `NetIo`; `NetOpenIo` SHALL be the stream requests with `NetOpen` in place of `NetConnect`, the bound of a decision coroutine, which can then not ask the request its module fronts.
 
 #### Scenario: A decision coroutine asking a connect
 - GIVEN a decision coroutine bounded by `NetOpenIo`

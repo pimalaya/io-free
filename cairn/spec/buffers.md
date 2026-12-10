@@ -6,16 +6,16 @@ status: current
 
 # Buffers
 
-How a host holds the bytes it reads for its coroutines: one buffer per stream, lent to the coroutine through a view, growing up to a limit the host sets.
+A host holds one buffer per stream, lent to the coroutine through a view, growing up to a limit the host sets.
 
 ### Requirement: Bounded growth
 
-A buffer SHALL double when unread bytes fill it, up to its limit, compacting consumed bytes first. Its capacity SHALL never exceed its limit, whatever its starting capacity. Past the limit, asking for free space SHALL fail with `ReadBufferFull`, never grow.
+A buffer SHALL double when unread bytes fill it, compacting consumed bytes first. Its capacity SHALL never exceed its limit, whatever its starting capacity. Past the limit, asking for free space SHALL fail with `ReadBufferFull`, never grow.
 
 #### Scenario: A peer sending without end
 - GIVEN a coroutine that never consumes what it reads
 - WHEN the peer keeps sending
-- THEN the host's buffer stops at its limit and the host gets `ReadBufferFull`
+- THEN the buffer stops at its limit and the host gets `ReadBufferFull`
 
 #### Scenario: A limit off the doubling
 - GIVEN a buffer of 4096 bytes with a limit of 5000
@@ -24,7 +24,7 @@ A buffer SHALL double when unread bytes fill it, up to its limit, compacting con
 
 ### Requirement: Unread bytes survive the coroutine
 
-Bytes a coroutine did not consume SHALL stay in the buffer for the next coroutine on the same stream, a buffer lent to the pump outliving it. Closing a stream SHALL forget its bytes.
+Bytes a coroutine did not consume SHALL stay in the buffer for the next coroutine on the same stream, a lent buffer outliving the pump. Closing a stream SHALL forget its bytes.
 
 #### Scenario: Two replies in one read
 - GIVEN a read bringing the end of one reply and the start of the next
@@ -72,7 +72,7 @@ A pump dropped once resumed and before its coroutine completed (an async host's 
 
 ### Requirement: A coroutine peeks at bytes it already holds
 
-`Io::peek` SHALL lend the unread bytes of a stream without reading any, and the request SHALL never reach the host: the pump answers it from its own buffers. `Io::read_until` SHALL look at the unread bytes before its first read, in the same request: the pump SHALL lend them when there are some or the stream ended, so it completes on bytes an earlier read left unread without asking for more, and SHALL otherwise hand the read to the host at once, with no resume spent on an empty buffer.
+`Io::peek` SHALL lend the unread bytes of a stream without reading any, and the request SHALL never reach the host: the pump answers it from its buffers. `Io::read_until` SHALL look at the unread bytes first, in the same request: the pump SHALL lend them when there are some or the stream ended, and SHALL otherwise hand the read to the host at once, spending no resume on an empty buffer.
 
 #### Scenario: A reply already buffered
 - GIVEN a read that brought two replies, the first consumed
@@ -86,7 +86,7 @@ A pump dropped once resumed and before its coroutine completed (an async host's 
 
 ### Requirement: A view advances as it consumes
 
-`ReadView::data` SHALL show the unread bytes the view has not consumed yet, so consuming moves its start. Consuming past the end SHALL saturate.
+`ReadView::data` SHALL show the unread bytes the view has not consumed yet, consuming moving its start. Consuming past the end SHALL saturate.
 
 #### Scenario: Several messages in one view
 - GIVEN a view holding two whole messages and the start of a third
@@ -114,7 +114,7 @@ A pump dropped once resumed and before its coroutine completed (an async host's 
 
 ### Requirement: A layer's buffer lives as long as its stream
 
-A forwarded read SHALL move the bytes it takes below, already unread there or read, into the layer's buffer, consuming them below. A layer's buffer for a stream SHALL therefore live as long as the stream, lent to each of its pumps like the host's, so the bytes a coroutine left unread reach the next coroutine run by a layer on that stream.
+A forwarded read SHALL move the bytes it takes below, unread there or read, into the layer's buffer, consuming them below. That buffer SHALL live as long as the stream, lent to each of the layer's pumps like the host's, so bytes one coroutine left unread reach the next.
 
 #### Scenario: Two layers in turn over one stream
 - GIVEN a read below bringing two replies at once
@@ -123,12 +123,12 @@ A forwarded read SHALL move the bytes it takes below, already unread there or re
 
 ### Requirement: A grown buffer gives its memory back
 
-A buffer grown past its initial capacity SHALL shrink back to it once consuming leaves no more unread bytes than half that capacity, keeping those bytes, and once its stream is removed. A buffer whose unread bytes exceed half its capacity SHALL keep its size, so a coroutine holding about the capacity unread does not shrink and grow it at each step.
+A buffer grown past its initial capacity SHALL shrink back to it, keeping its unread bytes, once they fit in half that capacity, and when its stream is removed. With more unread bytes than half its capacity, it SHALL keep its size.
 
 #### Scenario: An idle session after a large message
 - GIVEN a buffer grown to read one large reply
 - WHEN the coroutine consumes the reply and the stream sits idle
-- THEN the host's buffer is back to its initial capacity, any bytes left after the reply kept
+- THEN the buffer is back to its initial capacity, any bytes left after the reply kept
 
 #### Scenario: Unread bytes about the capacity
 - GIVEN a grown buffer whose coroutine consumes in small steps, keeping more than half the capacity unread
@@ -137,7 +137,9 @@ A buffer grown past its initial capacity SHALL shrink back to it once consuming 
 
 ### Requirement: A wait on unread bytes is answered by the pump
 
-A wait whose handles hold unread bytes SHALL be answered by the pump at once, from the first such handle in the order of the wait, and SHALL never reach the host, as `Io::read_until` peeks first: a peer having nothing more to send is never waited on. The end of a stream and an empty datagram hold no byte: their wait SHALL reach the host. Through a layer, the bytes left below SHALL end the forwarded wait there, unseen by the host. A request SHALL name the handles whose unread bytes answer it (`Request::unread_handles`, none by default) and build that answer (`Request::wake`), so the pump and the driver answer it whichever way it was asked, `Io::r#yield` included, and name no request kind; `vocab!` SHALL delegate to them, at no cost for a vocabulary whose requests keep the defaults.
+A wait whose handles hold unread bytes SHALL be answered by the pump at once, from the first such handle in the wait's order, and SHALL never reach the host. The end of a stream and an empty datagram hold no byte: their wait SHALL reach the host. Through a layer, bytes left below SHALL end the forwarded wait there, unseen by the host.
+
+A request SHALL name the handles whose unread bytes answer it (`Request::unread_handles`, none by default) and build that answer (`Request::wake`), so the pump and the driver answer it however it was asked, `Io::r#yield` included, naming no request kind. `vocab!` SHALL delegate to them, at no cost for requests keeping the defaults.
 
 #### Scenario: Two messages in one wake
 - GIVEN a wake on a stream bringing two messages, the coroutine consuming the first
@@ -156,7 +158,7 @@ A wait whose handles hold unread bytes SHALL be answered by the pump at once, fr
 
 ### Requirement: A vocabulary that never reads needs no buffer
 
-`ReadBufferNone` SHALL stand for the buffers of a pump whose vocabulary has no read request, and SHALL allocate nothing. Its view SHALL be empty, of a stream that did not end, so a peek through it sees no byte. Asking it for free space SHALL fail with `ReadBufferFull(0)`, so a read asked over it fails as a full buffer. An end of stream a host records without asking for space SHALL be kept until the stream is removed, so a read answered that way ends with the end of the stream instead of being asked again for ever. Recording bytes and consuming SHALL do nothing.
+`ReadBufferNone` SHALL stand for the buffers of a pump whose vocabulary has no read request, and SHALL allocate nothing. Its view SHALL be empty, of a stream not ended. Asking it for free space SHALL fail with `ReadBufferFull(0)`, so a read over it fails as a full buffer. An end of stream recorded without asking for space SHALL be kept until the stream is removed, so such a read ends instead of being asked again for ever. Recording bytes and consuming SHALL do nothing.
 
 #### Scenario: A clock and a program
 - GIVEN a vocabulary of a clock and a program run, its pump over `ReadBufferNone`

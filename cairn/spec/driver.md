@@ -79,11 +79,11 @@ Only the driver SHALL build a waker leading to a slot, valid for its own poll on
 - WHEN it takes the answer back with `Pump::answer` and answers
 - THEN the coroutine gets the reply, and `Pump::answer` gives none until the next request
 
-
 #### Scenario: A completed coroutine resumed
 - GIVEN a pump whose coroutine completed, its output taken from `PumpState::Complete`
 - WHEN it is resumed again
 - THEN it panics with "resumed after completion"
+
 ### Requirement: No request but a write allocates
 
 Driving a request through the driver and the pump SHALL allocate nothing once the host's buffers exist, whatever the request: reads, peeks, waits, clock and sleep requests. A write SHALL allocate its chunks and nothing else; a datagram sent with its buffer handed back SHALL allocate nothing. A layer forwarding requests SHALL allocate nothing of its own: a forwarded read or datagram is copied into the layer's buffer, a forwarded write's chunk goes down as it is.

@@ -57,7 +57,7 @@ For a vocabulary without groups, `vocab!` SHALL generate a `forward` method on t
 
 ### Requirement: A layer takes its coroutine pinned
 
-The crate SHALL document a layer as taking its inner coroutine pinned by its caller, `Pin<&mut F>`, and handing it to its pump as is, so that each level costs its own pump, forward and buffer and no copy of the coroutine below. Every layer the crate shows SHALL take this shape.
+The crate SHALL document a layer as taking its inner coroutine pinned by its caller, `Pin<&mut F>`, and handing it to its pump as is, copying no coroutine below. Every layer the crate shows SHALL take this shape.
 
 #### Scenario: Two layers over a large coroutine
 - GIVEN a coroutine holding 4 KiB across its requests
@@ -66,7 +66,7 @@ The crate SHALL document a layer as taking its inner coroutine pinned by its cal
 
 ### Requirement: A layer picks out the requests it answers
 
-`vocab!` SHALL implement `Yields::take` for every entry, a group's included, giving the request out of the sum or the sum back whole, and a gated entry SHALL have it under its gate only. `Driver` and `Pump` SHALL take an unsized future (`dyn Future`), so that one layer runs coroutines of several types side by side.
+`vocab!` SHALL implement `Yields::take` for every entry, a group's included, giving the request out of the sum or the sum back whole, and a gated entry SHALL have it under its gate only. `Driver` and `Pump` SHALL take an unsized future (`dyn Future`), so one layer runs coroutines of several types.
 
 #### Scenario: A layer answering binds itself
 - GIVEN a layer answering binds and passing every other request down
@@ -80,7 +80,9 @@ The crate SHALL document a layer as taking its inner coroutine pinned by its cal
 
 ### Requirement: An application declares its catalogue with app!
 
-`app!` SHALL take one line per module, `field: path;`, each path naming a Rust module that exports `Module<'a>` and `Slot`, and SHALL generate `App<'a>` holding the modules (`App::modules`, an `AppModules`) and the read buffers, the vocabulary `AppVocab` with its sums `AppYield` and `AppOutput<'o>`, `App::new`, `App::close` and the implementation of `Run`. `app_async!` SHALL take the same lines and generate the same items, implementing `RunAsync` instead, `App::close` then being asynchronous: an application picks its runtime by the macro's name, since no macro can tell a module serving blocking from one serving asynchronously. The catalogue SHALL be flat: a request yielded by any coroutine run on the `App`, a module's own coroutine included, SHALL reach the module of its slot. A request no module serves SHALL fail to compile where a coroutine asking it is run; two modules in one slot SHALL fail to compile. The generated names being fixed, an application SHALL declare one catalogue per Rust module. A catalogue whose modules all borrow nothing SHALL still compile.
+`app!` SHALL take one line per module, `field: path;`, each path naming a Rust module that exports `Module<'a>` and `Slot`, and SHALL generate `App<'a>` holding the modules (`App::modules`, an `AppModules`) and the read buffers, the vocabulary `AppVocab` with its sums `AppYield` and `AppOutput<'o>`, `App::new`, `App::close` and the implementation of `Run`. `app_async!` SHALL generate the same items from the same lines, implementing `RunAsync` instead, `App::close` then being asynchronous: an application picks its runtime by the macro's name.
+
+The catalogue SHALL be flat: a request yielded by any coroutine run on the `App`, a module's own coroutine included, SHALL reach the module of its slot. A request no module serves SHALL fail to compile where a coroutine asking it is run, and so SHALL two modules in one slot. An application SHALL declare one catalogue per Rust module, the generated names being fixed. A catalogue whose modules all borrow nothing SHALL still compile.
 
 #### Scenario: A library coroutine run on the catalogue
 - GIVEN an `App` whose catalogue holds a net module and an environment module
@@ -94,7 +96,9 @@ The crate SHALL document a layer as taking its inner coroutine pinned by its cal
 
 ### Requirement: A request names its slot
 
-Each request SHALL name the slot of the catalogue serving it through `Route`, implemented by the crate defining the request. io-free SHALL route its own: `slot::Net` (the `Net` group, which SHALL hold every network request: `NetRead`, `NetWrite`, `NetConnect`, `NetOpen`, `NetTlsUpgrade`, `NetTlsAccept`, `NetClose`, `NetBind`, `NetSendTo` and `NetWait`), `slot::Fs`, `slot::Process`, `slot::Time` (the `Time` group), `slot::Random`, `slot::Env` and `slot::Notify`. Streams and datagram sockets SHALL share one slot, so one module holds every handle in one table and `NetClose` closes either kind. A request served alone MAY be its own slot. A request SHALL be the vocabulary of itself alone (`Vocab` and `Yields<Q>` for every `Q: Request`), so a module serving one request names it as its vocabulary.
+Each request SHALL name the slot of the catalogue serving it through `Route`, implemented by the crate defining the request. io-free SHALL route its own: `slot::Net` (the `Net` group, which SHALL hold every network request: `NetRead`, `NetWrite`, `NetConnect`, `NetOpen`, `NetTlsUpgrade`, `NetTlsAccept`, `NetClose`, `NetBind`, `NetSendTo` and `NetWait`), `slot::Fs`, `slot::Process`, `slot::Time` (the `Time` group), `slot::Random`, `slot::Env` and `slot::Notify`.
+
+Streams and datagram sockets SHALL share one slot, one module holding every handle in one table and `NetClose` closing either kind. A request served alone MAY be its own slot. A request SHALL be the vocabulary of itself alone (`Vocab` and `Yields<Q>` for every `Q: Request`), so a module serving one request names it as its vocabulary.
 
 #### Scenario: An application's own request
 - GIVEN an application defining a request routed to itself as its slot
@@ -108,7 +112,7 @@ Each request SHALL name the slot of the catalogue serving it through `Route`, im
 
 ### Requirement: A module serves what it declares
 
-A module SHALL implement `Module<'a>`, naming what it serves (a request or a group) and its view, `Arc<View>`, `&'a View` or `()`, and `Serve<Q, V>`, or `ServeAsync<Q, V>` under an asynchronous runtime, for what it serves, `V` being the application's vocabulary. The Rust module holding it SHALL export `pub type Module<'a>` and `pub type Slot`, the slot written only there; a module claiming the wrong slot SHALL fail to compile, its own requests then reaching no module. `ServeAsync::serve` SHALL be a plain `async fn`: only the catalogue calls it, on concrete types, which see its `Send`.
+A module SHALL implement `Module<'a>`, naming what it serves (a request or a group) and its view, `Arc<View>`, `&'a View` or `()`, and `Serve<Q, V>`, or `ServeAsync<Q, V>` under an asynchronous runtime, for what it serves, `V` being the application's vocabulary. The Rust module holding it SHALL export `pub type Module<'a>` and `pub type Slot`, the slot written only there; a module claiming the wrong slot SHALL fail to compile. `ServeAsync::serve` SHALL be a plain `async fn`.
 
 #### Scenario: One module for both runtimes
 - GIVEN a module implementing `Serve` and `ServeAsync`
@@ -117,7 +121,9 @@ A module SHALL implement `Module<'a>`, naming what it serves (a request or a gro
 
 ### Requirement: A module may serve through a coroutine
 
-A module MAY answer a request through a coroutine of its own (`Serve::front`, `ServeAsync::front`, none by default), which borrows nothing of the module; the catalogue SHALL run it in a nested pump dispatched by the same `App`, over the read buffers lent by the outer answer, and SHALL answer the outer request with its output. Every request of a module with a front SHALL go through that front, at any depth: no mask tells a front's own requests apart. A front SHALL ask a lower request its module serves plainly (`NetOpen` for a `NetConnect`), never the one it fronts, which would nest it without end. A blocking nested run SHALL live on the stack and allocate nothing; an asynchronous one SHALL be boxed once per front run, the nested dispatch being a recursive future.
+A module MAY answer a request through a coroutine of its own (`Serve::front`, `ServeAsync::front`, none by default), which borrows nothing of the module; the catalogue SHALL run it in a nested pump dispatched by the same `App`, over the read buffers lent by the outer answer, and SHALL answer the outer request with its output.
+
+Every request of a module with a front SHALL go through that front, at any depth, its own included. A front SHALL ask a lower request its module serves plainly (`NetOpen` for a `NetConnect`), never the one it fronts. A blocking nested run SHALL live on the stack and allocate nothing; an asynchronous one SHALL be boxed once per front run.
 
 #### Scenario: A connection through a proxy
 - GIVEN a net module whose front reads the environment and finds a proxy
@@ -136,7 +142,9 @@ A module MAY answer a request through a coroutine of its own (`Serve::front`, `S
 
 ### Requirement: The configuration is the only argument
 
-`App::new` SHALL take the application's configuration only, borrowed for `'c`, decoupled from the modules' `'a`, each module's view taken from it through `FromConfig`: `()` from any configuration, `Arc<View>` cloned where the configuration is `AsRef<Arc<View>>`, `&'a View` where it is `AsRef<View>` and outlives `'a`. A module owning its view (`()`, `Arc<View>`) SHALL leave the `App` free of the configuration's borrow, so an `App<'static>` is built from a configuration living less and kept beside a long-lived session without leaking anything; a module borrowing its view SHALL keep working, the `App` then living as long as that borrow. A module needing settings SHALL get them from its view, never from a setter.
+`App::new` SHALL take the application's configuration only, borrowed for `'c`, decoupled from the modules' `'a`, each module's view taken from it through `FromConfig`: `()` from any configuration, `Arc<View>` cloned where the configuration is `AsRef<Arc<View>>`, `&'a View` where it is `AsRef<View>` and outlives `'a`.
+
+A module owning its view (`()`, `Arc<View>`) SHALL leave the `App` free of the configuration's borrow, so an `App<'static>` outlives its configuration; a module borrowing its view SHALL keep the `App` within that borrow. A module needing settings SHALL get them from its view, never from a setter.
 
 #### Scenario: A configuration missing a view
 - GIVEN a catalogue whose module declares a view
@@ -155,7 +163,7 @@ A module MAY answer a request through a coroutine of its own (`Serve::front`, `S
 
 ### Requirement: The application sizes the read buffers
 
-`App::new` SHALL build one read buffer per stream growing from `app::READ_CAPACITY` (4 KiB) to `app::READ_LIMIT` (1 MiB), and `App::buffers` SHALL be public, so an application whose protocols read larger replies replaces it before its first run.
+`App::new` SHALL build one read buffer per stream growing from `app::READ_CAPACITY` (4 KiB) to `app::READ_LIMIT` (1 MiB), and `App::buffers` SHALL be public, for an application to replace before its first run.
 
 #### Scenario: A limit too small
 - GIVEN an application replacing the buffers with a limit of 8 bytes
@@ -164,7 +172,7 @@ A module MAY answer a request through a coroutine of its own (`Serve::front`, `S
 
 ### Requirement: Applications run coroutines on their App
 
-`Run::run` SHALL take a function building the coroutine from an `Io`, pump it to completion over the catalogue and return its output, through `Run::pump` over a `dyn Future`, so the loop compiles once per output type. `RunAsync::run` SHALL do the same as a future spelled `impl Future + Send`, the coroutine `Send`. An `App` SHALL be used from one thread at a time; a pool SHALL be several `App`.
+`Run::run` SHALL take a function building the coroutine from an `Io`, pump it to completion over the catalogue and return its output, through `Run::pump` over a `dyn Future`, compiled once per output type. `RunAsync::run` SHALL do the same as a future spelled `impl Future + Send`, the coroutine `Send`. An `App` SHALL be used from one thread at a time; a pool SHALL be several `App`.
 
 #### Scenario: An asynchronous run
 - GIVEN an `app_async!` catalogue whose modules answer after a pending poll
@@ -182,7 +190,7 @@ A module MAY answer a request through a coroutine of its own (`Serve::front`, `S
 
 ### Requirement: Libraries extend Run
 
-`run_traits!` SHALL generate a library's two extension traits, over `Run` and `RunAsync`, from one list of commands, each implemented for every runner whose vocabulary has the library's capability trait, one method per command running the command's coroutine with `run`. A protocol library SHALL expose its commands to applications so, and SHALL NOT ship a client building its own host.
+`run_traits!` SHALL generate a library's two extension traits, over `Run` and `RunAsync`, from one list of commands, each implemented for every runner whose vocabulary has the library's capability trait, one method per command running the command's coroutine with `run`. A protocol library SHALL expose its commands so, and SHALL NOT ship a client building its own host.
 
 #### Scenario: A command called on the App
 - GIVEN an application importing a library's `EchoRun`
