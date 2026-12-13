@@ -1,7 +1,7 @@
 ---
 cairn: change
 id: the-core-knows-no-request
-status: draft
+status: landed
 created: 2026-12-13
 ---
 

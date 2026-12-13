@@ -37,30 +37,30 @@ Scope: what Himalaya needs, through its integration (see proposal.md, "Scope"). 
 
 - [x] Agent A: io-fs (rewritten on master), io-time (rewritten), io-env, io-process (rewritten), io-random, io-notify (rewritten): each with its `*Ask` trait, its slot, its tests and spec from io-free
 - [x] Agent B: io-socks (master), io-http (`coroutine-v2`): on io-net, its layer and `Http` vocabulary on the new paths
-- [ ] Reviews, commits
+- [x] Reviews, commits
 
 ## 4. Hosts (2 agents)
 
-- [ ] Agent C: io-net-std from io-free-hosts' net, proxy, tls and view modules, the TLS providers as features, `Module` and `Slot` at the root; its tests
-- [ ] Agent D: io-fs-std, io-time-std (the clock origin), io-env-std, io-process-std, io-random-std from io-free-hosts
+- [x] Agent C: io-net-std from io-free-hosts' net, proxy, tls and view modules, the TLS providers as features, `Module` and `Slot` at the root; its tests
+- [x] Agent D: io-fs-std, io-time-std (the clock origin), io-env-std, io-process-std, io-random-std from io-free-hosts
 - [ ] The specs of io-free-hosts split onto them; reviews, commits
 
 ## 5. Libraries (up to 6 agents)
 
-- [ ] io-oauth, io-pim
-- [ ] io-imap (its `App::close` calls)
-- [ ] io-smtp, io-managesieve (their `App::close` calls); the harness's NOOP case within A/A noise
-- [ ] io-maildir, io-mbox (its lock host on io-fs-std)
-- [ ] io-jmap, io-msgraph, io-gmail
-- [ ] pimalaya-config (its `net` feature on io-net-std, its notify module on io-notify)
-- [ ] Reviews, commits
+- [x] io-oauth, io-pim
+- [x] io-imap (its `App::close` calls)
+- [x] io-smtp, io-managesieve (their `App::close` calls); the harness's NOOP case within A/A noise
+- [x] io-maildir, io-mbox (its lock host on io-fs-std)
+- [x] io-jmap, io-msgraph, io-gmail
+- [x] pimalaya-config (its `net` feature on io-net-std, its notify module on io-notify)
+- [x] Reviews, commits
 
 ## 6. Himalaya (by me)
 
-- [ ] Catalogue on io-net-std, io-env-std, io-fs-std (io-mbox's lock host under `mbox`), io-process-std, io-random-std, io-time-std; imports; its test net module
-- [ ] Suite, every feature set, clippy
-- [ ] `--json` outputs against the reference binary, every difference explained in journal.md
-- [ ] Review, cairn log, CHANGELOG, commit
+- [x] Catalogue on io-net-std, io-env-std, io-fs-std (io-mbox's lock host under `mbox`), io-process-std, io-random-std, io-time-std; imports; its test net module
+- [x] Suite, every feature set, clippy
+- [x] `--json` outputs against the reference binary, every difference explained in journal.md
+- [x] Review, cairn log, CHANGELOG, commit
 
 ## 7. Push and close
 
