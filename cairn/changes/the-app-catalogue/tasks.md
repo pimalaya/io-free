@@ -57,9 +57,9 @@ Smallest real path: io-smtp's send and himalaya's send, through a SOCKS5 proxy.
 ## 4. Protocol crates
 
 - [x] io-socks: new crate from io-proxy's `socks::v5` (no_std, `socks5_connect`, credentials zeroized), tests, CI on the family workflow, cairn, README on io-free's shape (local repository a023914)
-- [ ] io-socks: the owner creates the GitHub repository
+- [x] io-socks: the owner creates the GitHub repository (pimalaya/io-socks exists, empty, checked 2026-12-13)
 - [x] io-http: `http_connect` from io-proxy 6d05b53 (on `http11_headers_read`, `HttpAuthBasic`); `url` made optional so that `http_connect` builds without it; client/std.rs and the pimalaya-stream dependency removed; `HttpRun` and `HttpRunAsync` generated; re-pinned on io-free master
-- [ ] io-proxy: deprecation README pointing at io-socks and io-http, the repository archived after the wave; its local commits never released (left for the push, with the owner)
+- [ ] io-proxy: deprecation README pointing at io-socks and io-http, the repository archived after the wave; its local commits never released (left for the push, with the owner); deprecation approved by the owner on 2026-12-13
 - [x] io-imap, io-smtp, io-managesieve, io-oauth and every other crate with a client: std clients removed (with their `tls` and `proxy` options), `*Run` and `*RunAsync` generated, session state as a no_std value, re-pinned on io-free master; io-smtp's uncommitted port folded in first
 - [x] `HttpAuthBasic::new` callers fixed (calendula src/caldav/client.rs:275, cardamum src/carddav/client.rs:304, io-oauth src/client/std.rs:216, linux-old src/sync/connector.rs:453, neverest src/dav/auth.rs:25, io-jmap tests/stalwart.rs:25, io-webdav tests/common/mod.rs:81 and examples/list_calendars.rs:36)
 - [x] Each crate: spec, log, CHANGELOG
@@ -80,7 +80,7 @@ One rewrite each: `app!`, `App::new(&config)`, controllers on `app.run` or the e
 - [x] himalaya first, as the reference
 - [x] neverest, with its pool as N `App`
 - [x] calendula, cardamum, carillon, comodoro, ortie, sirup, unfog, mml
-- [ ] journal: holds the owner's uncommitted work, left untouched
+- [ ] journal: holds the owner's uncommitted work, left untouched; the owner waits before porting it (2026-12-13)
 - [x] android and linux, the origin of this change
 - [x] Each: cairn, CHANGELOG
 
@@ -89,3 +89,7 @@ One rewrite each: `app!`, `App::new(&config)`, controllers on `app.run` or the e
 - [ ] pimalaya/stream's remote `coroutine-v2` deleted and the repository archived, once no pin remains; pimalaya-stream deprecated on crates.io at the next release
 - [ ] io-free's `coroutine-v2` branch deleted, with the owner
 - [ ] Log and archive this change
+
+## Out of this change
+
+- io-time stays on io-socket, set aside by the owner on 2026-12-13.
