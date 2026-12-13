@@ -12,25 +12,32 @@
 //! its own streams (std, tokio, anything else); an application runs it on
 //! its catalogue's modules, which pump it ([`app!`]).
 //!
+//! io-free defines no request. Each domain is a crate of its own (io-net,
+//! io-fs, io-time, io-env, io-process, io-random, io-notify), and each host
+//! one more per domain and runtime (io-net-std, ...): this crate holds what
+//! they plug into.
+//!
 //! ## Requests and vocabularies
 //!
 //! A request kind ([`vocab::Request`]) names what is asked and what comes
 //! back. A vocabulary ([`vocab::Vocab`]) is a sum of requests: [`vocab!`]
-//! declares one alone, for io-free's groups, a layer's inner requests and
+//! declares one alone, for a domain's groups, a layer's inner requests and
 //! tests, and an application's comes with its catalogue ([`app!`]).
 //!
-//! A group of requests ([`net_group!`], [`fs_group!`]) embeds in a vocabulary
+//! A group of requests (io-net's `net_group!`, say) embeds in a vocabulary
 //! as one variant holding the group's own sum, which the host can hand to a
 //! host shared by every application.
 //!
 //! Coroutines bound their vocabulary by the requests they need
-//! ([`vocab::Yields`], or a capability trait such as [`net::NetIo`]), never
-//! by a concrete vocabulary.
+//! ([`vocab::Yields`], or a capability trait such as io-net's `NetIo`),
+//! never by a concrete vocabulary. A domain crate adds its methods to
+//! [`Io`](io::Io) as a trait (io-net's `NetAsk`), and its host side to
+//! [`Answer`](pump::Answer) (io-net's `NetAnswer`).
 //!
-//! Each module holds a group of requests and their [`Io`](io::Io) methods:
-//! [`net`] for streams, opened in [`net::connect`] and secured in
-//! [`net::tls`]; [`fs`] for files, directories and paths; [`process`],
-//! [`time`], [`random`], [`env`](mod@env) and [`notify`].
+//! A request plugs into the core through a few hooks: a failure built from
+//! its error ([`vocab::Fallible`]), a read answered by lending a stream's
+//! bytes ([`vocab::Lend`]), the streams it touches, closes or reads unread
+//! bytes from, and its refusal ([`vocab::Request`]).
 //!
 //! Each vocabulary a coroutine runs over compiles a copy of it. A binary
 //! already driving a protocol over the protocol's vocabulary (a blocking
@@ -56,42 +63,31 @@
 //!
 //! ## Requests own, replies borrow
 //!
-//! A request owns its data, so the host may keep it: a write carries its
-//! bytes in chunks of at most [`io::WRITE_CHUNK`]. A reply borrows the
-//! host's buffers ([`buffer`]), which grow up to a limit the host sets, and
-//! the coroutine sees it inside one closure.
+//! A request owns its data, so the host may keep it. A reply borrows the
+//! host's buffers ([`buffer`]), one per stream ([`buffer::Handle`]), which
+//! grow up to a limit the host sets, and the coroutine sees it inside one
+//! closure ([`buffer::ReadView`]).
 //!
 //! A coroutine looks at the bytes it already holds with [`Io::peek`], which
-//! the pump answers unseen by the host. [`Io::read_until`] folds that peek
-//! into its first read: the host sees the read only when nothing is unread.
+//! the pump answers unseen by the host. A peek-or-read
+//! ([`PeekOrRead`](driver::PeekOrRead)) folds that peek into its first read:
+//! the host sees the read only when nothing is unread.
 //!
 //! A pump whose vocabulary has no read request (files, a clock, programs)
 //! runs over [`ReadBufferNone`](buffer::ReadBufferNone), which allocates
 //! nothing.
-//!
-//! ## Failures, time and randomness
-//!
-//! A network reply is a `Result` over [`NetError`](net::NetError), a
-//! filesystem one over [`FsError`](fs::FsError): the host answers a failure,
-//! a timeout or an interruption instead of dropping the coroutine, its own
-//! error kept whole as its source. Both may grow: match with a wildcard arm.
-//!
-//! The coroutine has no clock nor source of randomness: it asks the host's
-//! ([`time`], [`Io::random_bytes`]), drawn from a cryptographically secure
-//! source or refused with a [`RandomError`](random::RandomError).
 //!
 //! ## A run dropped mid-command
 //!
 //! A pump dropped mid-command (an async host's timeout or `select`, a
 //! blocking host returning early) leaves the reply on the stream, where the
 //! next command would read it as its own. So it marks the open streams its
-//! run touched out of step, and every later request on one of them fails;
-//! other streams, and new ones, run.
+//! run touched out of step, and every later request on one of them is
+//! refused ([`Refused`](pump::Refused)); other streams, and new ones, run.
 //!
-//! The failure is a lost connection ([`NetOutOfStep`](net::NetOutOfStep)):
-//! the session closes the stream, which clears its mark
-//! ([`HostBuffers::remove`]), and opens a new one. An application closes it
-//! on its `App` (`App::close`).
+//! The refusal reads as a lost connection: the session closes the stream,
+//! and opens a new one. A close makes the pump forget the stream's buffer
+//! and mark as it hands it out, whatever the host answers.
 //!
 //! ## The driver
 //!
@@ -112,9 +108,11 @@
 //! requests, a cipher over the wire) without its host knowing.
 //!
 //! The requests a layer leaves alone go down through the `forward` method
-//! [`vocab!`] generates ([`forward`]). A forwarded read takes the bytes
-//! unread below before reading, and a TLS upgrade is refused while any byte
-//! is unread, at every level.
+//! [`vocab!`] generates ([`forward`]). A domain crate writes the forward of
+//! its reads with [`forward::copy`]: io-net's takes the bytes unread below
+//! before reading, and refuses a TLS upgrade while any byte is unread, at
+//! every level. A close needs nothing: each level's pump forgets the
+//! stream as it hands the close out.
 //!
 //! A layer takes its inner coroutine pinned by its caller and hands it to its
 //! pump as is, over a buffer the caller lends:
@@ -152,64 +150,23 @@
 //! lives as long as the stream, lent to each pump. A buffer owned by a pump
 //! dies with its coroutine, and the bytes it moved up with it.
 //!
-//! ## Push protocols
-//!
-//! A protocol driven by events (unsolicited datagrams, many timers, several
-//! sub-protocols on one socket, as in WebRTC) runs on the same pull core,
-//! one request at a time: [`net::datagram`] holds sockets keeping message
-//! boundaries, [`net::wait`] the one request such a coroutine loops on.
-//!
-//! [`Io::wait`] ends at the first of a datagram or a stream's bytes on up
-//! to [`NET_WAIT_HANDLES`] handles, a deadline on the host's clock, or a
-//! notification from the application, which is no interruption.
-//!
-//! Each wake carries the host's clock, so the coroutine keeps its timers as
-//! values and asks the wait again with its earliest deadline: nothing stays
-//! in flight to cancel. A datagram reaches it whole and alone, what it
-//! leaves unconsumed dropped with it.
-//!
-//! A stream's unread bytes end the next wait at once, answered by the pump
-//! unseen by the host, so without its clock. The core names no request kind
-//! for it: a request lists its handles ([`unread_handles`]) and builds its
-//! reply from their bytes ([`wake`]).
-//!
-//! A [`NetFilter`] tells apart, as plain data, the datagrams of
-//! sub-protocols sharing a socket (peer, first-byte range as in RFC 7983,
-//! bytes at an offset such as a STUN transaction ID), for a host or a layer
-//! to apply without running the coroutine.
-//!
 //! A host may keep a request and answer it later, after resuming other
 //! pumps, through [`Pump::answer`], still once. A layer picks out the
 //! requests it answers itself with [`Yields::take`], and a pump runs a
 //! `dyn Future`, so one layer runs coroutines of several types side by side.
 //!
-//! [`HostBuffers::remove`]: buffer::HostBuffers::remove
 //! [`Io::peek`]: io::Io::peek
-//! [`Io::random_bytes`]: io::Io::random_bytes
-//! [`Io::read_until`]: io::Io::read_until
-//! [`Io::wait`]: io::Io::wait
-//! [`NET_WAIT_HANDLES`]: net::wait::NET_WAIT_HANDLES
-//! [`NetFilter`]: net::datagram::NetFilter
 //! [`Pump::answer`]: pump::Pump::answer
 //! [`Yields::take`]: vocab::Yields::take
-//! [`unread_handles`]: vocab::Request::unread_handles
-//! [`wake`]: vocab::Request::wake
 
 extern crate alloc;
 
 pub mod app;
 pub mod buffer;
 pub mod driver;
-pub mod env;
 pub mod forward;
-pub mod fs;
 pub mod io;
-pub mod net;
-pub mod notify;
-pub mod process;
 pub mod pump;
-pub mod random;
 pub mod run;
 pub mod slot;
-pub mod time;
 pub mod vocab;

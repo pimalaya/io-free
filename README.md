@@ -5,83 +5,91 @@ I/O-free, runtime-agnostic coroutine core for Rust
 The I/O-free pattern is heavily inspired by [Sans I/O](https://sans-io.readthedocs.io/). It lets you write and compose `no_std` coroutines as plain `async fn`, which yield whenever they need I/O and let the host perform it. In other words, `io-free` is a toolkit for runtime-agnostic libraries: no more dependency on `tokio`, `rustls`, `native-tls` and so on. These dependencies stay at the top, in the host (the app), where they belong.
 
 ```rust
-use io_free::{
-    app,
-    io::Io,
-    net::{Handle, NetError, NetRead, NetWrite},
-    run::Run,
-    vocab::Yields,
-};
+use io_free::{app, io::Io, run::Run, vocab::Yields};
 
-/// The protocol: no socket, no runtime, only requests.
-async fn hello<V>(io: Io<V>, stream: Handle) -> Result<String, NetError>
-where
-    V: Yields<NetWrite> + Yields<NetRead>,
-{
-    io.write(stream, &[b"HELLO\r\n"]).await?;
+/// The request crate: io-net and the other domain crates are written so.
+mod greet {
+    use io_free::{
+        driver::Yielding,
+        io::Io,
+        slot::Route,
+        vocab::{Request, Yields},
+    };
 
-    io.read_until(stream, |mut view| {
-        let end = view.data().windows(2).position(|crlf| crlf == b"\r\n")?;
-        let line = String::from_utf8_lossy(&view.data()[..end]).into_owned();
-        view.consume(end + 2);
-        Some(line)
-    })
-    .await
+    /// Asks the host to greet a name; replies with the greeting.
+    pub enum Greet {}
+
+    impl Request for Greet {
+        type Params = String;
+        type Output<'a> = String;
+    }
+
+    /// The slot of the module serving it.
+    pub enum GreetSlot {}
+
+    impl Route for Greet {
+        type Slot = GreetSlot;
+    }
+
+    /// The method coroutines ask it through.
+    pub trait GreetAsk {
+        /// Greets `name`.
+        fn greet(self, name: &str) -> impl Future<Output = String>;
+    }
+
+    impl<V: Yields<Greet>> GreetAsk for Io<V> {
+        fn greet(self, name: &str) -> impl Future<Output = String> {
+            Yielding::<V, Greet, _>::new(name.to_owned(), |reply| reply)
+        }
+    }
 }
 
-/// The net module: canned bytes here, a `TcpStream` or a tokio socket
-/// elsewhere.
-mod canned {
-    use std::io::Read;
+/// The protocol: no host, no runtime, only requests.
+async fn hello<V: Yields<greet::Greet>>(io: Io<V>) -> String {
+    use greet::GreetAsk;
 
+    io.greet("world").await
+}
+
+/// The module answering the request: a terminal here, anything elsewhere.
+mod polite {
     use io_free::{
         app::{self, Serve},
         buffer::HostBuffers,
-        net::{Net, NetRead, NetWrite, NetYield},
         pump::Answer,
-        slot,
         vocab::Yields,
     };
 
-    pub struct Canned(&'static [u8]);
+    use crate::greet::{Greet, GreetSlot};
 
-    impl app::Module<'_> for Canned {
-        type Vocab = Net;
+    pub struct Polite;
+
+    impl app::Module<'_> for Polite {
+        type Vocab = Greet;
         type View = ();
 
         fn new((): ()) -> Self {
-            Self(b"WORLD\r\n")
+            Self
         }
     }
 
-    impl<V: Yields<NetRead> + Yields<NetWrite>> Serve<Net, V> for Canned {
-        fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
-            match ask {
-                NetYield::Write(params) => {
-                    print!("> {}", String::from_utf8_lossy(&params.bytes));
-                    answer.reply(<V as Yields<NetWrite>>::reply(Ok(())));
-                }
-                NetYield::Read(params) => {
-                    let n = self.0.read(answer.spare(params.handle).unwrap()).unwrap();
-                    answer.filled(params.handle, n);
-                }
-                _ => unimplemented!(),
-            }
+    impl<V: Yields<Greet>> Serve<Greet, V> for Polite {
+        fn serve<B: HostBuffers>(&mut self, name: String, answer: Answer<'_, V, B>) {
+            answer.reply(V::reply(format!("Hello, {name}!")));
         }
     }
 
-    pub type Module<'a> = Canned;
-    pub type Slot = slot::Net;
+    pub type Module<'a> = Polite;
+    pub type Slot = GreetSlot;
 }
 
 app! {
-    net: canned;
+    greet: polite;
 }
 
 fn main() {
     let mut app = App::new(&());
-    let reply = app.run(|io| hello(io, Handle(0)));
-    println!("< {}", reply.unwrap());
+    println!("{}", app.run(hello));
 }
 ```
 
@@ -103,9 +111,9 @@ fn main() {
 - **One catalogue for every protocol**: an app declares its modules once with `app!`, and runs the coroutines of all its protocols on them.
 - **Swappable modules**: a module is plain Rust serving one slot (network, environment, clock), so an app or a test replaces one in a line.
 - **Libraries without clients**: a protocol ships its commands as extension traits over `Run` and `RunAsync`, blocking or async, from one list.
-- **Built-in requests**: network, files, clock, random bytes, programs, environment and notifications, so protocols stay `no_std`.
+- **Requests in their own crates**: the core defines none. Network ([io-net](https://github.com/pimalaya/io-net)), files, clock, random bytes, programs, environment and notifications each come as a crate, with one more per host (io-net-std, ...), and a third-party request plugs in the same way.
 - **Layers**: a coroutine can answer another one's requests (a cipher, HTTP, a proxy) without the host knowing.
-- **Bounded memory**: read buffers grow up to a limit you set, and writes go out in chunks of 64 KiB.
+- **Bounded memory**: read buffers grow up to a limit you set, and the driver and the pump allocate nothing.
 
 ## Usage
 
@@ -117,6 +125,7 @@ See complete examples at [./examples](./examples).
 
 Have also a look at real-world projects built on top of this library:
 
+- [io-net](https://github.com/pimalaya/io-net): I/O-free network requests for Rust
 - [io-smtp](https://github.com/pimalaya/io-smtp): SMTP client and server library for Rust
 
 ## License

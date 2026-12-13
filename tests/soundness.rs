@@ -16,31 +16,38 @@ use std::{
     str,
     task::{Context, Poll, Waker},
     thread,
+    time::Duration,
 };
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
+    buffer::{Handle, HostBuffers, ReadBuffer, ReadBufferFull},
     driver::{CoroutineState, Driver},
     io::Io,
-    net::{connect::*, *},
     pump::{Pump, PumpState},
     vocab,
     vocab::Yields,
 };
 
+use common::{
+    StreamConnect, StreamError, StreamRead, StreamWait, StreamWrite, TestAnswer, TestAsk, Watch,
+    Woken,
+};
+
+mod common;
+
 vocab! {
     App, AppYield, AppOutput {
-        Read(NetRead),
-        Write(NetWrite),
-        Connect(NetConnect),
+        Read(StreamRead),
+        Write(StreamWrite),
+        Connect(StreamConnect),
     }
 }
 
 vocab! {
     Wire, WireYield, WireOutput {
-        Read(NetRead),
-        Write(NetWrite),
-        Connect(NetConnect),
+        Read(StreamRead),
+        Write(StreamWrite),
+        Connect(StreamConnect),
     }
 }
 
@@ -278,19 +285,19 @@ fn endless_peer_fills_the_buffer() {
 
     let full = loop {
         let PumpState::Yielded {
-            request: AppYield::Read(params),
+            request: AppYield::Read(handle),
             mut answer,
         } = pump.resume()
         else {
             panic!("expected a read");
         };
 
-        match answer.spare(params.handle) {
+        match answer.spare(handle) {
             Ok(spare) => {
                 let n = spare.len();
                 spare.fill(b'x');
                 total += n;
-                answer.filled(params.handle, n);
+                answer.filled(handle, n);
             }
             Err(full) => break full,
         }
@@ -304,12 +311,9 @@ fn endless_peer_fills_the_buffer() {
 /// the line, and returns it.
 async fn ping<V>(io: Io<V>) -> String
 where
-    V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
+    V: Yields<StreamConnect> + Yields<StreamWrite> + Yields<StreamRead>,
 {
-    let handle = io
-        .connect(NetEndpoint::Unix("echo".into()), NetProfile::default())
-        .await
-        .unwrap();
+    let handle = io.connect("echo").await.unwrap();
     let line = String::from("ping\n");
     let (first, second) = line.as_bytes().split_at(2);
     io.write(handle, &[first, second]).await.unwrap();
@@ -335,7 +339,7 @@ where
 /// pinned by the caller, over a buffer lent for the stream's life.
 async fn relay<V, F>(io: Io<V>, inner: Pin<&mut F>, buffer: &mut ReadBuffer) -> F::Output
 where
-    V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
+    V: Yields<StreamConnect> + Yields<StreamWrite> + Yields<StreamRead>,
     F: Future,
 {
     let mut pump = Pump::<App, _, _>::new(inner, buffer);
@@ -370,13 +374,13 @@ fn echo<F: Future>(coroutine: F) -> F::Output {
                     outbox.extend_from_slice(&params.bytes);
                     answer.reply(WireOutput::Write(Ok(())));
                 }
-                WireYield::Read(params) => {
+                WireYield::Read(handle) => {
                     let mut answer = answer;
-                    let spare = answer.spare(params.handle).unwrap();
+                    let spare = answer.spare(handle).unwrap();
                     let n = 1.min(outbox.len()).min(spare.len());
                     spare[..n].copy_from_slice(&outbox[..n]);
                     outbox.drain(..n);
-                    answer.filled(params.handle, n);
+                    answer.filled(handle, n);
                 }
             },
             PumpState::Complete(output) => break output,
@@ -401,7 +405,7 @@ fn coroutine_through_a_layer() {
 /// [`ping`] holding 4 KiB across its requests.
 async fn ping_heavy<V>(io: Io<V>) -> String
 where
-    V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
+    V: Yields<StreamConnect> + Yields<StreamWrite> + Yields<StreamRead>,
 {
     let block = [b'!'; 4096];
     let line = ping(io).await;
@@ -433,9 +437,7 @@ fn panic_inside_the_poll() {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         echo(async {
             let io = Io::<Wire>::new();
-            let _ = io
-                .connect(NetEndpoint::Unix("x".into()), NetProfile::default())
-                .await;
+            let _ = io.connect("x").await;
             panic!("inside the poll");
         })
     }));
@@ -689,11 +691,7 @@ fn slot_written_while_another_thread_reads_its_header() {
 
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(16, 16));
     let PumpState::Yielded {
-        request:
-            AppYield::Read(NetReadParams {
-                handle: Handle(7),
-                timeout: None,
-            }),
+        request: AppYield::Read(Handle(7)),
         answer: _,
     } = pump.resume()
     else {
@@ -712,13 +710,7 @@ fn reply_of_another_kind_handed_to_a_peek_or_read() {
         panic!("expected a peek or read");
     };
 
-    assert!(matches!(
-        read(Handle(0)),
-        AppYield::Read(NetReadParams {
-            handle: Handle(0),
-            timeout: None
-        })
-    ));
+    assert!(matches!(read(Handle(0)), AppYield::Read(Handle(0))));
     driver.resume(Some(AppOutput::Write(Ok(()))));
 }
 
@@ -751,18 +743,15 @@ fn a_peek_or_read_takes_a_view_or_a_read() {
 
 vocab! {
     Push, PushYield, PushOutput {
-        Read(NetRead),
-        Wait(io_free::net::wait::NetWait),
+        Read(StreamRead),
+        Wait(StreamWait),
     }
 }
 
 /// A wait on handle 0, seeing the bytes of the wake.
-fn wait_on_zero() -> impl Future<Output = Result<Vec<u8>, NetError>> {
-    use io_free::net::wait::{NetWaitFor, NetWoken};
-
-    Io::<Push>::new().wait(NetWaitFor::one(Handle(0), None), |wake| match wake.woken {
-        NetWoken::Bytes { view, .. } | NetWoken::Datagram { view, .. } => view.data().to_vec(),
-        _ => Vec::new(),
+fn wait_on_zero() -> impl Future<Output = Result<Vec<u8>, StreamError>> {
+    Io::<Push>::new().wait(Watch::one(Handle(0)), |wake| match wake.woken {
+        Woken::Bytes { view, .. } | Woken::Datagram { view, .. } => view.data().to_vec(),
     })
 }
 
@@ -833,23 +822,23 @@ fn unread_bytes_never_read() {
 /// request's own `wake`.
 #[test]
 fn a_wait_asked_through_ask_takes_unread_bytes() {
-    use io_free::net::wait::{NetWait, NetWaitFor, NetWoken};
-
     let mut buffer = ReadBuffer::new(4, 4);
     stream(&mut buffer, b"ab");
-    let wait = NetWaitFor::one(Handle(0), None);
-    let coroutine = pin!(Io::<Push>::new().r#yield::<NetWait, _, _>(wait, |reply| {
-        let wake = reply.unwrap();
+    let wait = Watch::one(Handle(0));
+    let coroutine = pin!(
+        Io::<Push>::new().r#yield::<StreamWait, _, _>(wait, |reply| {
+            let wake = reply.unwrap();
 
-        match wake.woken {
-            NetWoken::Bytes { handle, mut view } => {
-                let bytes = view.data().to_vec();
-                view.consume(1);
-                (wake.now, handle, bytes)
+            match wake.woken {
+                Woken::Bytes { handle, mut view } => {
+                    let bytes = view.data().to_vec();
+                    view.consume(1);
+                    (wake.now, handle, bytes)
+                }
+                _ => panic!("not bytes"),
             }
-            _ => panic!("not bytes"),
-        }
-    }));
+        })
+    );
     let mut pump = Pump::<Push, _, _>::new(coroutine, &mut buffer);
     let PumpState::Complete(output) = pump.resume() else {
         panic!("the wait reached the host");
@@ -894,15 +883,13 @@ fn a_request_with_unread_handles_and_no_wake() {
 /// layer forwarding waits.
 #[test]
 fn waits_answered_from_unread_bytes_and_by_the_host() {
-    use io_free::net::wait::{NetWait, NetWaitFor, NetWoken};
-
     async fn take_two() -> Vec<Vec<u8>> {
         let mut seen = Vec::new();
 
         for _ in 0..4 {
-            let wait = NetWaitFor::one(Handle(0), None);
+            let wait = Watch::one(Handle(0));
             let bytes = Io::<Push>::new().wait(wait, |wake| match wake.woken {
-                NetWoken::Bytes { mut view, .. } => {
+                Woken::Bytes { mut view, .. } => {
                     let bytes = view.data()[..2].to_vec();
                     view.consume(2);
                     bytes
@@ -957,11 +944,11 @@ fn waits_answered_from_unread_bytes_and_by_the_host() {
                         request: ask,
                         mut answer,
                     } => {
-                        assert!(<Push as Yields<NetWait>>::take(ask).is_ok());
+                        assert!(<Push as Yields<StreamWait>>::take(ask).is_ok());
                         hosted += 1;
                         let bytes: &[u8] = [b"abcd", b"efgh"][hosted - 1];
                         answer.spare(Handle(0)).unwrap()[..4].copy_from_slice(bytes);
-                        answer.streamed(Handle(0), 4, std::time::Duration::ZERO);
+                        answer.streamed(Handle(0), 4, Duration::ZERO);
                     }
                     PumpState::Complete(output) => break output,
                 }

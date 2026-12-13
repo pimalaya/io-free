@@ -3,55 +3,49 @@
 //! A catalogue declared with `app_async!` over hand-written asynchronous
 //! modules, run by a minimal executor: a connect fronted by a decision
 //! coroutine boxed once per run, a run future that is `Send`, and a run
-//! dropped mid-read whose stream `App::close` brings back in step.
+//! dropped mid-read whose stream a run of its close brings back in step.
 
 use std::{
     collections::VecDeque,
-    error::Error,
     future::Future,
     pin::pin,
     task::{Context, Poll, Waker},
 };
 
-use io_free::{
-    io::Io,
-    net::{
-        connect::{NetConnect, NetEndpoint, NetProfile},
-        *,
-    },
-    run::RunAsync,
-    vocab::Yields,
-};
+use io_free::{buffer::Handle, io::Io, pump::Refused, run::RunAsync, vocab::Yields};
 
-/// A net module answering after a pending poll, with a front opening each
-/// connection to the endpoint `TARGET` names, or the one asked.
-mod net_async {
+use common::{StreamConnect, StreamError, StreamRead, TestAsk};
+
+mod common;
+
+/// A stream module answering after a pending poll, with a front opening
+/// each connection to the endpoint `TARGET` names, or the one asked.
+mod stream_async {
     use std::{collections::VecDeque, future::Future, task::Poll};
 
     use io_free::{
         app::{self, ServeAsync},
-        buffer::HostBuffers,
-        env::EnvGet,
+        buffer::{Handle, HostBuffers},
         io::Io,
-        net::{
-            connect::{NetConnect, NetEndpoint, NetOpen},
-            *,
-        },
         pump::Answer,
-        slot,
         vocab::Yields,
+    };
+
+    use crate::common::{
+        EnvGet, Stream, StreamClose, StreamConnect, StreamIo, StreamOpen, StreamOpenIo, StreamSlot,
+        StreamYield, TestAnswer, TestAsk,
     };
 
     /// What the host saw, and what its peer sends, one entry per read.
     #[derive(Default)]
-    pub struct NetAsync {
+    pub struct StreamAsync {
         pub reads: VecDeque<&'static [u8]>,
         pub seen: Vec<String>,
         next: u32,
     }
 
-    impl app::Module<'_> for NetAsync {
-        type Vocab = Net;
+    impl app::Module<'_> for StreamAsync {
+        type Vocab = Stream;
         type View = ();
 
         fn new((): ()) -> Self {
@@ -59,11 +53,11 @@ mod net_async {
         }
     }
 
-    impl<V> ServeAsync<Net, V> for NetAsync
+    impl<V> ServeAsync<Stream, V> for StreamAsync
     where
-        V: NetIo + NetOpenIo + Yields<EnvGet>,
+        V: StreamIo + StreamOpenIo + Yields<EnvGet>,
     {
-        async fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
+        async fn serve<B: HostBuffers>(&mut self, ask: StreamYield, mut answer: Answer<'_, V, B>) {
             let mut polled = false;
 
             let reads = &self.reads;
@@ -76,25 +70,21 @@ mod net_async {
             });
 
             match ask {
-                NetYield::Open(to) => {
+                StreamYield::Open(endpoint) => {
                     self.next += 1;
-
-                    if let NetEndpoint::Unix(path) = to.endpoint {
-                        self.seen.push(format!("open {path}"));
-                    }
-
-                    answer.reply(<V as Yields<NetOpen>>::reply(Ok(Handle(self.next))));
+                    self.seen.push(format!("open {endpoint}"));
+                    answer.reply(<V as Yields<StreamOpen>>::reply(Ok(Handle(self.next))));
                 }
-                NetYield::Read(params) => {
+                StreamYield::Read(handle) => {
                     ready.await;
                     let bytes = self.reads.pop_front().unwrap();
-                    self.seen.push(format!("read {}", params.handle.0));
-                    answer.spare(params.handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
-                    answer.filled(params.handle, bytes.len());
+                    self.seen.push(format!("read {}", handle.0));
+                    answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                    answer.filled(handle, bytes.len());
                 }
-                NetYield::Close(handle) => {
+                StreamYield::Close(handle) => {
                     self.seen.push(format!("close {}", handle.0));
-                    answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
+                    answer.reply(<V as Yields<StreamClose>>::reply(Ok(())));
                 }
                 _ => panic!("unexpected stream request"),
             }
@@ -103,16 +93,12 @@ mod net_async {
         fn front(
             &self,
             io: Io<V>,
-            ask: NetYield,
-        ) -> Result<impl Future<Output = V::Output<'static>> + use<V>, NetYield> {
+            ask: StreamYield,
+        ) -> Result<impl Future<Output = V::Output<'static>> + use<V>, StreamYield> {
             match ask {
-                NetYield::Connect(to) => Ok(async move {
-                    let endpoint = match io.env_get(String::from("TARGET")).await {
-                        Ok(Some(path)) => NetEndpoint::Unix(path),
-                        _ => to.endpoint,
-                    };
-
-                    <V as Yields<NetConnect>>::reply(io.open(endpoint, to.profile).await)
+                StreamYield::Connect(endpoint) => Ok(async move {
+                    let endpoint = io.env_get("TARGET").await.unwrap_or(endpoint);
+                    <V as Yields<StreamConnect>>::reply(io.open(&endpoint).await)
                 }),
                 ask => Err(ask),
             }
@@ -120,10 +106,10 @@ mod net_async {
     }
 
     /// The module `app_async!` reads.
-    pub type Module<'a> = NetAsync;
+    pub type Module<'a> = StreamAsync;
 
     /// Its slot.
-    pub type Slot = slot::Net;
+    pub type Slot = StreamSlot;
 }
 
 /// An environment answering after a pending poll.
@@ -133,11 +119,11 @@ mod env_async {
     use io_free::{
         app::{self, ServeAsync},
         buffer::HostBuffers,
-        env::EnvGet,
         pump::Answer,
-        slot,
         vocab::Yields,
     };
+
+    use crate::common::{EnvGet, EnvSlot};
 
     /// Names `TARGET` only.
     pub struct EnvAsync;
@@ -165,7 +151,7 @@ mod env_async {
 
             ready.await;
             let value = (name == "TARGET").then(|| String::from("/run/target"));
-            answer.reply(V::reply(Ok(value)));
+            answer.reply(V::reply(value));
         }
     }
 
@@ -173,12 +159,12 @@ mod env_async {
     pub type Module<'a> = EnvAsync;
 
     /// Its slot.
-    pub type Slot = slot::Env;
+    pub type Slot = EnvSlot;
 }
 
 mod tokio_like {
     io_free::app_async! {
-        net: crate::net_async;
+        stream: crate::stream_async;
         env: crate::env_async;
     }
 }
@@ -202,12 +188,11 @@ fn send<F: Future + Send>(future: F) -> F {
     future
 }
 
-async fn connect<V: Yields<NetConnect>>(io: Io<V>) -> Result<Handle, NetError> {
-    let endpoint = NetEndpoint::Unix(String::from("/run/asked"));
-    io.connect(endpoint, NetProfile(0)).await
+async fn connect<V: Yields<StreamConnect>>(io: Io<V>) -> Result<Handle, StreamError> {
+    io.connect("/run/asked").await
 }
 
-async fn line<V: Yields<NetRead>>(io: Io<V>, handle: Handle) -> Result<Vec<u8>, NetError> {
+async fn line<V: Yields<StreamRead>>(io: Io<V>, handle: Handle) -> Result<Vec<u8>, StreamError> {
     io.read_until(handle, |mut view| {
         let end = view.data().iter().position(|byte| *byte == b'\n')?;
         let line = view.data()[..end].to_vec();
@@ -222,26 +207,26 @@ async fn line<V: Yields<NetRead>>(io: Io<V>, handle: Handle) -> Result<Vec<u8>, 
 #[test]
 fn an_async_catalogue_runs_a_fronted_connect() {
     let mut app = App::new(&());
-    app.modules.net.reads = VecDeque::from([b"HELLO\n".as_slice()]);
+    app.modules.stream.reads = VecDeque::from([b"HELLO\n".as_slice()]);
 
     let session = |io: Io<tokio_like::AppVocab>| async move {
         let handle = connect(io).await?;
         let greeting = line(io, handle).await?;
         io.close(handle).await?;
-        Ok::<_, NetError>(greeting)
+        Ok::<_, StreamError>(greeting)
     };
 
     let greeting = block_on(send(app.run(session))).unwrap();
 
     assert_eq!(greeting, b"HELLO");
     assert_eq!(
-        app.modules.net.seen,
+        app.modules.stream.seen,
         ["open /run/target", "read 1", "close 1"]
     );
 }
 
 /// A run dropped while its read waits marks the stream: the next is
-/// refused unseen by the host, until `App::close` forgets it.
+/// refused unseen by the host, until a run of its close forgets it.
 #[test]
 fn a_dropped_run_marks_its_stream_until_closed() {
     let mut app = App::new(&());
@@ -254,17 +239,16 @@ fn a_dropped_run_marks_its_stream_until_closed() {
     }
 
     let err = block_on(app.run(|io| line(io, handle))).unwrap_err();
-    let source = err.source().unwrap();
-    assert_eq!(source.downcast_ref::<NetOutOfStep>(), Some(&NetOutOfStep));
+    assert!(matches!(err, StreamError::Refused(Refused::OutOfStep)));
 
-    block_on(app.close(handle)).unwrap();
+    block_on(app.run(|io| io.close(handle))).unwrap();
 
-    app.modules.net.reads = VecDeque::from([b"BACK\n".as_slice()]);
+    app.modules.stream.reads = VecDeque::from([b"BACK\n".as_slice()]);
     let back = block_on(app.run(|io| line(io, handle))).unwrap();
 
     assert_eq!(back, b"BACK");
     assert_eq!(
-        app.modules.net.seen,
+        app.modules.stream.seen,
         ["open /run/target", "close 1", "read 1"],
     );
 }

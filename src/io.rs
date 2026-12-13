@@ -1,21 +1,17 @@
 //! # Io token
 //!
-//! The zero-sized token coroutines ask their requests through. Each group's
-//! methods live beside its requests ([`net`](crate::net), [`fs`](crate::fs),
-//! [`time`](crate::time) and the others); this module holds the generic part.
+//! The zero-sized token coroutines ask their requests through. Each domain
+//! crate adds its methods as a trait on [`Io`] (io-net's `NetAsk`, say);
+//! this module holds the generic part: any request, and a peek at a stream's
+//! unread bytes.
 
 use core::marker::PhantomData;
 
 use crate::{
-    driver::Yielding,
+    buffer::{Handle, ReadView},
+    driver::{Peek, Yielding},
     vocab::{Request, Vocab, Yields},
 };
-
-/// The most bytes one write request carries.
-///
-/// A large write is copied into requests of at most this size, so it never
-/// holds more than one chunk of copy at a time.
-pub const WRITE_CHUNK: usize = 64 * 1024;
 
 /// The closure of a request whose reply is handed over as is.
 pub type AsIs<T> = fn(T) -> T;
@@ -39,6 +35,16 @@ impl<V: Vocab> Io<V> {
         F: for<'r> FnOnce(Q::Output<'r>) -> T,
     {
         Yielding::new(ask, then)
+    }
+
+    /// Lends the unread bytes of a stream without reading any, as a read.
+    ///
+    /// No host sees it: the pump answers from its own buffer.
+    pub fn peek<F, T>(self, handle: Handle, then: F) -> Peek<V, F>
+    where
+        F: for<'r> FnOnce(ReadView<'r>) -> T,
+    {
+        Peek::new(handle, then)
     }
 }
 

@@ -3,7 +3,10 @@
 //! What a coroutine asks, and the sums of requests an application's host
 //! answers.
 
-use crate::net::{Handle, NetError, ReadView};
+use crate::{
+    buffer::{Handle, ReadView},
+    pump::Refused,
+};
 
 /// A request kind: what is asked, what comes back.
 ///
@@ -49,15 +52,45 @@ pub trait Request: 'static {
         None
     }
 
-    /// The reply failing the request with `err`, unseen by the host, for a
+    /// The reply refusing the request for `why`, unseen by the host, for a
     /// request with [`Self::handles`]; `None`, the default, for any other.
     ///
-    /// A pump answers it so when one of its streams is out of step: a reply
-    /// of the run dropped before may still be on the stream.
-    fn refuse<'a>(err: NetError) -> Option<Self::Output<'a>> {
-        let _ = err;
+    /// A pump answers it so when one of its streams is out of step, a reply
+    /// of the run dropped before may still be on the stream, or when its run
+    /// tracks too many streams.
+    fn refuse<'a>(why: Refused) -> Option<Self::Output<'a>> {
+        let _ = why;
         None
     }
+}
+
+/// A request whose reply may be a failure built from its error alone.
+///
+/// [`Answer::fail`](crate::pump::Answer::fail) answers it so, whatever the
+/// request's domain.
+pub trait Fallible: Request {
+    /// The error the request fails with.
+    type Error;
+
+    /// The reply failing the request with `err`.
+    fn fail<'a>(err: Self::Error) -> Self::Output<'a>;
+}
+
+/// A read answered by lending a stream's unread bytes.
+///
+/// The pump lends the bytes the host recorded
+/// ([`Answer::lend`](crate::pump::Answer::lend)), and a peek-or-read
+/// ([`PeekOrRead`](crate::driver::PeekOrRead)) falls back on it when the
+/// stream holds none.
+pub trait Lend: Fallible {
+    /// The read of `handle`'s next bytes, with no timeout of its own.
+    fn ask(handle: Handle) -> Self::Params;
+
+    /// The reply lending `view`.
+    fn reply<'a>(view: ReadView<'a>) -> Self::Output<'a>;
+
+    /// The view a reply lends, or the error it failed with.
+    fn view<'a>(reply: Self::Output<'a>) -> Result<ReadView<'a>, Self::Error>;
 }
 
 /// An application's whole vocabulary: its sums of requests and of replies.
@@ -83,9 +116,9 @@ pub trait Vocab: Sized + 'static {
     /// holds). `vocab!` generates it.
     fn closes(ask: &Self::Yield) -> Option<Handle>;
 
-    /// The reply failing `r#yield` with `err`, unseen by the host
+    /// The reply refusing `r#yield` for `why`, unseen by the host
     /// ([`Request::refuse`] of the request it holds). `vocab!` generates it.
-    fn refuse(ask: &Self::Yield, err: NetError) -> Option<Self::Output<'static>>;
+    fn refuse(ask: &Self::Yield, why: Refused) -> Option<Self::Output<'static>>;
 }
 
 /// The host answers `Q` itself: it travels in the vocabulary's sums.
@@ -122,8 +155,8 @@ impl<Q: Request> Vocab for Q {
         Q::closes(ask)
     }
 
-    fn refuse(_: &Q::Params, err: NetError) -> Option<Q::Output<'static>> {
-        Q::refuse(err)
+    fn refuse(_: &Q::Params, why: Refused) -> Option<Q::Output<'static>> {
+        Q::refuse(why)
     }
 }
 
@@ -149,18 +182,21 @@ impl<Q: Request> Yields<Q> for Q {
 /// Generates an application's vocabulary and its yield and output sums.
 ///
 /// An entry, `#[cfg]` allowed, is a request or `Name(group path)`, a group in
-/// one variant ([`net_group!`], [`fs_group!`]). Without groups, the sum gets
-/// a `forward` method and the vocabulary [`Relay`].
+/// one variant (io-net's `net_group!`, say). Without groups, the sum gets a
+/// `forward` method and the vocabulary [`Relay`].
 ///
-/// [`net_group!`]: crate::net_group
-/// [`fs_group!`]: crate::fs_group
+/// A group is a macro of any crate answering three calls: `(@yield)`, its
+/// request sum; `(@output 'a)`, its reply sum; `(@embed $io, ...)`, where
+/// `$io` is this crate's path, so that it calls `$io::vocab!(@embed ...)`
+/// with its vocabulary, its requests and the tokens it was given.
+///
 /// [`Relay`]: crate::forward::Relay
 ///
 /// ```rust,ignore
 /// vocab! {
 ///     App, AppYield, AppOutput {
 ///         #[cfg(feature = "smtp")]
-///         Net(group io_free::net_group),
+///         Net(group io_net::net_group),
 ///         Exec(ProcessExec),
 ///     }
 /// }
@@ -206,23 +242,23 @@ macro_rules! vocab {
             type Yield = $y;
             type Output<'a> = $r<'a>;
 
-            fn unread_handles(ask: &$y) -> &[$crate::net::Handle] {
+            fn unread_handles(ask: &$y) -> &[$crate::buffer::Handle] {
                 ask.unread_handles()
             }
 
-            fn handles(ask: &$y) -> &[$crate::net::Handle] {
+            fn handles(ask: &$y) -> &[$crate::buffer::Handle] {
                 ask.handles()
             }
 
-            fn closes(ask: &$y) -> ::core::option::Option<$crate::net::Handle> {
+            fn closes(ask: &$y) -> ::core::option::Option<$crate::buffer::Handle> {
                 ask.closes()
             }
 
             fn refuse(
                 ask: &$y,
-                err: $crate::net::NetError,
+                why: $crate::pump::Refused,
             ) -> ::core::option::Option<$r<'static>> {
-                ask.refuse(err)
+                ask.refuse(why)
             }
         }
 
@@ -230,7 +266,7 @@ macro_rules! vocab {
             /// The handles whose unread bytes answer this request at once,
             /// its `Request::unread_handles`.
             #[allow(unused_variables)]
-            pub fn unread_handles(&self) -> &[$crate::net::Handle] {
+            pub fn unread_handles(&self) -> &[$crate::buffer::Handle] {
                 match *self {
                     $(
                         $(#[$ym])*
@@ -247,7 +283,7 @@ macro_rules! vocab {
 
             /// The streams this request touches, its `Request::handles`.
             #[allow(unused_variables)]
-            pub fn handles(&self) -> &[$crate::net::Handle] {
+            pub fn handles(&self) -> &[$crate::buffer::Handle] {
                 match *self {
                     $(
                         $(#[$ym])*
@@ -262,7 +298,7 @@ macro_rules! vocab {
 
             /// The stream this request closes, its `Request::closes`.
             #[allow(unused_variables)]
-            pub fn closes(&self) -> ::core::option::Option<$crate::net::Handle> {
+            pub fn closes(&self) -> ::core::option::Option<$crate::buffer::Handle> {
                 match *self {
                     $(
                         $(#[$ym])*
@@ -275,23 +311,23 @@ macro_rules! vocab {
                 }
             }
 
-            /// The reply failing this request with `err`, its
+            /// The reply refusing this request for `why`, its
             /// `Request::refuse`, `None` for a request touching no stream.
             #[allow(unused_variables)]
             pub fn refuse(
                 &self,
-                err: $crate::net::NetError,
+                why: $crate::pump::Refused,
             ) -> ::core::option::Option<$r<'static>> {
                 match *self {
                     $(
                         $(#[$ym])*
                         $y::$yv(_) => {
-                            <$yq as $crate::vocab::Request>::refuse(err).map($r::$yv)
+                            <$yq as $crate::vocab::Request>::refuse(why).map($r::$yv)
                         }
                     )*
                     $(
                         $(#[$gm])*
-                        $y::$gv(ref ask) => ask.refuse(err).map($r::$gv),
+                        $y::$gv(ref ask) => ask.refuse(why).map($r::$gv),
                     )*
                 }
             }
@@ -338,7 +374,7 @@ macro_rules! vocab {
         )*
 
         $(
-            $($g)::+!(@embed [$(#[$gm])*] $name, $y, $r, $gv);
+            $($g)::+!(@embed $crate, [$(#[$gm])*] $name, $y, $r, $gv);
         )*
 
         $crate::vocab!(@forward $name, $y,

@@ -14,8 +14,8 @@ use core::{
 };
 
 use crate::{
-    net::{Handle, NetError, NetRead, NetReadParams, ReadView},
-    vocab::{Request, Vocab, Yields},
+    buffer::{Handle, ReadView},
+    vocab::{Lend, Request, Vocab, Yields},
 };
 
 /// The vtable of the one waker `Driver::resume` builds per poll.
@@ -146,8 +146,9 @@ pub struct Yielding<V: Vocab, Q: Request, F> {
 }
 
 impl<V: Vocab, Q: Request, F> Yielding<V, Q, F> {
-    /// Prepares the request, for `Io` and `vocab!`'s `forward` methods only.
-    #[doc(hidden)]
+    /// Prepares the request `ask`, its reply handed to `then`: what a
+    /// request crate's methods on [`Io`](crate::io::Io) return (io-net's
+    /// `NetAsk`), as [`Io::r#yield`](crate::io::Io::r#yield) does.
     pub fn new(ask: Q::Params, then: F) -> Self {
         Self {
             ask: Some(ask),
@@ -256,20 +257,20 @@ where
     }
 }
 
-/// The leaf future of a peek at a stream's unread bytes, or of a read when
-/// there are none.
+/// The leaf future of a peek at a stream's unread bytes, or of the read `Q`
+/// when there are none.
 ///
 /// Its first poll asks to peek or read, its second hands `then` the view the
 /// pump lent or the reply of the read the host answered, whichever came.
-pub struct PeekOrRead<V: Vocab, F> {
+pub struct PeekOrRead<V: Vocab, Q, F> {
     handle: Option<Handle>,
     then: Option<F>,
-    vocab: PhantomData<fn() -> V>,
+    vocab: PhantomData<fn() -> (V, Q)>,
 }
 
-impl<V: Vocab, F> PeekOrRead<V, F> {
-    /// Prepares the peek and its read, with no timeout, for `Io` only.
-    #[doc(hidden)]
+impl<V: Vocab, Q, F> PeekOrRead<V, Q, F> {
+    /// Prepares the peek of `handle` and its read, for a request crate's
+    /// own read method: the read is [`Lend::ask`], with no timeout.
     pub fn new(handle: Handle, then: F) -> Self {
         Self {
             handle: Some(handle),
@@ -280,28 +281,29 @@ impl<V: Vocab, F> PeekOrRead<V, F> {
 }
 
 /// Nothing is pinned: the closure moves out, never polled in place.
-impl<V: Vocab, F> Unpin for PeekOrRead<V, F> {}
+impl<V: Vocab, Q, F> Unpin for PeekOrRead<V, Q, F> {}
 
-impl<V, F, T> Future for PeekOrRead<V, F>
+impl<V, Q, F, T> Future for PeekOrRead<V, Q, F>
 where
-    V: Yields<NetRead>,
+    V: Yields<Q>,
+    Q: Lend,
     F: for<'r> FnOnce(ReadView<'r>) -> T,
 {
-    type Output = Result<T, NetError>;
+    type Output = Result<T, Q::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = Pin::get_mut(self);
         let state = slot_of::<V>(cx);
 
         if let Some(handle) = this.handle.take() {
-            put(state, SlotState::PeekedOr(handle, read_of::<V>));
+            put(state, SlotState::PeekedOr(handle, read_of::<V, Q>));
             return Poll::Pending;
         }
 
         let view = match mem::replace(state, SlotState::Empty) {
             SlotState::Lent(view) => Ok(view),
             SlotState::Answered(reply) => {
-                <V as Yields<NetRead>>::unwrap(reply).expect("reply of another kind")
+                Q::view(<V as Yields<Q>>::unwrap(reply).expect("reply of another kind"))
             }
             SlotState::Unread(..) => panic!("reply of another kind"),
             _ => panic!("resumed without a reply"),
@@ -313,11 +315,8 @@ where
 }
 
 /// The read a [`PeekOrRead`] falls back on, built only when it does.
-fn read_of<V: Yields<NetRead>>(handle: Handle) -> V::Yield {
-    V::wrap(NetReadParams {
-        handle,
-        timeout: None,
-    })
+fn read_of<V: Yields<Q>, Q: Lend>(handle: Handle) -> V::Yield {
+    V::wrap(Q::ask(handle))
 }
 
 /// Any future over a vocabulary, seen as a classic coroutine.

@@ -2,27 +2,32 @@
 //!
 //! What the core allocates, counted per thread by a global allocator.
 //!
-//! No request but a write allocates, each chunk once at its final size, one
-//! live at a time. A layer forwards without allocating, a buffer never grows
-//! past its limit, and a wait answered from unread bytes or a pump over no
-//! read buffer allocates nothing.
+//! No request but a write allocates, its bytes once at their final size. A
+//! layer forwards without allocating, a buffer never grows past its limit,
+//! and a message viewed then dropped, a wait answered from unread bytes or
+//! a pump over no read buffer allocates nothing.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     future::Future,
+    net::SocketAddr,
     pin::{Pin, pin},
     time::Duration,
 };
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBufferNone, ReadBuffers},
-    io::{Io, WRITE_CHUNK},
-    net::*,
+    buffer::{Handle, HostBuffers, ReadBuffer, ReadBufferFull, ReadBufferNone, ReadBuffers},
+    io::Io,
     pump::{Pump, PumpState},
-    time::*,
     vocab,
 };
+
+use common::{
+    ClockNow, ClockSleep, StreamRead, StreamWait, StreamWrite, TestAnswer, TestAsk, Watch, Woken,
+};
+
+mod common;
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -98,7 +103,7 @@ fn count<T>(f: impl FnOnce() -> T) -> (T, Heap) {
 
 vocab! {
     App, AppYield, AppOutput {
-        Write(NetWrite),
+        Write(StreamWrite),
     }
 }
 
@@ -106,7 +111,6 @@ vocab! {
 struct Written {
     len: usize,
     capacity: usize,
-    ptr: usize,
 }
 
 /// Answers every write, recording it, then drops its bytes.
@@ -126,7 +130,6 @@ fn host<F: Future>(coroutine: F, written: &mut Vec<Written>) -> F::Output {
                 written.push(Written {
                     len: params.bytes.len(),
                     capacity: params.bytes.capacity(),
-                    ptr: params.bytes.as_ptr() as usize,
                 });
 
                 drop(params);
@@ -137,84 +140,45 @@ fn host<F: Future>(coroutine: F, written: &mut Vec<Written>) -> F::Output {
     }
 }
 
-/// However the bytes are split into pieces, each chunk is allocated once at
-/// its final size, and only one chunk is live at a time.
+/// However its bytes are split into pieces, a write allocates them once, at
+/// their final size: the driver and the pump carrying the request to the
+/// host add nothing.
 #[test]
-fn a_write_allocates_each_chunk_once() {
+fn a_write_allocates_its_bytes_once() {
     let io = Io::<App>::new();
-    let message = vec![b'x'; 16 * WRITE_CHUNK + 5];
-    let mut chunks = vec![WRITE_CHUNK; 16];
-    chunks.push(5);
-
+    let message = vec![b'x'; 4096 + 5];
     let mut outcomes = Vec::new();
     let mut expected = Vec::new();
 
     for pieces in [1, 2, 3, 7, 1000] {
         let step = message.len().div_ceil(pieces);
         let slices: Vec<&[u8]> = message.chunks(step).collect();
-        let mut written = Vec::with_capacity(32);
+        let mut written = Vec::with_capacity(4);
 
         let (out, heap) = count(|| host(io.write(H, &slices), &mut written));
         out.unwrap();
 
-        let lens: Vec<usize> = written.iter().map(|w| w.len).collect();
-        assert_eq!(lens, chunks, "{pieces} pieces");
-
-        let oversized = written.iter().filter(|w| w.capacity != w.len).count();
-        outcomes.push((pieces, heap, oversized));
+        let sizes: Vec<(usize, usize)> = written.iter().map(|w| (w.len, w.capacity)).collect();
+        outcomes.push((pieces, heap, sizes));
 
         let heap = Heap {
-            allocs: 17,
+            allocs: 1,
             reallocs: 0,
-            peak: WRITE_CHUNK,
+            peak: message.len(),
         };
 
-        expected.push((pieces, heap, 0));
+        expected.push((pieces, heap, vec![(message.len(), message.len())]));
     }
 
     assert_eq!(outcomes, expected);
 }
 
-/// A buffer of at most one chunk reaches the host as it is, a larger one
-/// in chunks.
-#[test]
-fn an_owned_write_hands_its_buffer_over() {
-    let io = Io::<App>::new();
-
-    for len in [0, 6, WRITE_CHUNK] {
-        let bytes = vec![b'x'; len];
-        let ptr = bytes.as_ptr() as usize;
-        let mut written = Vec::with_capacity(4);
-
-        let (out, heap) = count(|| host(io.write_owned(H, bytes), &mut written));
-        out.unwrap();
-
-        assert_eq!(heap.allocs + heap.reallocs, 0, "{len} bytes");
-
-        match written.as_slice() {
-            [] => assert_eq!(len, 0),
-            [w] => assert_eq!((w.len, w.ptr), (len, ptr), "{len} bytes"),
-            _ => panic!("{len} bytes written in {} requests", written.len()),
-        }
-    }
-
-    let bytes = vec![b'x'; 2 * WRITE_CHUNK + 1];
-    let mut written = Vec::with_capacity(4);
-
-    let (out, heap) = count(|| host(io.write_owned(H, bytes), &mut written));
-    out.unwrap();
-
-    let lens: Vec<usize> = written.iter().map(|w| w.len).collect();
-    assert_eq!(lens, [WRITE_CHUNK, WRITE_CHUNK, 1]);
-    assert_eq!((heap.allocs, heap.reallocs), (3, 0));
-}
-
 vocab! {
     Every, EveryYield, EveryOutput {
-        Read(NetRead),
-        Write(NetWrite),
-        Now(TimeNow),
-        Sleep(TimeSleep),
+        Read(StreamRead),
+        Write(StreamWrite),
+        Now(ClockNow),
+        Sleep(ClockSleep),
     }
 }
 
@@ -234,9 +198,9 @@ fn answer_every<F: Future, B: HostBuffers>(
                 request: ask,
                 mut answer,
             } => match ask {
-                EveryYield::Read(params) => {
-                    answer.spare(params.handle).unwrap()[0] = b'x';
-                    answer.filled(params.handle, 1);
+                EveryYield::Read(handle) => {
+                    answer.spare(handle).unwrap()[0] = b'x';
+                    answer.filled(handle, 1);
                 }
                 EveryYield::Write(_) => {
                     *writes += 1;
@@ -276,10 +240,6 @@ async fn rounds(io: Io<Every>, n: usize, writes: usize) {
         io.sleep(Duration::ZERO).await.unwrap();
         io.peek(H, |_| ()).await;
         io.read(H, |mut view| view.consume(1)).await.unwrap();
-        let timeout = Duration::from_secs(1);
-        io.read_timeout(H, timeout, |mut view| view.consume(1))
-            .await
-            .unwrap();
         io.read_until(H, |mut view| {
             view.consume(1);
             Some(())
@@ -295,7 +255,7 @@ async fn rounds(io: Io<Every>, n: usize, writes: usize) {
 
 /// The driver, the pump and the host's buffers allocate nothing per
 /// request, once the buffers exist: reads, peeks and clock requests cost
-/// no allocation, a write one, its chunk.
+/// no allocation, a write one, its bytes.
 #[test]
 fn no_request_but_a_write_allocates() {
     let io = Io::<Every>::new();
@@ -334,7 +294,7 @@ fn no_read_buffer_allocates_nothing() {
 }
 
 /// A layer copies what it reads below into its own buffer and hands a
-/// write's chunk down as it is: forwarding allocates nothing of its own.
+/// write's bytes down as they are: forwarding allocates nothing of its own.
 #[test]
 fn a_layer_forwards_without_allocating() {
     let io = Io::<Every>::new();
@@ -395,101 +355,87 @@ fn a_read_buffer_holds_no_more_than_its_limit() {
 
 vocab! {
     Push, PushYield, PushOutput {
-        SendTo(io_free::net::datagram::NetSendTo),
-        Wait(io_free::net::wait::NetWait),
+        Wait(StreamWait),
     }
 }
 
-/// Echoes `n` datagrams, its send buffer handed back each time.
-async fn echo_datagrams(io: Io<Push>, n: usize) {
-    use io_free::net::wait::{NetWaitFor, NetWoken};
-
-    let peer = std::net::SocketAddr::from(([192, 0, 2, 1], 3478));
-    let mut buf = Vec::with_capacity(64);
+/// Waits for `n` messages, seeing the length of each.
+async fn take_messages(io: Io<Push>, n: usize) -> usize {
+    let mut total = 0;
 
     for _ in 0..n {
-        let wake = io.wait(NetWaitFor::one(H, None), |wake| match wake.woken {
-            NetWoken::Datagram { view, .. } => view.data().len(),
-            _ => 0,
+        let wake = io.wait(Watch::one(H), |wake| match wake.woken {
+            Woken::Datagram { view, .. } => view.data().len(),
+            Woken::Bytes { .. } => 0,
         });
-        let len = wake.await.unwrap();
-        buf.resize(len, b'y');
-        buf = io.send_to(H, peer, buf).await.unwrap();
+
+        total += wake.await.unwrap();
     }
+
+    total
 }
 
-/// Answers every wait with a datagram of 20 bytes and every send with its
-/// buffer emptied; gives the sends.
-fn answer_datagrams(
-    coroutine: Pin<&mut dyn Future<Output = ()>>,
+/// Answers every wait with a message of 20 bytes from one peer.
+fn answer_messages(
+    coroutine: Pin<&mut dyn Future<Output = usize>>,
     buffer: &mut ReadBuffer,
 ) -> usize {
-    let peer = std::net::SocketAddr::from(([192, 0, 2, 1], 3478));
+    let peer = SocketAddr::from(([192, 0, 2, 1], 3478));
     let mut pump = Pump::<Push, _, _>::new(coroutine, buffer);
-    let mut sent = 0;
 
-    while let PumpState::Yielded {
-        request: ask,
-        mut answer,
-    } = pump.resume()
-    {
-        match ask {
-            PushYield::Wait(_) => {
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: PushYield::Wait(_),
+                mut answer,
+            } => {
                 answer.spare(H).unwrap()[..20].fill(b'x');
                 answer.received(H, peer, 20, Duration::ZERO);
             }
-            PushYield::SendTo(params) => {
-                sent += 1;
-                let mut data = params.datagram;
-                data.clear();
-                answer.reply(PushOutput::SendTo(Ok(data)));
-            }
+            PumpState::Complete(total) => break total,
         }
     }
-
-    sent
 }
 
-/// A push coroutine answering a thousand datagrams allocates nothing per
-/// datagram once its buffers exist, directly or through a layer: its send
-/// buffer is handed back each time, and a layer copies each datagram into
+/// A thousand messages, each viewed then dropped whole, allocate nothing
+/// once the buffers exist, directly or through a layer copying each into
 /// its own buffer.
 #[test]
-fn a_datagram_allocates_nothing() {
+fn a_message_allocates_nothing() {
     let io = Io::<Push>::new();
     let mut below = ReadBuffer::new(64, 64);
     let mut above = ReadBuffer::new(64, 64);
 
-    let (sent, heap) = count(|| answer_datagrams(pin!(echo_datagrams(io, 1000)), &mut below));
-    assert_eq!(sent, 1000);
-    assert_eq!((heap.allocs, heap.reallocs), (1, 0), "the send buffer only");
+    let (total, heap) = count(|| answer_messages(pin!(take_messages(io, 1000)), &mut below));
+    assert_eq!(total, 20 * 1000);
+    assert_eq!((heap.allocs, heap.reallocs), (0, 0), "{heap:?}");
 
-    let (sent, heap) = count(|| {
-        let inner = pin!(echo_datagrams(io, 1000));
+    let (total, heap) = count(|| {
+        let inner = pin!(take_messages(io, 1000));
 
         let layer = pin!(async {
             let mut pump = Pump::<Push, _, _>::new(inner, &mut above);
 
-            while let PumpState::Yielded {
-                request: ask,
-                answer,
-            } = pump.resume()
-            {
-                ask.forward(io, answer).await;
+            loop {
+                match pump.resume() {
+                    PumpState::Yielded {
+                        request: ask,
+                        answer,
+                    } => ask.forward(io, answer).await,
+                    PumpState::Complete(total) => break total,
+                }
             }
         });
 
-        answer_datagrams(layer, &mut below)
+        answer_messages(layer, &mut below)
     });
-    assert_eq!(sent, 1000);
-    assert_eq!((heap.allocs, heap.reallocs), (1, 0), "the send buffer only");
+    assert_eq!(total, 20 * 1000);
+    assert_eq!((heap.allocs, heap.reallocs), (0, 0), "{heap:?}");
 }
 
 /// A wait the pump answers from a stream's unread bytes allocates nothing.
 #[test]
 fn a_wait_on_unread_bytes_allocates_nothing() {
-    use io_free::net::wait::{NetWaitFor, NetWoken};
-
     let io = Io::<Push>::new();
     let mut buffer = ReadBuffer::new(4096, 4096);
     let n = buffer.spare(H).unwrap().len();
@@ -498,8 +444,8 @@ fn a_wait_on_unread_bytes_allocates_nothing() {
     let ((), heap) = count(|| {
         let coroutine = pin!(async move {
             for _ in 0..n {
-                let wait = io.wait(NetWaitFor::one(H, None), |wake| {
-                    if let NetWoken::Bytes { mut view, .. } = wake.woken {
+                let wait = io.wait(Watch::one(H), |wake| {
+                    if let Woken::Bytes { mut view, .. } = wake.woken {
                         view.consume(1);
                     }
                 });
@@ -526,15 +472,23 @@ mod clock {
         app::{self, Serve},
         buffer::HostBuffers,
         pump::Answer,
-        slot,
-        time::*,
+        vocab,
         vocab::Yields,
     };
 
-    /// Always 42 seconds in.
-    pub struct Clock;
+    use crate::common::{ClockNow, ClockSleep, ClockSlot};
 
-    impl app::Module<'_> for Clock {
+    vocab! {
+        Time, TimeYield, TimeOutput {
+            Now(ClockNow),
+            Sleep(ClockSleep),
+        }
+    }
+
+    /// Always 42 seconds in.
+    pub struct Fixed;
+
+    impl app::Module<'_> for Fixed {
         type Vocab = Time;
         type View = ();
 
@@ -543,22 +497,22 @@ mod clock {
         }
     }
 
-    impl<V: TimeIo> Serve<Time, V> for Clock {
+    impl<V: Yields<ClockNow> + Yields<ClockSleep>> Serve<Time, V> for Fixed {
         fn serve<B: HostBuffers>(&mut self, ask: TimeYield, answer: Answer<'_, V, B>) {
             match ask {
                 TimeYield::Now(()) => {
-                    answer.reply(<V as Yields<TimeNow>>::reply(Duration::from_secs(42)))
+                    answer.reply(<V as Yields<ClockNow>>::reply(Duration::from_secs(42)))
                 }
-                TimeYield::Sleep(_) => answer.reply(<V as Yields<TimeSleep>>::reply(Ok(()))),
+                TimeYield::Sleep(_) => answer.reply(<V as Yields<ClockSleep>>::reply(Ok(()))),
             }
         }
     }
 
     /// The module `app!` reads.
-    pub type Module<'a> = Clock;
+    pub type Module<'a> = Fixed;
 
     /// Its slot.
-    pub type Slot = slot::Time;
+    pub type Slot = ClockSlot;
 }
 
 /// A stamp request, answered by a front asking the clock.
@@ -571,9 +525,10 @@ mod stamp {
         io::Io,
         pump::Answer,
         slot::Route,
-        time::TimeNow,
         vocab::{Request, Yields},
     };
+
+    use crate::common::{ClockNow, TestAsk};
 
     /// The time a request was stamped.
     pub enum Stamp {}
@@ -599,7 +554,7 @@ mod stamp {
         }
     }
 
-    impl<V: Yields<Stamp> + Yields<TimeNow>> Serve<Stamp, V> for Stamper {
+    impl<V: Yields<Stamp> + Yields<ClockNow>> Serve<Stamp, V> for Stamper {
         fn serve<B: HostBuffers>(&mut self, (): (), _: Answer<'_, V, B>) {
             panic!("a stamp reached the plain host");
         }

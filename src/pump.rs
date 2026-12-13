@@ -5,10 +5,9 @@
 use core::{future::Future, mem, net::SocketAddr, pin::Pin, time::Duration};
 
 use crate::{
-    buffer::{HostBuffers, ReadBufferFull},
+    buffer::{Handle, HostBuffers, ReadBufferFull, ReadView},
     driver::{CoroutineState, Driver},
-    net::{Handle, NetError, NetFallible, NetOutOfStep, NetRead, NetTooManyStreams, ReadView},
-    vocab::{Vocab, Yields},
+    vocab::{Fallible, Lend, Vocab, Yields},
 };
 
 /// Puts a view in the vocabulary's output sum.
@@ -16,19 +15,19 @@ type ReadOutput<V> = for<'b> fn(ReadView<'b>) -> <V as Vocab>::Output<'b>;
 
 /// Puts a view, and what the host recorded with it, in the vocabulary's
 /// output sum.
-pub(crate) type ViewedOutput<V> = for<'b> fn(Viewed, ReadView<'b>) -> <V as Vocab>::Output<'b>;
+pub type ViewedOutput<V> = for<'b> fn(Viewed, ReadView<'b>) -> <V as Vocab>::Output<'b>;
 
 /// What a host recorded with the bytes it read for a request answered
 /// from a buffer's view at the next resume (a wait's).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Viewed {
+pub struct Viewed {
     /// The handle whose buffer holds the bytes.
-    pub(crate) handle: Handle,
+    pub handle: Handle,
     /// The peer of one message (a datagram): what the coroutine leaves of
     /// it is dropped once it has seen it. `None` for a stream's bytes.
-    pub(crate) from: Option<SocketAddr>,
+    pub from: Option<SocketAddr>,
     /// The host's clock when the bytes came.
-    pub(crate) now: Option<Duration>,
+    pub now: Option<Duration>,
 }
 
 enum Pending<V: Vocab> {
@@ -90,8 +89,20 @@ pub struct Pump<'f, V: Vocab, F: Future + ?Sized, B: HostBuffers> {
 }
 
 /// The most open streams one run touches at once: past it, a request on
-/// another stream fails with [`NetTooManyStreams`] until the run closes one.
+/// another stream is refused ([`Refused::TooManyStreams`]) until the run
+/// closes one.
 pub const RUN_STREAMS: usize = 8;
+
+/// Why a pump refuses a request unseen by the host
+/// ([`Request::refuse`](crate::vocab::Request::refuse)).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refused {
+    /// One of its streams is out of step: a run dropped mid-command may have
+    /// left its reply on the stream.
+    OutOfStep,
+    /// Its run already tracks [`RUN_STREAMS`] open streams.
+    TooManyStreams,
+}
 
 /// The open streams a run touched, held inline: tracking allocates nothing.
 struct Touched {
@@ -112,13 +123,13 @@ impl Touched {
     }
 
     /// Records `handle`, failing when full.
-    fn insert(&mut self, handle: Handle) -> Result<(), NetError> {
+    fn insert(&mut self, handle: Handle) -> Result<(), Refused> {
         if self.as_slice().contains(&handle) {
             return Ok(());
         }
 
         if self.len as usize == RUN_STREAMS {
-            return Err(NetError::failed(NetTooManyStreams));
+            return Err(Refused::TooManyStreams);
         }
 
         self.handles[self.len as usize] = handle;
@@ -136,9 +147,9 @@ impl Touched {
 
     /// Records every handle of a request, refused when one is out of step
     /// or past [`RUN_STREAMS`].
-    fn touch<B: HostBuffers>(&mut self, buffers: &B, handles: &[Handle]) -> Result<(), NetError> {
+    fn touch<B: HostBuffers>(&mut self, buffers: &B, handles: &[Handle]) -> Result<(), Refused> {
         if handles.iter().any(|handle| buffers.out_of_step(*handle)) {
-            return Err(NetError::failed(NetOutOfStep));
+            return Err(Refused::OutOfStep);
         }
 
         handles.iter().try_for_each(|handle| self.insert(*handle))
@@ -154,11 +165,12 @@ where
     /// Wraps a pinned future and the buffers its reads go to, lent (`&mut`)
     /// so unread bytes reach the next coroutine on the same streams.
     ///
-    /// A request on a stream out of step ([`HostBuffers::out_of_step`])
-    /// fails with [`NetError::Failed`] unseen by the host, a peek on it is
-    /// lent no byte; a close and requests on other streams go through.
-    /// Nested in a live pump's answer, it runs as usual: marks come from
-    /// dropped pumps only.
+    /// A request on a stream out of step ([`HostBuffers::out_of_step`]) is
+    /// refused unseen by the host ([`Refused::OutOfStep`]), a peek on it is
+    /// lent no byte; a close and requests on other streams go through. A
+    /// close makes the pump forget its stream's buffer and mark as it hands
+    /// it out, whatever the host answers. Nested in a live pump's answer, it
+    /// runs as usual: marks come from dropped pumps only.
     pub fn new(future: Pin<&'f mut F>, buffers: B) -> Self {
         Self {
             driver: Driver::new(future),
@@ -200,7 +212,7 @@ where
                     let state = driver.resume(Some(reply(viewed, buffers.view(handle))));
 
                     match viewed.from {
-                        Some(_) => drain(buffers, handle),
+                        Some(_) => buffers.drain(handle),
                         None => buffers.consume(handle),
                     }
 
@@ -256,6 +268,7 @@ where
                     let touch = match V::closes(&request) {
                         Some(handle) => {
                             touched.remove(handle);
+                            buffers.remove(handle);
                             Ok(())
                         }
                         None => touched.touch(&*buffers, V::handles(&request)),
@@ -328,23 +341,12 @@ where
     }
 }
 
-/// Drops whatever is left of a message (a datagram), consumed or not: the
-/// next one starts alone.
-///
-/// One consume, so the buffer is compacted or shrunk once: the new view
-/// forgets what the coroutine's consumed, and consumes it all.
-pub(crate) fn drain<B: HostBuffers>(buffers: &mut B, handle: Handle) {
-    let mut view = buffers.view(handle);
-    let left = view.data().len();
-    view.consume(left);
-    buffers.consume(handle);
-}
-
 /// The means to answer the request [`Pump::resume`] returned with it, once.
 ///
-/// Read into [`Self::spare`] then [`Self::filled`] ([`Self::received`] or
-/// [`Self::streamed`] for a wait), or [`Self::reply`], or [`Self::fail`].
-/// Dropped unanswered, it comes back from [`Pump::answer`].
+/// Read into [`Self::spare`] then [`Self::lend`] (the request's crate
+/// offers the matching call, io-net's `filled`), or [`Self::viewed`], or
+/// [`Self::reply`], or [`Self::fail`]. Dropped unanswered, it comes back from
+/// [`Pump::answer`].
 #[must_use = "an unanswered request makes the next resume panic"]
 pub struct Answer<'p, V: Vocab, B> {
     buffers: &'p mut B,
@@ -361,28 +363,27 @@ impl<V: Vocab, B: HostBuffers> Answer<'_, V, B> {
         self.buffers.spare(handle)
     }
 
-    /// Records `n` bytes read, the answer to `handle`'s read.
-    pub fn filled(self, handle: Handle, n: usize)
+    /// Answers the read `Q` with the bytes `handle`'s buffer recorded, lent
+    /// at the next resume.
+    ///
+    /// The host records them first (`self.buffers().filled(handle, n)`,
+    /// zero meaning the end of the stream), in one step or several.
+    pub fn lend<Q: Lend>(self, handle: Handle)
     where
-        V: Yields<NetRead>,
+        V: Yields<Q>,
     {
-        self.buffers.filled(handle, n);
-        *self.pending = Pending::Read(handle, read_output::<V>);
+        *self.pending = Pending::Read(handle, lend_output::<V, Q>);
     }
 
     /// Answers the request with the bytes `viewed.handle`'s buffer already
-    /// recorded, the reply built from its view at the next resume.
-    pub(crate) fn viewed(self, viewed: Viewed, reply: ViewedOutput<V>) {
+    /// recorded, the reply built by `reply` from its view at the next
+    /// resume.
+    ///
+    /// With a peer (`viewed.from`), the bytes are one message: what the
+    /// coroutine leaves of it is dropped once it has seen it. Without, they
+    /// stay unread, as a read's.
+    pub fn viewed(self, viewed: Viewed, reply: ViewedOutput<V>) {
         *self.pending = Pending::Viewed(viewed, reply);
-    }
-
-    /// Answers `handle`'s read with the bytes its buffer already recorded,
-    /// for a forwarded read filling it in several steps.
-    pub(crate) fn read(self, handle: Handle)
-    where
-        V: Yields<NetRead>,
-    {
-        *self.pending = Pending::Read(handle, read_output::<V>);
     }
 
     /// Records the answer.
@@ -390,8 +391,8 @@ impl<V: Vocab, B: HostBuffers> Answer<'_, V, B> {
         *self.pending = Pending::Output(reply);
     }
 
-    /// Records the failure of the request, a network one.
-    pub fn fail<Q: NetFallible>(self, err: NetError)
+    /// Records the failure of the request.
+    pub fn fail<Q: Fallible>(self, err: Q::Error)
     where
         V: Yields<Q>,
     {
@@ -404,7 +405,7 @@ impl<V: Vocab, B: HostBuffers> Answer<'_, V, B> {
     }
 }
 
-/// Puts a read's view in the vocabulary's output sum.
-fn read_output<'b, V: Yields<NetRead>>(view: ReadView<'b>) -> V::Output<'b> {
-    V::reply(Ok(view))
+/// Puts a lent view in the vocabulary's output sum.
+fn lend_output<'b, V: Yields<Q>, Q: Lend>(view: ReadView<'b>) -> V::Output<'b> {
+    V::reply(Q::reply(view))
 }

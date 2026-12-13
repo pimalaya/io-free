@@ -7,7 +7,6 @@
 
 use std::{
     cell::RefCell,
-    error::Error,
     future::{Future, poll_fn},
     mem,
     panic::{self, AssertUnwindSafe},
@@ -18,24 +17,29 @@ use std::{
 };
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBufferNone, ReadBuffers},
+    buffer::{Handle, HostBuffers, ReadBuffer, ReadBufferNone, ReadBuffers},
     io::Io,
-    net::*,
-    pump::{Pump, PumpState, RUN_STREAMS},
-    time::TimeNow,
+    pump::{Pump, PumpState, RUN_STREAMS, Refused},
     vocab,
 };
 
+use common::{
+    ClockNow, StreamClose, StreamConnect, StreamError, StreamRead, StreamWait, StreamWrite,
+    TestAnswer, TestAsk, Watch,
+};
+
+mod common;
+
 vocab! {
     App, AppYield, AppOutput {
-        Read(NetRead),
-        Write(NetWrite),
+        Read(StreamRead),
+        Write(StreamWrite),
     }
 }
 
 vocab! {
     Clock, ClockYield, ClockOutput {
-        Now(TimeNow),
+        Now(ClockNow),
     }
 }
 
@@ -76,7 +80,7 @@ impl Host {
                     answer.reply(AppOutput::Write(Ok(())));
                 }
                 PumpState::Yielded {
-                    request: AppYield::Read(params),
+                    request: AppYield::Read(handle),
                     mut answer,
                 } => {
                     let wire = &self.wire;
@@ -90,8 +94,8 @@ impl Host {
                     });
 
                     let sent = sent.await;
-                    answer.spare(params.handle).unwrap()[..sent.len()].copy_from_slice(&sent);
-                    answer.filled(params.handle, sent.len());
+                    answer.spare(handle).unwrap()[..sent.len()].copy_from_slice(&sent);
+                    answer.filled(handle, sent.len());
                 }
                 PumpState::Complete(output) => break output,
             }
@@ -107,7 +111,7 @@ impl Host {
 }
 
 /// Reads one line, a reply.
-async fn line(io: Io<App>) -> Result<Vec<u8>, NetError> {
+async fn line(io: Io<App>) -> Result<Vec<u8>, StreamError> {
     let line = io.read_until(H, |mut view| {
         let data = view.data();
         let end = data.iter().position(|byte| *byte == b'\n')?;
@@ -119,7 +123,7 @@ async fn line(io: Io<App>) -> Result<Vec<u8>, NetError> {
 }
 
 /// Sends `tag` as a command and reads one line, its reply.
-async fn command(io: Io<App>, tag: &str) -> Result<Vec<u8>, NetError> {
+async fn command(io: Io<App>, tag: &str) -> Result<Vec<u8>, StreamError> {
     io.write(H, &[tag.as_bytes(), b" NOOP\r\n"]).await?;
     line(io).await
 }
@@ -140,9 +144,8 @@ fn run_once<F: Future>(host: &mut Host, coroutine: F) -> F::Output {
 }
 
 /// Whether `err` is the refusal of a stream out of step.
-fn is_out_of_step(err: &NetError) -> bool {
-    let source = err.source().and_then(|source| source.downcast_ref());
-    matches!(err, NetError::Failed(_)) && source == Some(&NetOutOfStep)
+fn is_out_of_step(err: &StreamError) -> bool {
+    matches!(err, StreamError::Refused(Refused::OutOfStep))
 }
 
 /// The reply of the dropped command comes after its future is gone: the
@@ -169,11 +172,6 @@ fn a_run_dropped_mid_command_refuses_the_next() {
 
     let err = run_once(&mut host, command(io, "a2")).unwrap_err();
     assert!(is_out_of_step(&err));
-    assert_eq!(
-        err.source().unwrap().to_string(),
-        "Stream out of step after a run dropped mid-command"
-    );
-    assert_eq!(host.written, b"a1 NOOP\r\n");
     assert_eq!(*wire.borrow(), b"a1 OK\r\n");
     assert!(host.buffer.view(H).data().is_empty());
 
@@ -317,11 +315,11 @@ fn a_pump_nested_in_an_answer_runs() {
     let line = loop {
         match nested.resume() {
             PumpState::Yielded {
-                request: AppYield::Read(params),
+                request: AppYield::Read(handle),
                 mut answer,
             } => {
-                answer.spare(params.handle).unwrap()[..4].copy_from_slice(b"ok\r\n");
-                answer.filled(params.handle, 4);
+                answer.spare(handle).unwrap()[..4].copy_from_slice(b"ok\r\n");
+                answer.filled(handle, 4);
             }
             PumpState::Yielded { .. } => panic!("the nested run wrote"),
             PumpState::Complete(line) => break line,
@@ -372,15 +370,15 @@ fn a_run_unwound_mid_command_marks_the_buffers() {
 
 vocab! {
     Session, SessionYield, SessionOutput {
-        Connect(connect::NetConnect),
-        Read(NetRead),
-        Write(NetWrite),
-        Close(NetClose),
+        Connect(StreamConnect),
+        Read(StreamRead),
+        Write(StreamWrite),
+        Close(StreamClose),
     }
 }
 
 /// An async host over several streams sharing one set of read buffers, as
-/// an application's net module: each run borrows them, a connect takes the
+/// an application's stream module: each run borrows them, a connect takes the
 /// lowest free handle (a closed one is reused), and a read waits until the
 /// peer sent something on that stream.
 struct Streams {
@@ -446,14 +444,10 @@ impl Streams {
                     answer.reply(SessionOutput::Write(Ok(())));
                 }
                 PumpState::Yielded {
-                    request: SessionYield::Read(params),
+                    request: SessionYield::Read(handle),
                     mut answer,
                 } => {
-                    let (_, wire) = self
-                        .wires
-                        .iter()
-                        .find(|(h, _)| *h == params.handle)
-                        .unwrap();
+                    let (_, wire) = self.wires.iter().find(|(h, _)| *h == handle).unwrap();
                     let sent = poll_fn(|_| {
                         let mut wire = wire.borrow_mut();
 
@@ -464,15 +458,14 @@ impl Streams {
                     });
 
                     let sent = sent.await;
-                    answer.spare(params.handle).unwrap()[..sent.len()].copy_from_slice(&sent);
-                    answer.filled(params.handle, sent.len());
+                    answer.spare(handle).unwrap()[..sent.len()].copy_from_slice(&sent);
+                    answer.filled(handle, sent.len());
                 }
                 PumpState::Yielded {
                     request: SessionYield::Close(handle),
-                    mut answer,
+                    answer,
                 } => {
                     self.wires.retain(|(h, _)| *h != handle);
-                    answer.buffers().remove(handle);
                     answer.reply(SessionOutput::Close(Ok(())));
                 }
                 PumpState::Complete(output) => break output,
@@ -482,13 +475,12 @@ impl Streams {
 }
 
 /// Opens a stream.
-async fn open(io: Io<Session>) -> Result<Handle, NetError> {
-    let endpoint = connect::NetEndpoint::Unix("imap".into());
-    io.connect(endpoint, connect::NetProfile::default()).await
+async fn open(io: Io<Session>) -> Result<Handle, StreamError> {
+    io.connect("imap").await
 }
 
 /// Sends `tag` as a command on `handle` and reads one line, its reply.
-async fn send(io: Io<Session>, handle: Handle, tag: &str) -> Result<Vec<u8>, NetError> {
+async fn send(io: Io<Session>, handle: Handle, tag: &str) -> Result<Vec<u8>, StreamError> {
     io.write(handle, &[tag.as_bytes(), b" FETCH\r\n"]).await?;
 
     let line = io.read_until(handle, |mut view| {
@@ -612,37 +604,34 @@ fn a_run_touching_too_many_streams_is_refused_until_one_closes() {
         (refused, written)
     });
 
-    let source = refused.source().and_then(|err| err.downcast_ref());
-    assert_eq!(source, Some(&NetTooManyStreams));
+    assert!(matches!(
+        refused,
+        StreamError::Refused(Refused::TooManyStreams)
+    ));
     written.unwrap();
     assert_eq!(host.written(Handle(RUN_STREAMS as u32 + 1)), b"x");
 }
 
 vocab! {
     Push, PushYield, PushOutput {
-        Bind(datagram::NetBind),
-        SendTo(datagram::NetSendTo),
-        Wait(wait::NetWait),
+        Connect(StreamConnect),
+        Write(StreamWrite),
+        Wait(StreamWait),
     }
 }
 
 /// A wait on `handles`, failing as the host or the pump answers it.
-async fn wait_on<const N: usize>(io: Io<Push>, handles: [Handle; N]) -> Result<(), NetError> {
-    let mut watched = wait::NetHandles::none();
-    handles.into_iter().for_each(|handle| watched.push(handle));
-
-    let wait = wait::NetWaitFor {
-        handles: watched,
-        ..Default::default()
-    };
-
-    io.wait(wait, |_| ()).await
+fn wait_on(
+    io: Io<Push>,
+    handles: &[Handle],
+) -> impl Future<Output = Result<(), StreamError>> + use<> {
+    io.wait(Watch::of(handles), |_| ())
 }
 
 /// A wait dropped mid-run marks every stream it watched: a later wait
 /// watching one of them is refused whole, unseen by the host, and a peek on
-/// one is lent no byte. A datagram socket is marked like a stream. A send
-/// on another socket, and a bind, reach the host.
+/// one is lent no byte. A write on another stream, and a connect, reach
+/// the host.
 #[test]
 fn a_dropped_wait_marks_every_stream_it_watched() {
     let mut buffers = ReadBuffers::new(64, 64);
@@ -650,7 +639,7 @@ fn a_dropped_wait_marks_every_stream_it_watched() {
     let io = Io::<Push>::new();
 
     {
-        let first = pin!(wait_on(io, [one, two]));
+        let first = pin!(wait_on(io, &[one, two]));
         let mut pump = Pump::<Push, _, _>::new(first, &mut buffers);
         let PumpState::Yielded { request, .. } = pump.resume() else {
             panic!("the wait completed");
@@ -666,45 +655,119 @@ fn a_dropped_wait_marks_every_stream_it_watched() {
         buffers.filled(handle, 2);
     }
 
-    let peer = "127.0.0.1:53".parse().unwrap();
     let next = pin!(async {
-        let refused = wait_on(io, [two, three]).await;
+        let refused = wait_on(io, &[two, three]).await;
         let withheld = io.peek(one, |view| view.data().len()).await;
         let lent = io.peek(three, |view| view.data().len()).await;
-        let sent = io.send_to(three, peer, b"q".to_vec()).await;
-        let bound = io.bind(peer).await;
-        (refused, withheld, lent, sent, bound)
+        let written = io.write(three, &[b"q"]).await;
+        let connected = io.connect("peer").await;
+        (refused, withheld, lent, written, connected)
     });
     let mut pump = Pump::<Push, _, _>::new(next, &mut buffers);
 
     let PumpState::Yielded {
-        request: PushYield::SendTo(params),
+        request: PushYield::Write(params),
         answer,
     } = pump.resume()
     else {
-        panic!("the send did not reach the host first");
+        panic!("the write did not reach the host first");
     };
     assert_eq!(params.handle, three);
-    answer.reply(PushOutput::SendTo(Ok(Vec::new())));
+    answer.reply(PushOutput::Write(Ok(())));
 
     let PumpState::Yielded {
-        request: PushYield::Bind(_),
+        request: PushYield::Connect(_),
         answer,
     } = pump.resume()
     else {
-        panic!("the bind did not reach the host");
+        panic!("the connect did not reach the host");
     };
-    let bound = datagram::NetBindData {
-        handle: Handle(4),
-        local: peer,
-    };
-    answer.reply(PushOutput::Bind(Ok(bound)));
+    answer.reply(PushOutput::Connect(Ok(Handle(4))));
 
-    let PumpState::Complete((refused, withheld, lent, sent, bound)) = pump.resume() else {
+    let PumpState::Complete((refused, withheld, lent, written, connected)) = pump.resume() else {
         panic!("the run did not complete");
     };
     assert!(is_out_of_step(&refused.unwrap_err()));
     assert_eq!((withheld, lent), (0, 2));
-    sent.unwrap();
-    assert_eq!(bound.unwrap().handle, Handle(4));
+    written.unwrap();
+    assert_eq!(connected.unwrap(), Handle(4));
+}
+
+/// A close run through a pump on a stream out of step goes through, and
+/// the pump forgets the stream's bytes and mark as it hands it out: the
+/// host forgets nothing, and the stream runs again.
+#[test]
+fn a_close_run_through_the_pump_brings_its_stream_back_in_step() {
+    let mut buffers = ReadBuffers::new(64, 64);
+    let io = Io::<Session>::new();
+    let h = Handle(1);
+
+    buffers.spare(h).unwrap()[..3].copy_from_slice(b"old");
+    buffers.filled(h, 3);
+    buffers.mark_out_of_step(h);
+
+    let run = pin!(async {
+        let refused = io.write(h, &[b"x"]).await;
+        let closed = io.close(h).await;
+        let written = io.write(h, &[b"y"]).await;
+        let unread = io.peek(h, |view| view.data().len()).await;
+        (refused, closed, written, unread)
+    });
+    let mut pump = Pump::<Session, _, _>::new(run, &mut buffers);
+    let mut asked = Vec::new();
+
+    let (refused, closed, written, unread) = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: SessionYield::Close(handle),
+                answer,
+            } => {
+                asked.push(format!("close {}", handle.0));
+                answer.reply(SessionOutput::Close(Ok(())));
+            }
+            PumpState::Yielded {
+                request: SessionYield::Write(params),
+                answer,
+            } => {
+                asked.push(format!("write {}", params.handle.0));
+                answer.reply(SessionOutput::Write(Ok(())));
+            }
+            PumpState::Yielded { .. } => panic!("unexpected request"),
+            PumpState::Complete(output) => break output,
+        }
+    };
+
+    assert!(is_out_of_step(&refused.unwrap_err()));
+    closed.unwrap();
+    written.unwrap();
+    assert_eq!(unread, 0);
+    assert_eq!(asked, ["close 1", "write 1"]);
+    drop(pump);
+    assert!(!buffers.out_of_step(h));
+}
+
+/// A pump dropped once it handed out a close, before the host answered it,
+/// has already forgotten the closed stream: its bytes and mark are gone, and
+/// the drop marks nothing, the stream having left the run's open streams.
+#[test]
+fn a_pump_dropped_with_its_close_unanswered_forgets_the_stream() {
+    let mut buffers = ReadBuffers::new(64, 64);
+    let one = Handle(1);
+    let io = Io::<Session>::new();
+
+    buffers.spare(one).unwrap()[..2].copy_from_slice(b"hi");
+    buffers.filled(one, 2);
+    buffers.mark_out_of_step(one);
+
+    {
+        let run = pin!(async { io.close(one).await });
+        let mut pump = Pump::<Session, _, _>::new(run, &mut buffers);
+        let PumpState::Yielded { request, .. } = pump.resume() else {
+            panic!("the close completed");
+        };
+        assert!(matches!(request, SessionYield::Close(handle) if handle == one));
+    }
+
+    assert!(buffers.view(one).data().is_empty());
+    assert!(!buffers.out_of_step(one));
 }

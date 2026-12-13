@@ -6,7 +6,52 @@ use core::{error::Error, fmt, mem};
 
 use alloc::{vec, vec::Vec};
 
-use crate::net::{Handle, ReadView};
+/// An open stream, minted by the host.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Handle(
+    /// The host's own number for the stream.
+    pub u32,
+);
+
+/// The host's unread bytes for a stream, lent for one closure.
+pub struct ReadView<'a> {
+    data: &'a [u8],
+    eof: bool,
+    consumed: &'a mut usize,
+}
+
+impl<'a> ReadView<'a> {
+    /// Lends `data`, every unread byte, and whether the stream ended.
+    ///
+    /// The host drops the first `consumed` bytes once the view is gone.
+    pub fn new(data: &'a [u8], eof: bool, consumed: &'a mut usize) -> Self {
+        *consumed = 0;
+
+        Self {
+            data,
+            eof,
+            consumed,
+        }
+    }
+
+    /// The unread bytes this view has not consumed yet.
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Whether the stream ended.
+    pub fn eof(&self) -> bool {
+        self.eof
+    }
+
+    /// Consumes the first `n` bytes of [`Self::data`], which then starts past
+    /// them.
+    pub fn consume(&mut self, n: usize) {
+        let n = n.min(self.data.len());
+        self.data = &self.data[n..];
+        *self.consumed += n;
+    }
+}
 
 /// The peer sent more unconsumed bytes than the host lets one stream hold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,6 +101,18 @@ pub trait HostBuffers {
     /// coroutine completed marks every stream its run touched and did not
     /// close.
     fn mark_out_of_step(&mut self, handle: Handle);
+
+    /// Drops whatever is left of a message (a datagram), consumed or not:
+    /// the next one starts alone.
+    ///
+    /// One consume, so the buffer is compacted or shrunk once: the new view
+    /// forgets what was consumed, and consumes it all.
+    fn drain(&mut self, handle: Handle) {
+        let mut view = self.view(handle);
+        let left = view.data().len();
+        view.consume(left);
+        self.consume(handle);
+    }
 }
 
 impl<B: HostBuffers + ?Sized> HostBuffers for &mut B {
@@ -85,6 +142,10 @@ impl<B: HostBuffers + ?Sized> HostBuffers for &mut B {
 
     fn mark_out_of_step(&mut self, handle: Handle) {
         (**self).mark_out_of_step(handle)
+    }
+
+    fn drain(&mut self, handle: Handle) {
+        (**self).drain(handle)
     }
 }
 
@@ -134,20 +195,30 @@ impl ReadBuffer {
     /// The half is a hysteresis: without it, a coroutine hovering about the
     /// capacity would shrink the buffer at each consume and grow it again at
     /// each read.
+    #[inline]
     fn shrink(&mut self) {
-        let unread = self.end - self.start;
-
-        if self.buf.len() > self.capacity && unread <= self.capacity / 2 {
-            self.buf.copy_within(self.start..self.end, 0);
-            self.start = 0;
-            self.end = unread;
-            self.buf.truncate(self.capacity);
-            self.buf.shrink_to_fit();
+        if self.buf.len() > self.capacity && self.end - self.start <= self.capacity / 2 {
+            self.shrink_now();
         }
+    }
+
+    /// Shrinks the buffer back to its initial capacity: rare, so out of
+    /// line, leaving every consume the check alone.
+    #[cold]
+    #[inline(never)]
+    fn shrink_now(&mut self) {
+        let unread = self.end - self.start;
+        self.buf.copy_within(self.start..self.end, 0);
+        self.start = 0;
+        self.end = unread;
+        self.buf.truncate(self.capacity);
+        self.buf.shrink_to_fit();
     }
 }
 
-/// One stream only: the handle is not looked at.
+/// One stream only: the handle is not looked at, so one mark and one buffer
+/// cover every stream, and the close of any stream forgets both. A host with
+/// several streams lends [`ReadBuffers`].
 impl HostBuffers for ReadBuffer {
     fn spare(&mut self, _: Handle) -> Result<&mut [u8], ReadBufferFull> {
         if self.start == self.end {
@@ -292,7 +363,7 @@ pub struct ReadBufferNone {
 }
 
 /// No stream: the handle is not looked at, so one mark covers every stream
-/// a write-only vocabulary touches.
+/// a write-only vocabulary touches, and the close of any stream clears it.
 impl HostBuffers for ReadBufferNone {
     fn spare(&mut self, _: Handle) -> Result<&mut [u8], ReadBufferFull> {
         Err(ReadBufferFull(0))
@@ -324,7 +395,7 @@ impl HostBuffers for ReadBufferNone {
 
 #[cfg(test)]
 mod tests {
-    use crate::{buffer::*, net::Handle};
+    use crate::buffer::*;
 
     const H: Handle = Handle(0);
 

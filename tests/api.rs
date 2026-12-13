@@ -1,43 +1,51 @@
 //! # Public API
 //!
-//! The public API driven end to end: every request of [`Io`], every kind
-//! of host buffers, lent or owned, and the pump's answering paths.
+//! The public API driven end to end over the test requests: asking any
+//! request through [`Io`], every kind of host buffers, lent or owned, and
+//! the pump's answering paths (reply, lend, view, fail).
 
 use std::{
     cell::Cell,
     error::Error,
     future::{Future, poll_fn},
     io,
+    net::SocketAddr,
     pin::pin,
     task::Poll,
     time::Duration,
 };
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBufferFull, ReadBufferNone, ReadBuffers},
+    buffer::{Handle, HostBuffers, ReadBuffer, ReadBufferFull, ReadBufferNone, ReadBuffers},
     io::Io,
-    net::{connect::*, tls::*, *},
-    process::*,
     pump::{Pump, PumpState},
-    time::*,
     vocab,
 };
 
+use common::{
+    ClockNow, ClockSleep, EnvGet, Interrupted, StreamClose, StreamConnect, StreamError, StreamRead,
+    StreamUpgrade, StreamWait, StreamWrite, TestAnswer, TestAsk, Watch, Woken,
+};
+
+mod common;
+
 vocab! {
     App, AppYield, AppOutput {
-        Read(NetRead),
-        Write(NetWrite),
-        Connect(NetConnect),
-        TlsUpgrade(NetTlsUpgrade),
-        Close(NetClose),
-        Exec(ProcessExec),
-        Now(TimeNow),
-        Sleep(TimeSleep),
+        Read(StreamRead),
+        Write(StreamWrite),
+        Connect(StreamConnect),
+        Upgrade(StreamUpgrade),
+        Close(StreamClose),
+        Env(EnvGet),
+        Now(ClockNow),
+        Sleep(ClockSleep),
     }
 }
 
 /// A host answering every request of [`App`], one byte per read from
 /// `incoming`, and recording what it was asked.
+///
+/// It forgets nothing on a close: the pump does.
 fn host<F: Future, B: HostBuffers>(
     coroutine: F,
     buffers: B,
@@ -54,32 +62,21 @@ fn host<F: Future, B: HostBuffers>(
                 request: ask,
                 answer,
             } => match ask {
-                AppYield::Connect(NetConnectTo { endpoint, .. }) => {
-                    asked.push(format!("connect {endpoint:?}"));
+                AppYield::Connect(endpoint) => {
+                    asked.push(format!("connect {endpoint}"));
                     answer.reply(AppOutput::Connect(Ok(Handle(7))));
                 }
-                AppYield::TlsUpgrade(params) => {
-                    let handle = params.handle.0;
-                    asked.push(format!(
-                        "upgrade {handle} {} {:?}",
-                        params.host, params.alpn
-                    ));
-                    answer.reply(AppOutput::TlsUpgrade(Ok(())));
+                AppYield::Upgrade(params) => {
+                    asked.push(format!("upgrade {} {}", params.handle.0, params.host));
+                    answer.reply(AppOutput::Upgrade(Ok(())));
                 }
                 AppYield::Close(handle) => {
-                    let mut answer = answer;
-                    answer.buffers().remove(handle);
                     asked.push(format!("close {}", handle.0));
                     answer.reply(AppOutput::Close(Ok(())));
                 }
-                AppYield::Exec(command) => {
-                    asked.push(format!("exec {}", command.argv.join(" ")));
-                    let output = ProcessOutput {
-                        status: Some(0),
-                        stdout: command.stdin.clone(),
-                        stderr: Vec::new(),
-                    };
-                    answer.reply(AppOutput::Exec(output));
+                AppYield::Env(name) => {
+                    asked.push(format!("env {name}"));
+                    answer.reply(AppOutput::Env(Some(name.to_lowercase())));
                 }
                 AppYield::Now(()) => {
                     asked.push(String::from("now"));
@@ -93,16 +90,11 @@ fn host<F: Future, B: HostBuffers>(
                     asked.push(format!("write {} {:?}", params.handle.0, params.bytes));
                     answer.reply(AppOutput::Write(Ok(())));
                 }
-                AppYield::Read(params) => {
-                    match params.timeout {
-                        Some(timeout) => {
-                            asked.push(format!("read {} {timeout:?}", params.handle.0))
-                        }
-                        None => asked.push(format!("read {}", params.handle.0)),
-                    }
+                AppYield::Read(handle) => {
+                    asked.push(format!("read {}", handle.0));
 
                     let mut answer = answer;
-                    let spare = answer.spare(params.handle).unwrap();
+                    let spare = answer.spare(handle).unwrap();
                     let n = match incoming.next() {
                         Some(byte) => {
                             spare[0] = *byte;
@@ -110,7 +102,7 @@ fn host<F: Future, B: HostBuffers>(
                         }
                         None => 0,
                     };
-                    answer.filled(params.handle, n);
+                    answer.filled(handle, n);
                 }
             },
             PumpState::Complete(output) => break output,
@@ -144,45 +136,31 @@ async fn line(io: Io<App>, handle: Handle) -> (Vec<u8>, bool) {
 fn every_request_reaches_the_host() {
     let coroutine = async {
         let io = Io::<App>::default();
-        let endpoint = NetEndpoint::Tcp {
-            host: "localhost".into(),
-            port: 25,
-        };
-        let handle = io.connect(endpoint, NetProfile::default()).await.unwrap();
-        let alpn = vec![String::from("smtp")];
-        io.tls_upgrade(handle, "localhost".into(), alpn)
-            .await
-            .unwrap();
+        let handle = io.connect("localhost:25").await.unwrap();
+        io.upgrade(handle, "localhost".into()).await.unwrap();
         io.write(handle, &[b"he", b"llo"]).await.unwrap();
         let first = line(io, handle).await;
         let rest = line(io, handle).await;
         io.close(handle).await.unwrap();
 
-        let argv = [String::from("cat"), String::from("-")];
-        let command = ProcessCommand {
-            argv: argv.to_vec(),
-            stdin: b"input".to_vec(),
-        };
-        let output = io.exec(command).await;
+        let home = io.env_get("HOME").await;
         let start = io.now().await;
         io.sleep(Duration::from_secs(29)).await.unwrap();
         let end = io.now().await;
-        (first, rest, output, end - start)
+        (first, rest, home, end - start)
     };
 
-    let ((first, rest, output, elapsed), asked) =
-        host(coroutine, ReadBuffer::new(4, 64), b"ok\nbye");
+    let ((first, rest, home, elapsed), asked) = host(coroutine, ReadBuffer::new(4, 64), b"ok\nbye");
 
     assert_eq!(first, (b"ok".to_vec(), false));
     assert_eq!(rest, (b"bye".to_vec(), true));
-    assert_eq!(output.status, Some(0));
-    assert_eq!(output.stdout, b"input");
+    assert_eq!(home.as_deref(), Some("home"));
     assert_eq!(elapsed, Duration::from_secs(2));
-    assert_eq!(asked[0], "connect Tcp { host: \"localhost\", port: 25 }");
-    assert_eq!(asked[1], "upgrade 7 localhost [\"smtp\"]");
+    assert_eq!(asked[0], "connect localhost:25");
+    assert_eq!(asked[1], "upgrade 7 localhost");
     assert_eq!(asked[2], "write 7 [104, 101, 108, 108, 111]");
     assert_eq!(asked[asked.len() - 5], "close 7");
-    assert_eq!(asked[asked.len() - 4], "exec cat -");
+    assert_eq!(asked[asked.len() - 4], "env HOME");
     assert_eq!(asked[asked.len() - 2], "sleep 29");
 }
 
@@ -193,36 +171,16 @@ fn ask_takes_any_request_and_keeps_what_the_closure_returns() {
         let io = Io::<App>::new();
         let copy = io;
         let handle = copy
-            .r#yield::<NetConnect, _, _>(
-                NetConnectTo {
-                    endpoint: NetEndpoint::Unix("sock".into()),
-                    profile: NetProfile::default(),
-                },
-                |h| h.unwrap(),
-            )
+            .r#yield::<StreamConnect, _, _>(String::from("sock"), |h| h.unwrap())
             .await;
         io.clone()
-            .r#yield::<NetClose, _, _>(handle, |r| r.map(|()| "closed"))
+            .r#yield::<StreamClose, _, _>(handle, |r| r.map(|()| "closed"))
             .await
     };
 
     let (out, asked) = host(coroutine, ReadBuffer::new(4, 64), b"");
     assert_eq!(out.unwrap(), "closed");
-    assert_eq!(asked, ["connect Unix(\"sock\")", "close 7"]);
-}
-
-#[test]
-fn a_read_timeout_reaches_the_host() {
-    let coroutine = async {
-        let io = Io::<App>::new();
-        let timeout = Duration::from_millis(5);
-        io.read_timeout(Handle(0), timeout, |view| view.data().to_vec())
-            .await
-    };
-
-    let (data, asked) = host(coroutine, ReadBuffer::new(4, 64), b"x");
-    assert_eq!(data.unwrap(), b"x");
-    assert_eq!(asked, ["read 0 5ms"]);
+    assert_eq!(asked, ["connect sock", "close 7"]);
 }
 
 #[test]
@@ -234,7 +192,7 @@ fn read_until_fails_at_eof() {
     };
 
     let (out, asked) = host(coroutine, ReadBuffer::new(4, 64), b"ab");
-    assert!(matches!(out, Err(NetError::Eof)));
+    assert!(matches!(out, Err(StreamError::Eof)));
     assert_eq!(asked.len(), 3);
 }
 
@@ -272,8 +230,10 @@ fn lent_buffer_keeps_unconsumed_bytes_for_the_next_pump() {
     assert_eq!(data.unwrap(), b"xy");
 }
 
+/// The pump forgets a stream's buffer as it hands its close out: the host
+/// never removes it, yet the next line starts from nothing.
 #[test]
-fn buffers_per_stream_are_lent_and_removed_by_handle() {
+fn buffers_per_stream_are_lent_and_forgotten_at_the_close() {
     let coroutine = async {
         let io = Io::<App>::new();
         let a = line(io, Handle(1)).await;
@@ -354,10 +314,7 @@ fn a_removed_stream_starts_over() {
 fn the_pump_lends_its_buffers_and_answers_directly() {
     let coroutine = async {
         let io = Io::<App>::new();
-        let handle = io
-            .connect(NetEndpoint::Unix("x".into()), NetProfile::default())
-            .await
-            .unwrap();
+        let handle = io.connect("x").await.unwrap();
         let data = io.read(handle, |view| view.data().to_vec()).await;
         (handle, data.unwrap())
     };
@@ -375,15 +332,16 @@ fn the_pump_lends_its_buffers_and_answers_directly() {
     answer.reply(AppOutput::Connect(Ok(Handle(3))));
 
     let PumpState::Yielded {
-        request: AppYield::Read(params),
+        request: AppYield::Read(handle),
         mut answer,
     } = pump.resume()
     else {
         panic!("expected a read");
     };
-    assert_eq!(params.timeout, None);
-    answer.spare(params.handle).unwrap()[..2].copy_from_slice(b"hi");
-    answer.filled(params.handle, 2);
+    assert_eq!(handle, Handle(3));
+    answer.spare(handle).unwrap()[..2].copy_from_slice(b"hi");
+    answer.buffers().filled(handle, 2);
+    answer.lend::<StreamRead>(handle);
 
     let PumpState::Complete(output) = pump.resume() else {
         panic!("coroutine still running");
@@ -392,8 +350,8 @@ fn the_pump_lends_its_buffers_and_answers_directly() {
     assert_eq!(output, (Handle(3), b"hi".to_vec()));
 }
 
-/// The host's own error survives whole: its message through the chain,
-/// its type by downcast.
+/// The host's own error survives `Answer::fail` whole: its message through
+/// the chain, its type by downcast.
 #[test]
 fn a_failed_read_keeps_the_host_error_whole() {
     let coroutine = pin!(Io::<App>::new().read(Handle(0), |_| ()));
@@ -407,14 +365,12 @@ fn a_failed_read_keeps_the_host_error_whole() {
         panic!("expected a read");
     };
     let reset = io::Error::new(io::ErrorKind::ConnectionReset, "peer reset");
-    answer.fail::<NetRead>(NetError::failed(reset));
+    answer.fail::<StreamRead>(StreamError::failed(reset));
     let PumpState::Complete(output) = pump.resume() else {
         panic!("coroutine still running");
     };
 
     let err = output.unwrap_err();
-    assert_eq!(err.to_string(), "Network request failed");
-
     let source = err.clone().source().map(ToString::to_string);
     assert_eq!(source.as_deref(), Some("peer reset"));
 
@@ -452,7 +408,7 @@ fn an_interrupted_read_consumes_nothing() {
     let PumpState::Yielded { request: _, answer } = pump.resume() else {
         panic!("a read");
     };
-    answer.fail::<NetRead>(NetError::Interrupted);
+    answer.fail::<StreamRead>(StreamError::Interrupted);
 
     let PumpState::Yielded {
         request: _,
@@ -468,10 +424,7 @@ fn an_interrupted_read_consumes_nothing() {
     };
 
     let (interrupted, data) = output;
-    let err = interrupted.unwrap_err();
-    assert!(matches!(err, NetError::Interrupted));
-    assert_eq!(err.to_string(), "Network request interrupted by the host");
-    assert!(err.source().is_none());
+    assert!(matches!(interrupted, Err(StreamError::Interrupted)));
     assert_eq!(data, b"abc");
 }
 
@@ -485,14 +438,14 @@ fn a_full_buffer_fails_the_read() {
     let output = loop {
         match pump.resume() {
             PumpState::Yielded {
-                request: AppYield::Read(params),
+                request: AppYield::Read(handle),
                 mut answer,
-            } => match answer.spare(params.handle) {
+            } => match answer.spare(handle) {
                 Ok(spare) => {
                     spare[0] = b'x';
-                    answer.filled(params.handle, 1);
+                    answer.filled(handle, 1);
                 }
-                Err(err) => answer.fail::<NetRead>(err.into()),
+                Err(err) => answer.fail::<StreamRead>(err.into()),
             },
             PumpState::Yielded { .. } => panic!("a request other than a read"),
             PumpState::Complete(output) => break output,
@@ -500,73 +453,20 @@ fn a_full_buffer_fails_the_read() {
     };
 
     let err = output.unwrap_err();
-    assert!(matches!(err, NetError::BufferFull(ReadBufferFull(2))));
-    assert_eq!(err.to_string(), "Network read buffer full");
+    assert!(matches!(err, StreamError::BufferFull(ReadBufferFull(2))));
 
     let source = err.source().map(ToString::to_string);
     assert_eq!(source.as_deref(), Some("Read buffer full at 2 bytes"));
 }
 
+/// `Answer::fail` answers any fallible request from its error alone; a
+/// request with no `Fallible` is answered with its own reply.
 #[test]
-fn other_errors_display_without_source() {
-    let timed_out = NetError::TimedOut;
-    assert_eq!(timed_out.to_string(), "Network request timed out");
-    assert!(timed_out.source().is_none());
-
-    let eof = NetError::Eof;
-    assert_eq!(eof.to_string(), "Stream ended before the read completed");
-    assert!(eof.source().is_none());
-}
-
-/// A failed chunk stops the write, whichever it is, a full one or the last
-/// short one: its error is the write's, the next chunk is never asked.
-#[test]
-fn a_failed_write_stops_at_its_chunk() {
-    use io_free::io::WRITE_CHUNK;
-
-    let message = vec![b'x'; 2 * WRITE_CHUNK + 10];
-    let pieces: [&[u8]; 1] = [&message];
-    let sizes = [WRITE_CHUNK, WRITE_CHUNK, 10];
-
-    for failing in 0..sizes.len() {
-        let coroutine = pin!(Io::<App>::new().write(Handle(0), &pieces));
-        let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
-        let mut asked = Vec::new();
-
-        let output = loop {
-            match pump.resume() {
-                PumpState::Yielded {
-                    request: ask,
-                    answer,
-                } => {
-                    let AppYield::Write(params) = ask else {
-                        panic!("expected a write");
-                    };
-                    asked.push(params.bytes.len());
-
-                    if asked.len() == failing + 1 {
-                        answer.fail::<NetWrite>(NetError::Interrupted);
-                    } else {
-                        answer.reply(AppOutput::Write(Ok(())));
-                    }
-                }
-                PumpState::Complete(output) => break output,
-            }
-        };
-
-        assert_eq!(asked, sizes[..=failing]);
-        assert!(matches!(output, Err(NetError::Interrupted)));
-    }
-}
-
-#[test]
-fn a_refused_connect_and_an_interrupted_sleep_reach_the_coroutine() {
+fn failures_of_every_kind_reach_the_coroutine() {
     let coroutine = async {
         let io = Io::<App>::new();
-        let connect = io
-            .connect(NetEndpoint::Unix("x".into()), NetProfile::default())
-            .await;
-        let upgrade = io.tls_upgrade(Handle(0), "x".into(), Vec::new()).await;
+        let connect = io.connect("x").await;
+        let upgrade = io.upgrade(Handle(0), "x".into()).await;
         let close = io.close(Handle(0)).await;
         let sleep = io.sleep(Duration::from_secs(1)).await;
         (connect, upgrade, close, sleep)
@@ -581,10 +481,10 @@ fn a_refused_connect_and_an_interrupted_sleep_reach_the_coroutine() {
                 request: ask,
                 answer,
             } => match ask {
-                AppYield::Connect(_) => answer.fail::<NetConnect>(NetError::TimedOut),
-                AppYield::TlsUpgrade(_) => answer.fail::<NetTlsUpgrade>(NetError::TimedOut),
-                AppYield::Close(_) => answer.fail::<NetClose>(NetError::TimedOut),
-                AppYield::Sleep(_) => answer.reply(AppOutput::Sleep(Err(TimeInterrupted))),
+                AppYield::Connect(_) => answer.fail::<StreamConnect>(StreamError::TimedOut),
+                AppYield::Upgrade(_) => answer.fail::<StreamUpgrade>(StreamError::TimedOut),
+                AppYield::Close(_) => answer.fail::<StreamClose>(StreamError::TimedOut),
+                AppYield::Sleep(_) => answer.reply(AppOutput::Sleep(Err(Interrupted))),
                 _ => panic!("unexpected request"),
             },
             PumpState::Complete(output) => break output,
@@ -592,12 +492,10 @@ fn a_refused_connect_and_an_interrupted_sleep_reach_the_coroutine() {
     };
 
     let (connect, upgrade, close, sleep) = output;
-    assert!(matches!(connect, Err(NetError::TimedOut)));
-    assert!(matches!(upgrade, Err(NetError::TimedOut)));
-    assert!(matches!(close, Err(NetError::TimedOut)));
-
-    let err = sleep.unwrap_err();
-    assert_eq!(err.to_string(), "Sleep interrupted by the host");
+    assert!(matches!(connect, Err(StreamError::TimedOut)));
+    assert!(matches!(upgrade, Err(StreamError::TimedOut)));
+    assert!(matches!(close, Err(StreamError::TimedOut)));
+    assert_eq!(sleep, Err(Interrupted));
 }
 
 /// The coroutine completes while its request is still in flight.
@@ -624,6 +522,8 @@ fn resume_after_completion() {
     let _ = pump.resume();
 }
 
+/// The pump forgets the stream as it hands the close out, whatever the
+/// host does with it.
 #[test]
 fn closing_a_stream_through_a_lent_buffer_forgets_its_bytes() {
     let mut buffer = ReadBuffer::new(8, 64);
@@ -638,35 +538,33 @@ fn closing_a_stream_through_a_lent_buffer_forgets_its_bytes() {
     assert!(buffer.is_empty());
 }
 
+/// A close failed by the host still forgets the stream's bytes and mark.
 #[test]
-fn a_large_write_is_split_in_chunks() {
-    use io_free::io::WRITE_CHUNK;
+fn a_failed_close_still_forgets_the_stream() {
+    let mut buffer = ReadBuffer::new(8, 64);
+    buffer.spare(Handle(0)).unwrap()[..2].copy_from_slice(b"ab");
+    buffer.filled(Handle(0), 2);
+    buffer.mark_out_of_step(Handle(0));
 
-    let message = vec![b'x'; 2 * WRITE_CHUNK + 10];
-    let coroutine = async {
-        let io = Io::<App>::new();
-        let (head, tail) = message.split_at(10);
-        io.write(Handle(0), &[head, b"", tail]).await.unwrap();
-        io.write(Handle(0), &[b"", b""]).await.unwrap();
-    };
+    let coroutine = pin!(Io::<App>::new().close(Handle(0)));
+    let mut pump = Pump::<App, _, _>::new(coroutine, &mut buffer);
 
-    let coroutine = pin!(coroutine);
-    let mut pump = Pump::<App, _, _>::new(coroutine, ReadBuffer::new(4, 4));
-    let mut chunks = Vec::new();
-
-    while let PumpState::Yielded {
-        request: ask,
+    let PumpState::Yielded {
+        request: AppYield::Close(Handle(0)),
         answer,
     } = pump.resume()
-    {
-        let AppYield::Write(params) = ask else {
-            panic!("expected a write");
-        };
-        chunks.push(params.bytes.len());
-        answer.reply(AppOutput::Write(Ok(())));
-    }
+    else {
+        panic!("the close did not reach the host");
+    };
+    answer.fail::<StreamClose>(StreamError::Interrupted);
 
-    assert_eq!(chunks, [WRITE_CHUNK, WRITE_CHUNK, 10]);
+    let PumpState::Complete(closed) = pump.resume() else {
+        panic!("coroutine still running");
+    };
+    assert!(matches!(closed, Err(StreamError::Interrupted)));
+    drop(pump);
+    assert!(buffer.is_empty());
+    assert!(!buffer.out_of_step(Handle(0)));
 }
 
 /// A reply an earlier read brought completes without a read: the host
@@ -725,7 +623,7 @@ fn read_until_on_an_ended_stream_fails_without_a_read() {
     let coroutine = Io::<App>::new().read_until(Handle(0), |_| None::<()>);
     let (out, asked) = host(coroutine, &mut buffer, b"");
 
-    assert!(matches!(out, Err(NetError::Eof)));
+    assert!(matches!(out, Err(StreamError::Eof)));
     assert!(asked.is_empty(), "asked {asked:?}");
 }
 
@@ -751,8 +649,8 @@ fn read_until_on_an_empty_buffer_reads_at_once() {
 
 vocab! {
     Local, LocalYield, LocalOutput {
-        Exec(ProcessExec),
-        Now(TimeNow),
+        Env(EnvGet),
+        Now(ClockNow),
     }
 }
 
@@ -762,11 +660,7 @@ fn a_vocabulary_without_reads_runs_over_no_buffer() {
     let coroutine = async {
         let io = Io::<Local>::new();
         let now = io.now().await;
-        let command = ProcessCommand {
-            argv: vec!["cat".into()],
-            stdin: b"hi".to_vec(),
-        };
-        (now, io.exec(command).await.stdout)
+        (now, io.env_get("USER").await)
     };
 
     let coroutine = pin!(coroutine);
@@ -776,20 +670,13 @@ fn a_vocabulary_without_reads_runs_over_no_buffer() {
         match pump.resume() {
             PumpState::Yielded { request, answer } => match request {
                 LocalYield::Now(()) => answer.reply(LocalOutput::Now(Duration::from_secs(3))),
-                LocalYield::Exec(command) => {
-                    let output = ProcessOutput {
-                        status: Some(0),
-                        stdout: command.stdin,
-                        stderr: Vec::new(),
-                    };
-                    answer.reply(LocalOutput::Exec(output));
-                }
+                LocalYield::Env(name) => answer.reply(LocalOutput::Env(Some(name))),
             },
             PumpState::Complete(output) => break output,
         }
     };
 
-    assert_eq!(output, (Duration::from_secs(3), b"hi".to_vec()));
+    assert_eq!(output, (Duration::from_secs(3), Some(String::from("USER"))));
 }
 
 /// A peek over no buffer sees no byte, on a stream that did not end.
@@ -815,26 +702,22 @@ fn a_read_over_no_buffer_fails_as_a_full_buffer() {
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBufferNone::default());
 
     let PumpState::Yielded {
-        request: AppYield::Read(params),
+        request: AppYield::Read(handle),
         mut answer,
     } = pump.resume()
     else {
         panic!("expected a read");
     };
-    assert_eq!(params.timeout, None);
-    let err = answer
-        .spare(params.handle)
-        .map(|spare| spare.len())
-        .unwrap_err();
+    let err = answer.spare(handle).map(|spare| spare.len()).unwrap_err();
     assert_eq!(err, ReadBufferFull(0));
-    answer.fail::<NetRead>(err.into());
+    answer.fail::<StreamRead>(err.into());
 
     let PumpState::Complete(output) = pump.resume() else {
         panic!("coroutine still running");
     };
     assert!(matches!(
         output,
-        Err(NetError::BufferFull(ReadBufferFull(0)))
+        Err(StreamError::BufferFull(ReadBufferFull(0)))
     ));
 }
 
@@ -847,17 +730,142 @@ fn an_end_of_stream_over_no_buffer_ends_the_read() {
     let mut pump = Pump::<App, _, _>::new(coroutine, ReadBufferNone::default());
 
     let PumpState::Yielded {
-        request: AppYield::Read(params),
+        request: AppYield::Read(handle),
         answer,
     } = pump.resume()
     else {
         panic!("expected a read");
     };
-    assert_eq!(params.timeout, None);
-    answer.filled(params.handle, 0);
+    answer.filled(handle, 0);
 
     let PumpState::Complete(output) = pump.resume() else {
         panic!("the read was asked again");
     };
-    assert!(matches!(output, Err(NetError::Eof)));
+    assert!(matches!(output, Err(StreamError::Eof)));
+}
+
+vocab! {
+    Push, PushYield, PushOutput {
+        Wait(StreamWait),
+    }
+}
+
+/// Answers each wait of `coroutine` with `bytes` on `handle`, as a message
+/// from a peer or as a stream's bytes.
+fn wake_with<F: Future>(
+    coroutine: F,
+    buffer: &mut ReadBuffers,
+    handle: Handle,
+    bytes: &[u8],
+    from: Option<SocketAddr>,
+) -> (F::Output, usize) {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Push, _, _>::new(coroutine, buffer);
+    let mut hosted = 0;
+
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: PushYield::Wait(watch),
+                mut answer,
+            } => {
+                assert!(watch.as_slice().contains(&handle));
+                hosted += 1;
+                answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                let now = Duration::from_secs(hosted as u64);
+
+                match from {
+                    Some(from) => answer.received(handle, from, bytes.len(), now),
+                    None => answer.streamed(handle, bytes.len(), now),
+                }
+            }
+            PumpState::Complete(output) => break output,
+        }
+    };
+
+    (output, hosted)
+}
+
+/// Waits twice on `handle` among others, consuming one byte of each wake.
+async fn wait_twice(io: Io<Push>, handle: Handle) -> Vec<(Option<Duration>, Vec<u8>, bool)> {
+    let mut seen = Vec::new();
+
+    for _ in 0..2 {
+        let watch = Watch::of(&[Handle(9), handle]);
+        let wake = io.wait(watch, |wake| match wake.woken {
+            Woken::Bytes {
+                handle: h,
+                mut view,
+            } => {
+                assert_eq!(h, handle);
+                let bytes = view.data().to_vec();
+                view.consume(1);
+                (wake.now, bytes, false)
+            }
+            Woken::Datagram {
+                handle: h,
+                mut view,
+                ..
+            } => {
+                assert_eq!(h, handle);
+                let bytes = view.data().to_vec();
+                view.consume(1);
+                (wake.now, bytes, true)
+            }
+        });
+
+        seen.push(wake.await.unwrap());
+    }
+
+    seen
+}
+
+/// A message the coroutine left unconsumed is dropped whole once seen, so
+/// each wait reaches the host and sees one message alone.
+#[test]
+fn a_message_seen_by_a_wait_is_dropped_whole() {
+    let mut buffer = ReadBuffers::new(8, 8);
+    let from = SocketAddr::from(([192, 0, 2, 1], 3478));
+    let io = Io::<Push>::new();
+
+    let (seen, hosted) = wake_with(
+        wait_twice(io, Handle(1)),
+        &mut buffer,
+        Handle(1),
+        b"abc",
+        Some(from),
+    );
+
+    let one = Some(Duration::from_secs(1));
+    let two = Some(Duration::from_secs(2));
+    assert_eq!(
+        seen,
+        [(one, b"abc".to_vec(), true), (two, b"abc".to_vec(), true)]
+    );
+    assert_eq!(hosted, 2);
+    assert!(buffer.view(Handle(1)).data().is_empty());
+}
+
+/// A stream's bytes the coroutine left stay unread: the next wait ends on
+/// them at once, answered by the pump without the host's clock.
+#[test]
+fn stream_bytes_left_by_a_wait_end_the_next_one() {
+    let mut buffer = ReadBuffers::new(8, 8);
+    let io = Io::<Push>::new();
+
+    let (seen, hosted) = wake_with(
+        wait_twice(io, Handle(1)),
+        &mut buffer,
+        Handle(1),
+        b"abc",
+        None,
+    );
+
+    let one = Some(Duration::from_secs(1));
+    assert_eq!(
+        seen,
+        [(one, b"abc".to_vec(), false), (None, b"bc".to_vec(), false)]
+    );
+    assert_eq!(hosted, 1);
+    assert_eq!(buffer.view(Handle(1)).data(), b"c");
 }

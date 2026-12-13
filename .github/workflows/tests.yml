@@ -18,6 +18,18 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
 
+  line:
+    name: the core names no request
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Refuse a request, a slot or a reply hook defined in src/
+        run: |
+          if grep -rnE '^\s*impl\b.*\b(Request|Fallible|Lend|Route)\s+for\b' src/; then
+            echo "io-free defines no request: move it to its domain crate"
+            exit 1
+          fi
+
   miri:
     name: miri (stacked and tree borrows)
     runs-on: ubuntu-latest

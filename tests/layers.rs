@@ -8,7 +8,7 @@
 //! answering reads and writes itself (a cipher) between plain relays.
 //!
 //! The peer answers a read past its last byte with
-//! [`NetError::Interrupted`] and counts it as a stall: on a real stream
+//! [`StreamError::Interrupted`] and counts it as a stall: on a real stream
 //! that read blocks forever. A host handing every read some bytes hides
 //! a layer waiting on a silent peer.
 
@@ -21,21 +21,26 @@ use std::{
 };
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
+    buffer::{Handle, HostBuffers, ReadBuffer, ReadBufferFull, ReadView},
     io::Io,
-    net::{tls::*, *},
     pump::{Pump, PumpState},
-    time::*,
     vocab,
 };
 
+use common::{
+    ClockSleep, Interrupted, StreamClose, StreamError, StreamRead, StreamUpgrade, StreamWrite,
+    TestAnswer, TestAsk,
+};
+
+mod common;
+
 vocab! {
     Lay, LayYield, LayOutput {
-        Read(NetRead),
-        Write(NetWrite),
-        Close(NetClose),
-        TlsUpgrade(NetTlsUpgrade),
-        Sleep(TimeSleep),
+        Read(StreamRead),
+        Write(StreamWrite),
+        Close(StreamClose),
+        Upgrade(StreamUpgrade),
+        Sleep(ClockSleep),
     }
 }
 
@@ -78,10 +83,10 @@ async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
                     let written = IO.write(params.handle, &[&bytes]).await;
                     answer.reply(LayOutput::Write(written));
                 }
-                LayYield::Read(params) => {
+                LayYield::Read(handle) => {
                     let decipher = |mut view: ReadView<'_>| {
                         let data = view.data();
-                        let spare = answer.spare(params.handle)?;
+                        let spare = answer.spare(handle)?;
                         let n = data.len().min(spare.len());
 
                         for (to, from) in spare.iter_mut().zip(&data[..n]) {
@@ -92,20 +97,21 @@ async fn xor<F: Future>(inner: Pin<&mut F>, key: u8) -> F::Output {
                         Ok::<_, ReadBufferFull>(n)
                     };
 
-                    let unread = IO.peek(params.handle, |view| !view.data().is_empty()).await;
+                    let unread = IO.peek(handle, |view| !view.data().is_empty()).await;
 
                     let n = match unread {
-                        true => Ok(IO.peek(params.handle, decipher).await),
+                        true => Ok(IO.peek(handle, decipher).await),
                         false => {
-                            let then = |reply: Result<ReadView<'_>, NetError>| reply.map(decipher);
-                            IO.r#yield::<NetRead, _, _>(params, then).await
+                            let then =
+                                |reply: Result<ReadView<'_>, StreamError>| reply.map(decipher);
+                            IO.r#yield::<StreamRead, _, _>(handle, then).await
                         }
                     };
 
                     match n {
-                        Ok(Ok(n)) => answer.filled(params.handle, n),
-                        Ok(Err(full)) => answer.fail::<NetRead>(full.into()),
-                        Err(err) => answer.fail::<NetRead>(err),
+                        Ok(Ok(n)) => answer.filled(handle, n),
+                        Ok(Err(full)) => answer.fail::<StreamRead>(full.into()),
+                        Err(err) => answer.fail::<StreamRead>(err),
                     }
                 }
                 ask => ask.forward(IO, answer).await,
@@ -132,7 +138,7 @@ fn peer<F: Future>(
     coroutine: F,
     incoming: &[u8],
     chunk: usize,
-    fault: Option<(usize, NetError)>,
+    fault: Option<(usize, StreamError)>,
 ) -> (F::Output, Peer) {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<Lay, _, _>::new(coroutine, ReadBuffer::new(4096, 4096));
@@ -151,20 +157,20 @@ fn peer<F: Future>(
                 };
 
                 match ask {
-                    LayYield::Read(params) => {
+                    LayYield::Read(handle) => {
                         peer.asked.push("read");
 
                         if let Some(err) = fault {
-                            answer.fail::<NetRead>(err);
+                            answer.fail::<StreamRead>(err);
                         } else if incoming.is_empty() {
                             peer.stalled += 1;
-                            answer.fail::<NetRead>(NetError::Interrupted);
+                            answer.fail::<StreamRead>(StreamError::Interrupted);
                         } else {
-                            let spare = answer.spare(params.handle).unwrap();
+                            let spare = answer.spare(handle).unwrap();
                             let n = chunk.min(incoming.len()).min(spare.len());
                             spare[..n].copy_from_slice(&incoming[..n]);
                             incoming.drain(..n);
-                            answer.filled(params.handle, n);
+                            answer.filled(handle, n);
                         }
                     }
                     LayYield::Write(params) => {
@@ -172,28 +178,27 @@ fn peer<F: Future>(
                         peer.written.extend(params.bytes);
 
                         match fault {
-                            Some(err) => answer.fail::<NetWrite>(err),
+                            Some(err) => answer.fail::<StreamWrite>(err),
                             None => answer.reply(LayOutput::Write(Ok(()))),
                         }
                     }
-                    LayYield::Close(handle) => {
+                    LayYield::Close(_) => {
                         peer.asked.push("close");
-                        answer.buffers().remove(handle);
 
                         match fault {
-                            Some(err) => answer.fail::<NetClose>(err),
+                            Some(err) => answer.fail::<StreamClose>(err),
                             None => answer.reply(LayOutput::Close(Ok(()))),
                         }
                     }
-                    LayYield::TlsUpgrade(_) => {
+                    LayYield::Upgrade(_) => {
                         peer.asked.push("upgrade");
-                        answer.reply(LayOutput::TlsUpgrade(Ok(())));
+                        answer.reply(LayOutput::Upgrade(Ok(())));
                     }
                     LayYield::Sleep(_) => {
                         peer.asked.push("sleep");
 
                         match fault {
-                            Some(_) => answer.reply(LayOutput::Sleep(Err(TimeInterrupted))),
+                            Some(_) => answer.reply(LayOutput::Sleep(Err(Interrupted))),
                             None => answer.reply(LayOutput::Sleep(Ok(()))),
                         }
                     }
@@ -207,7 +212,7 @@ fn peer<F: Future>(
 }
 
 /// Reads one line through `read_until`.
-async fn line(io: Io<Lay>) -> Result<Vec<u8>, NetError> {
+async fn line(io: Io<Lay>) -> Result<Vec<u8>, StreamError> {
     io.read_until(H, |mut view| {
         let data = view.data();
         let end = data.iter().position(|byte| *byte == b'\n')?;
@@ -227,7 +232,7 @@ fn data_riding_with_a_reply_crosses_two_layers() {
         let first = line(IO).await?;
         let unread = IO.peek(H, |view| view.data().len()).await;
         let second = line(IO).await?;
-        Ok::<_, NetError>((first, unread, second))
+        Ok::<_, StreamError>((first, unread, second))
     };
 
     let inner = pin!(inner);
@@ -251,7 +256,7 @@ fn a_cipher_between_relays_whatever_the_chunking() {
     for chunk in [1, 3, 64] {
         let inner = async {
             IO.write(H, &[b"EHLO\n"]).await?;
-            Ok::<_, NetError>((line(IO).await?, line(IO).await?))
+            Ok::<_, StreamError>((line(IO).await?, line(IO).await?))
         };
 
         let inner = pin!(inner);
@@ -275,23 +280,21 @@ fn a_cipher_between_relays_whatever_the_chunking() {
 #[test]
 fn failures_cross_three_layers_and_stop_there() {
     let errors = [
-        NetError::Interrupted,
-        NetError::TimedOut,
-        NetError::Eof,
-        NetError::failed(io::Error::other("reset")),
+        StreamError::Interrupted,
+        StreamError::TimedOut,
+        StreamError::Eof,
+        StreamError::failed(io::Error::other("reset")),
     ];
 
     for err in errors {
         for at in 0..4 {
             let inner = async {
                 IO.write(H, &[b"x"]).await?;
-                let timeout = Duration::from_secs(1);
-                let data = IO.read_timeout(H, timeout, |view| view.data().to_vec());
-                let data = data.await?;
+                let data = IO.read(H, |view| view.data().to_vec()).await?;
                 IO.close(H).await?;
                 let slept = IO.sleep(Duration::from_secs(1)).await;
-                slept.map_err(|_| NetError::Interrupted)?;
-                Ok::<_, NetError>(data)
+                slept.map_err(|_| StreamError::Interrupted)?;
+                Ok::<_, StreamError>(data)
             };
 
             let inner = pin!(inner);
@@ -309,7 +312,7 @@ fn failures_cross_three_layers_and_stop_there() {
 
             let got = out.unwrap_err();
             let expected = match at {
-                3 => NetError::Interrupted,
+                3 => StreamError::Interrupted,
                 _ => err.clone(),
             };
             assert_eq!(

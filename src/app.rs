@@ -10,18 +10,15 @@
 //!
 //! ```rust,ignore
 //! pub type Module<'a> = NetModule<'a>;
-//! pub type Slot = io_free::slot::Net;
+//! pub type Slot = io_net::NetSlot;
 //! ```
 //!
 //! A module may answer through a coroutine of its own ([`Serve::front`]),
 //! run in a nested pump dispatched by the same catalogue over the read
 //! buffers lent by the outer answer. Every request goes through its
 //! module's front, at any depth: a front asks a lower request its module
-//! serves plainly, such as [`NetOpen`] for a [`NetConnect`], never the one
-//! it fronts, or it nests itself until the stack overflows.
-//!
-//! [`NetConnect`]: crate::net::connect::NetConnect
-//! [`NetOpen`]: crate::net::connect::NetOpen
+//! serves plainly, such as io-net's `NetOpen` for a `NetConnect`, never the
+//! one it fronts, or it nests itself until the stack overflows.
 
 use core::future::{Future, Pending};
 
@@ -38,8 +35,7 @@ pub const READ_LIMIT: usize = 1024 * 1024;
 
 /// A module of a catalogue, filling the slot exported beside it as `Slot`.
 pub trait Module<'a>: Sized {
-    /// What it serves: a request, or a group such as
-    /// [`Net`](crate::net::Net).
+    /// What it serves: a request, or a group such as io-net's `Net`.
     type Vocab: Vocab;
 
     /// What it is built from: `Arc<View>` for a view the application's
@@ -167,12 +163,13 @@ pub trait Slot<S>: Vocab {
 /// Each path names a Rust module exporting `Module<'a>` and `Slot`.
 /// Generates `App<'a>` (the modules and the read buffers), `AppModules`,
 /// the vocabulary `AppVocab` with its sums `AppYield` and `AppOutput`,
-/// `App::new(&config)`, `App::close` and `Run` for `App`.
+/// `App::new(&config)` and `Run` for `App`. A stream is closed by running
+/// its close, `app.run(|io| io.close(handle))`: the pump forgets its buffer.
 ///
 /// ```rust,ignore
 /// io_free::app! {
-///     net: io_free_hosts::net::std;
-///     env: io_free_hosts::env::std;
+///     net: io_net_std;
+///     env: io_env_std;
 /// }
 /// ```
 #[macro_export]
@@ -220,7 +217,7 @@ macro_rules! app {
             type Yield = AppYield;
             type Output<'o> = AppOutput<'o>;
 
-            fn unread_handles(ask: &AppYield) -> &[$crate::net::Handle] {
+            fn unread_handles(ask: &AppYield) -> &[$crate::buffer::Handle] {
                 match ask {
                     $(
                         AppYield::$f(ask) => <
@@ -231,7 +228,7 @@ macro_rules! app {
                 }
             }
 
-            fn handles(ask: &AppYield) -> &[$crate::net::Handle] {
+            fn handles(ask: &AppYield) -> &[$crate::buffer::Handle] {
                 match ask {
                     $(
                         AppYield::$f(ask) => <
@@ -242,7 +239,7 @@ macro_rules! app {
                 }
             }
 
-            fn closes(ask: &AppYield) -> ::core::option::Option<$crate::net::Handle> {
+            fn closes(ask: &AppYield) -> ::core::option::Option<$crate::buffer::Handle> {
                 match ask {
                     $(
                         AppYield::$f(ask) => <
@@ -255,14 +252,14 @@ macro_rules! app {
 
             fn refuse(
                 ask: &AppYield,
-                err: $crate::net::NetError,
+                why: $crate::pump::Refused,
             ) -> ::core::option::Option<AppOutput<'static>> {
                 match ask {
                     $(
                         AppYield::$f(ask) => <
                             $crate::app::VocabOf<'static, $($p)::+::Module<'static>>
                                 as $crate::vocab::Vocab
-                        >::refuse(ask, err).map(AppOutput::$f),
+                        >::refuse(ask, why).map(AppOutput::$f),
                     )+
                 }
             }
@@ -401,22 +398,6 @@ macro_rules! app {
         }
     };
     (@blocking $($f:ident : $($p:ident)::+ ;)+) => {
-        impl<'a> App<'a> {
-            /// Closes a stream and forgets its buffer, clearing its
-            /// out-of-step mark even when the host failed to close it.
-            pub fn close(
-                &mut self,
-                handle: $crate::net::Handle,
-            ) -> ::core::result::Result<(), $crate::net::NetError>
-            where
-                for<'x> AppVocab: $crate::vocab::Yields<$crate::net::NetClose>,
-            {
-                let closed = $crate::run::Run::run(self, |io| io.close(handle));
-                $crate::buffer::HostBuffers::remove(&mut self.buffers, handle);
-                closed
-            }
-        }
-
         impl<'a> AppModules<'a> {
             fn dispatch(
                 &mut self,
@@ -495,20 +476,6 @@ macro_rules! app {
     };
     (@async $($f:ident : $($p:ident)::+ ;)+) => {
         impl<'a> App<'a> {
-            /// Closes a stream and forgets its buffer, clearing its
-            /// out-of-step mark even when the host failed to close it.
-            pub async fn close(
-                &mut self,
-                handle: $crate::net::Handle,
-            ) -> ::core::result::Result<(), $crate::net::NetError>
-            where
-                for<'x> AppVocab: $crate::vocab::Yields<$crate::net::NetClose>,
-            {
-                let closed = $crate::run::RunAsync::run(self, |io| io.close(handle)).await;
-                $crate::buffer::HostBuffers::remove(&mut self.buffers, handle);
-                closed
-            }
-
             async fn pump<T>(
                 &mut self,
                 coroutine: ::core::pin::Pin<
@@ -627,14 +594,14 @@ macro_rules! app {
 /// Declares an application's flat catalogue as [`app!`](crate::app!) does,
 /// run asynchronously ([`RunAsync`](crate::run::RunAsync)).
 ///
-/// Every module implements [`ServeAsync`]. `App::close` is an `async fn`,
+/// Every module implements [`ServeAsync`],
 /// and each front run is boxed once: the nested dispatch is a recursive
 /// future.
 ///
 /// ```rust,ignore
 /// io_free::app_async! {
-///     net: io_free_hosts::net::tokio;
-///     env: io_free_hosts::env::std;
+///     net: io_net_tokio;
+///     env: io_env_std;
 /// }
 /// ```
 #[macro_export]

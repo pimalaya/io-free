@@ -4,43 +4,42 @@
 //! that sends each reply once and then waits, as a socket does.
 
 use std::{
-    error::Error,
     future::Future,
     pin::{Pin, pin},
 };
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer},
+    buffer::{Handle, HostBuffers, ReadBuffer},
     forward::Relay,
     io::Io,
-    net::{tls::*, *},
     pump::{Pump, PumpState},
     vocab,
     vocab::Vocab,
 };
 
-/// The certificate name every upgrade asks, which the peer checks arrives
-/// through the layers as asked.
-const TARGET: &str = "smtp.example.org";
+use common::{StreamError, StreamRead, StreamUpgrade, StreamWrite, TestAnswer, TestAsk};
 
-/// The ALPN protocol every upgrade offers, checked the same way.
-const ALPN: &str = "smtp";
+mod common;
+
+/// The name every upgrade asks, which the peer checks arrives through the
+/// layers as asked.
+const TARGET: &str = "smtp.example.org";
 
 const IO: Io<Lay> = Io::new();
 const H: Handle = Handle(0);
 
 vocab! {
     Lay, LayYield, LayOutput {
-        Read(NetRead),
-        Write(NetWrite),
-        TlsUpgrade(NetTlsUpgrade),
+        Read(StreamRead),
+        Write(StreamWrite),
+        Upgrade(StreamUpgrade),
     }
 }
 
 vocab! {
     Lines, LinesYield, LinesOutput {
-        Read(NetRead),
-        Write(NetWrite),
+        Read(StreamRead),
+        Write(StreamWrite),
     }
 }
 
@@ -104,26 +103,25 @@ fn peer<F: Future>(coroutine: F, incoming: &[u8], chunk: usize) -> (F::Output, P
                 LayYield::Read(_) if incoming.is_empty() => {
                     peer.asked.push("read");
                     peer.stalled += 1;
-                    answer.fail::<NetRead>(NetError::Interrupted);
+                    answer.fail::<StreamRead>(StreamError::Interrupted);
                 }
-                LayYield::Read(params) => {
+                LayYield::Read(handle) => {
                     peer.asked.push("read");
-                    let spare = answer.spare(params.handle).unwrap();
+                    let spare = answer.spare(handle).unwrap();
                     let n = chunk.min(incoming.len()).min(spare.len());
                     spare[..n].copy_from_slice(&incoming[..n]);
                     incoming.drain(..n);
-                    answer.filled(params.handle, n);
+                    answer.filled(handle, n);
                 }
                 LayYield::Write(params) => {
                     peer.asked.push("write");
                     peer.written.extend(params.bytes);
                     answer.reply(LayOutput::Write(Ok(())));
                 }
-                LayYield::TlsUpgrade(params) => {
+                LayYield::Upgrade(params) => {
                     assert_eq!(params.host, TARGET);
-                    assert_eq!(params.alpn, [ALPN]);
                     peer.asked.push("upgrade");
-                    answer.reply(LayOutput::TlsUpgrade(Ok(())));
+                    answer.reply(LayOutput::Upgrade(Ok(())));
                 }
             },
             PumpState::Complete(output) => break output,
@@ -134,7 +132,7 @@ fn peer<F: Future>(coroutine: F, incoming: &[u8], chunk: usize) -> (F::Output, P
 }
 
 /// Reads one line through `read_until`.
-async fn line(io: Io<Lay>) -> Result<Vec<u8>, NetError> {
+async fn line(io: Io<Lay>) -> Result<Vec<u8>, StreamError> {
     io.read_until(H, |mut view| {
         let data = view.data();
         let end = data.iter().position(|byte| *byte == b'\n')?;
@@ -188,7 +186,7 @@ fn three_layers_deep_lose_nothing_whatever_the_chunking() {
 
             lines.push(line(IO).await?);
             lines.push(line(IO).await?);
-            Ok::<_, NetError>(lines)
+            Ok::<_, StreamError>(lines)
         };
 
         let inner = pin!(inner);
@@ -205,23 +203,25 @@ fn three_layers_deep_lose_nothing_whatever_the_chunking() {
     }
 }
 
-/// Reads a line, then upgrades the stream, then reads what comes over
-/// TLS.
-async fn line_then_upgrade(io: Io<Lay>) -> Result<Vec<u8>, NetError> {
+/// Reads a line, then upgrades the stream, then reads what comes over the
+/// upgraded stream.
+async fn line_then_upgrade(io: Io<Lay>) -> Result<Vec<u8>, StreamError> {
     line(io).await?;
-    io.tls_upgrade(H, TARGET.into(), vec![ALPN.into()]).await?;
+    io.upgrade(H, TARGET.into()).await?;
     io.read(H, |view| view.data().to_vec()).await
 }
 
 /// How many unread bytes refused the upgrade, if `err` is that refusal.
-fn refused(err: &NetError) -> Option<usize> {
-    let unread = err.source()?.downcast_ref::<TlsUpgradeUnread>()?;
-    Some(unread.0)
+fn refused(err: &StreamError) -> Option<usize> {
+    match err {
+        StreamError::Unread(unread) => Some(*unread),
+        _ => None,
+    }
 }
 
-/// Plaintext the peer sent past the line, read with it and left unread,
-/// would be read as if it came over TLS: the upgrade is refused before
-/// the host sees it.
+/// Bytes the peer sent past the line, read with it and left unread, would
+/// be read as if they came after the upgrade: it is refused before the host
+/// sees it.
 #[test]
 fn an_upgrade_over_unread_bytes_is_refused() {
     let (out, peer) = peer(line_then_upgrade(IO), b"220\nEVIL", 4096);
@@ -254,7 +254,7 @@ fn a_clean_upgrade_crosses_the_layers() {
 
     assert_eq!(peer.asked, ["read", "upgrade", "read"]);
     assert_eq!(peer.stalled, 1);
-    assert!(matches!(out, Err(NetError::Interrupted)), "{out:?}");
+    assert!(matches!(out, Err(StreamError::Interrupted)), "{out:?}");
 }
 
 /// The end of the stream below, after the last bytes, reaches the inner
@@ -275,14 +275,14 @@ fn the_end_of_the_stream_crosses_the_layers() {
                 request: ask,
                 mut answer,
             } => {
-                let LayYield::Read(params) = ask else {
+                let LayYield::Read(handle) = ask else {
                     panic!("unexpected request");
                 };
 
                 reads += 1;
                 let bytes: &[u8] = if reads == 1 { b"one\ntw" } else { b"" };
-                answer.spare(params.handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
-                answer.filled(params.handle, bytes.len());
+                answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                answer.filled(handle, bytes.len());
             }
             PumpState::Complete(output) => break output,
         }
@@ -290,7 +290,7 @@ fn the_end_of_the_stream_crosses_the_layers() {
 
     let (first, second) = output;
     assert_eq!(first.unwrap(), b"one");
-    assert!(matches!(second, Err(NetError::Eof)), "{second:?}");
+    assert!(matches!(second, Err(StreamError::Eof)), "{second:?}");
     assert_eq!(reads, 2);
 }
 

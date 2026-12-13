@@ -10,30 +10,26 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use io_free::{
-    io::Io,
-    net::connect::{NetEndpoint, NetProfile},
-    run::Run,
-};
+use io_free::{io::Io, run::Run};
+
+use common::TestAsk;
+
+mod common;
 
 /// The echo protocol: a line out, the same line back.
 mod echo {
-    use io_free::{
-        io::Io,
-        net::{
-            connect::{NetEndpoint, NetProfile},
-            *,
-        },
-    };
+    use io_free::{buffer::Handle, io::Io};
+
+    use crate::common::{StreamError, StreamIo, TestAsk};
 
     /// What the echo commands ask.
-    pub trait EchoIo: NetIo {}
+    pub trait EchoIo: StreamIo {}
 
-    impl<V: NetIo> EchoIo for V {}
+    impl<V: StreamIo> EchoIo for V {}
 
     /// Opens an echo session.
-    pub async fn echo_open<V: EchoIo>(io: Io<V>, path: String) -> Result<Handle, NetError> {
-        io.connect(NetEndpoint::Unix(path), NetProfile(0)).await
+    pub async fn echo_open<V: EchoIo>(io: Io<V>, path: String) -> Result<Handle, StreamError> {
+        io.connect(&path).await
     }
 
     /// Sends `line`, reads it back.
@@ -41,7 +37,7 @@ mod echo {
         io: Io<V>,
         handle: Handle,
         line: String,
-    ) -> Result<String, NetError> {
+    ) -> Result<String, StreamError> {
         io.write(handle, &[line.as_bytes(), b"\n"]).await?;
 
         io.read_until(handle, |mut view| {
@@ -65,40 +61,39 @@ mod echo {
         |io|
 
         /// Opens a session on the socket at `path`.
-        fn echo_open(path: String) -> Result<Handle, NetError> {
+        fn echo_open(path: String) -> Result<Handle, StreamError> {
             echo_open(io, path)
         }
 
         /// Says `line` and hears it back.
-        fn echo_say(handle: Handle, line: String) -> Result<String, NetError> {
+        fn echo_say(handle: Handle, line: String) -> Result<String, StreamError> {
             echo_say(io, handle, line)
         }
     }
 }
 
 /// A peer echoing every line, served blocking and asynchronously.
-mod net_echo {
+mod stream_echo {
     use io_free::{
         app::{self, Serve, ServeAsync},
-        buffer::HostBuffers,
-        net::{
-            connect::{NetConnect, NetOpen},
-            *,
-        },
+        buffer::{Handle, HostBuffers},
         pump::Answer,
-        slot,
         vocab::Yields,
+    };
+
+    use crate::common::{
+        Stream, StreamConnect, StreamIo, StreamSlot, StreamWrite, StreamYield, TestAnswer,
     };
 
     /// The lines written and not echoed yet.
     #[derive(Default)]
-    pub struct NetEcho {
+    pub struct StreamEcho {
         pending: Vec<u8>,
         pub opened: Vec<u32>,
     }
 
-    impl app::Module<'_> for NetEcho {
-        type Vocab = Net;
+    impl app::Module<'_> for StreamEcho {
+        type Vocab = Stream;
         type View = ();
 
         fn new((): ()) -> Self {
@@ -106,51 +101,51 @@ mod net_echo {
         }
     }
 
-    impl<V: NetIo + Yields<NetOpen>> Serve<Net, V> for NetEcho {
-        fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
+    impl<V: StreamIo> Serve<Stream, V> for StreamEcho {
+        fn serve<B: HostBuffers>(&mut self, ask: StreamYield, mut answer: Answer<'_, V, B>) {
             match ask {
-                NetYield::Connect(_) => {
+                StreamYield::Connect(_) => {
                     let handle = Handle(self.opened.len() as u32 + 1);
                     self.opened.push(handle.0);
-                    answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle)));
+                    answer.reply(<V as Yields<StreamConnect>>::reply(Ok(handle)));
                 }
-                NetYield::Write(params) => {
+                StreamYield::Write(params) => {
                     self.pending.extend(params.bytes);
-                    answer.reply(<V as Yields<NetWrite>>::reply(Ok(())));
+                    answer.reply(<V as Yields<StreamWrite>>::reply(Ok(())));
                 }
-                NetYield::Read(params) => {
+                StreamYield::Read(handle) => {
                     let n = self.pending.len();
-                    answer.spare(params.handle).unwrap()[..n].copy_from_slice(&self.pending);
+                    answer.spare(handle).unwrap()[..n].copy_from_slice(&self.pending);
                     self.pending.clear();
-                    answer.filled(params.handle, n);
+                    answer.filled(handle, n);
                 }
                 _ => panic!("unexpected stream request"),
             }
         }
     }
 
-    impl<V: NetIo + Yields<NetOpen>> ServeAsync<Net, V> for NetEcho {
-        async fn serve<B: HostBuffers>(&mut self, ask: NetYield, answer: Answer<'_, V, B>) {
+    impl<V: StreamIo> ServeAsync<Stream, V> for StreamEcho {
+        async fn serve<B: HostBuffers>(&mut self, ask: StreamYield, answer: Answer<'_, V, B>) {
             Serve::serve(self, ask, answer)
         }
     }
 
     /// The module the catalogues read.
-    pub type Module<'a> = NetEcho;
+    pub type Module<'a> = StreamEcho;
 
     /// Its slot.
-    pub type Slot = slot::Net;
+    pub type Slot = StreamSlot;
 }
 
 mod blocking {
     io_free::app! {
-        net: crate::net_echo;
+        stream: crate::stream_echo;
     }
 }
 
 mod futures {
     io_free::app_async! {
-        net: crate::net_echo;
+        stream: crate::stream_echo;
     }
 }
 
@@ -175,7 +170,7 @@ fn a_library_command_runs_on_a_blocking_catalogue() {
     let heard = app.echo_say(handle, String::from("hello")).unwrap();
 
     assert_eq!(heard, "hello");
-    assert_eq!(app.modules.net.opened, [1]);
+    assert_eq!(app.modules.stream.opened, [1]);
 }
 
 #[test]
@@ -186,7 +181,7 @@ fn a_library_command_runs_on_an_async_catalogue() {
     let heard = block_on(app.echo_say(handle, String::from("hello"))).unwrap();
 
     assert_eq!(heard, "hello");
-    assert_eq!(app.modules.net.opened, [1]);
+    assert_eq!(app.modules.stream.opened, [1]);
 }
 
 /// A command and the same coroutine run by hand go through the same
@@ -197,11 +192,10 @@ fn a_command_runs_as_the_runner_would_run_it() {
     let handle = app.echo_open(String::from("/run/echo")).unwrap();
 
     let by_hand = app.run(|io: Io<blocking::AppVocab>| async move {
-        let to = NetEndpoint::Unix(String::from("/run/echo"));
-        let second = io.connect(to, NetProfile(0)).await?;
+        let second = io.connect("/run/echo").await?;
         echo::echo_say(io, second, String::from("again")).await
     });
 
     assert_eq!(by_hand.unwrap(), "again");
-    assert_eq!(app.modules.net.opened, [handle.0, 2]);
+    assert_eq!(app.modules.stream.opened, [handle.0, 2]);
 }

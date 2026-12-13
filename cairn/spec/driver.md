@@ -19,27 +19,12 @@ A resume SHALL poll the future once. A future pending SHALL have put exactly one
 
 ### Requirement: Requests own their data, replies borrow
 
-A request SHALL own its data and outlive nothing of the coroutine, so the host MAY keep it as long as it likes. A write SHALL carry at most `WRITE_CHUNK` bytes, larger writes being split into several requests. `Io::write` SHALL allocate each chunk once, at its final size, after the previous chunk was answered. `Io::write_owned` SHALL hand a buffer of at most `WRITE_CHUNK` bytes to the host as is, without copying it. A reply MAY borrow the host's buffers and SHALL NOT outlive the closure seeing it.
-
-#### Scenario: A large message written
-- GIVEN a coroutine writing a message larger than `WRITE_CHUNK`
-- WHEN the host answers each write
-- THEN it receives the message in chunks of at most `WRITE_CHUNK` bytes, and no more than one chunk is copied at a time
-
-#### Scenario: A message written in many pieces
-- GIVEN a coroutine writing a message larger than `WRITE_CHUNK` split into many pieces
-- WHEN the host answers each write
-- THEN each chunk was allocated once, with a capacity equal to its length, and no chunk was reallocated
-
-#### Scenario: An owned buffer written
-- GIVEN a coroutine writing a buffer of its own of at most `WRITE_CHUNK` bytes with `Io::write_owned`
-- WHEN the host receives the request
-- THEN it holds that very buffer, and nothing was allocated
+A request SHALL own its data and outlive nothing of the coroutine, so the host MAY keep it as long as it likes. A reply MAY borrow the host's buffers and SHALL NOT outlive the closure seeing it.
 
 #### Scenario: A request abandoned within its poll
-- GIVEN a coroutine polling a write once, then dropping or leaking it and its buffer within the same poll
+- GIVEN a coroutine polling a request that carries a buffer once, then dropping or leaking it within the same poll
 - WHEN the host receives the request
-- THEN it reads the bytes the coroutine wrote, never freed memory
+- THEN it reads the bytes the coroutine put in it, never freed memory
 
 ### Requirement: Misuse panics, never corrupts
 
@@ -84,16 +69,12 @@ Only the driver SHALL build a waker leading to a slot, valid for its own poll on
 - WHEN it is resumed again
 - THEN it panics with "resumed after completion"
 
-### Requirement: No request but a write allocates
+### Requirement: The driver and the pump allocate nothing
 
-Driving a request through the driver and the pump SHALL allocate nothing once the host's buffers exist, whatever the request: reads, peeks, waits, clock and sleep requests. A write SHALL allocate its chunks and nothing else; a datagram sent with its buffer handed back SHALL allocate nothing. A layer forwarding requests SHALL allocate nothing of its own: a forwarded read or datagram is copied into the layer's buffer, a forwarded write's chunk goes down as it is.
+Driving a request through the driver and the pump SHALL allocate nothing once the host's buffers exist, whatever the request, a peek, a lent read, a viewed answer and a refusal included: what a request carries is its own crate's allocation. A layer SHALL allocate nothing of its own as it forwards, `forward::copy` copying into the layer's buffer.
 
 #### Scenario: A thousand exchanges
-- GIVEN a coroutine reading, peeking and asking the clock a thousand times, then writing a thousand times, directly or through a layer
+- GIVEN a coroutine asking a test read, a peek and a test clock a thousand times each, directly or through a layer
 - WHEN its host answers each request
-- THEN the reads, peeks and clock requests allocate nothing, and each write allocates once
+- THEN nothing is allocated once the buffers exist
 
-#### Scenario: A thousand datagrams
-- GIVEN a coroutine echoing a thousand datagrams from one send buffer, directly or through a layer
-- WHEN its host answers each wait with a datagram and hands each send buffer back
-- THEN nothing is allocated but the send buffer, once

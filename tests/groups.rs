@@ -1,7 +1,8 @@
 //! # Groups through layers
 //!
 //! Layers over vocabularies embedding a group: the group's own `forward`
-//! passes its requests down from any vocabulary embedding it.
+//! passes its requests down from any vocabulary embedding it, the group
+//! defined outside io-free (tests/common).
 
 use std::{
     future::Future,
@@ -10,24 +11,26 @@ use std::{
 };
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     io::Io,
-    net::{connect::*, *},
     pump::{Pump, PumpState},
-    time::*,
     vocab,
 };
 
+use common::{ClockNow, StreamOutput, StreamYield, TestAnswer, TestAsk};
+
+mod common;
+
 vocab! {
     App, AppYield, AppOutput {
-        Net(group io_free::net_group),
-        Now(TimeNow),
+        Stream(group crate::stream_group),
+        Now(ClockNow),
     }
 }
 
 vocab! {
     Bytes, BytesYield, BytesOutput {
-        Net(group io_free::net_group),
+        Stream(group crate::stream_group),
     }
 }
 
@@ -43,7 +46,7 @@ async fn frozen<F: Future>(inner: Pin<&mut F>) -> F::Output {
                 request: ask,
                 answer,
             } => match ask {
-                AppYield::Net(ask) => ask.forward(Io::<Bytes>::new(), answer).await,
+                AppYield::Stream(ask) => ask.forward(Io::<Bytes>::new(), answer).await,
                 AppYield::Now(()) => answer.reply(AppOutput::Now(Duration::from_secs(42))),
             },
             PumpState::Complete(output) => break output,
@@ -55,10 +58,7 @@ async fn frozen<F: Future>(inner: Pin<&mut F>) -> F::Output {
 fn a_group_forwards_from_a_vocabulary_embedding_it() {
     let inner = async {
         let io = Io::<App>::new();
-        let handle = io
-            .connect(NetEndpoint::Unix("x".into()), NetProfile::default())
-            .await
-            .unwrap();
+        let handle = io.connect("x").await.unwrap();
         io.write(handle, &[b"ping\n"]).await.unwrap();
         let line = io.read_until(handle, |mut view| {
             let data = view.data();
@@ -81,18 +81,18 @@ fn a_group_forwards_from_a_vocabulary_embedding_it() {
                 request: ask,
                 mut answer,
             } => match ask {
-                BytesYield::Net(NetYield::Connect(_)) => {
-                    answer.reply(BytesOutput::Net(NetOutput::Connect(Ok(Handle(1)))));
+                BytesYield::Stream(StreamYield::Connect(_)) => {
+                    answer.reply(BytesOutput::Stream(StreamOutput::Connect(Ok(Handle(1)))));
                 }
-                BytesYield::Net(NetYield::Write(params)) => {
+                BytesYield::Stream(StreamYield::Write(params)) => {
                     written.extend(params.bytes);
-                    answer.reply(BytesOutput::Net(NetOutput::Write(Ok(()))));
+                    answer.reply(BytesOutput::Stream(StreamOutput::Write(Ok(()))));
                 }
-                BytesYield::Net(NetYield::Read(params)) => {
-                    answer.spare(params.handle).unwrap()[..5].copy_from_slice(b"pong\n");
-                    answer.filled(params.handle, 5);
+                BytesYield::Stream(StreamYield::Read(handle)) => {
+                    answer.spare(handle).unwrap()[..5].copy_from_slice(b"pong\n");
+                    answer.filled(handle, 5);
                 }
-                BytesYield::Net(_) => panic!("unexpected request"),
+                BytesYield::Stream(_) => panic!("unexpected request"),
             },
             PumpState::Complete(output) => break output,
         }

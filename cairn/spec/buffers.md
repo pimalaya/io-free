@@ -33,12 +33,14 @@ Bytes a coroutine did not consume SHALL stay in the buffer for the next coroutin
 
 ### Requirement: A run dropped mid-command is told
 
-A pump dropped once resumed and before its coroutine completed (an async host's timeout or `select`, a blocking host returning early, a panic unwinding through it) SHALL mark out of step every open stream its run touched and did not close (`HostBuffers::mark_out_of_step`); a pump never resumed or completed SHALL mark nothing. A pump nested in a live pump's answer over the same buffers SHALL run as usual. A request on a stream out of step (`HostBuffers::out_of_step`) SHALL be answered by the pump itself, unseen by the host, with `NetError::Failed` whose source is `NetOutOfStep`, and a peek on it SHALL be lent no byte; requests on other streams, connects and closes SHALL go through. A request SHALL name the streams it touches (`Request::handles`), the one it closes (`Request::closes`) and its refusal (`Request::refuse`), none by default and implemented by every network request; `vocab!` SHALL delegate to them, groups included. A run SHALL track at most `RUN_STREAMS` (8) open streams without allocating: a request on one more SHALL be refused with `NetTooManyStreams` as source until the run closes one. Removing a stream (`HostBuffers::remove`), as a host closing it does, SHALL clear its mark. A future leaked instead of dropped (`mem::forget`) never drops its pump, so it marks nothing.
+A pump dropped once resumed and before its coroutine completed (an async host's timeout or `select`, a blocking host returning early, a panic unwinding through it) SHALL mark out of step every open stream its run touched and did not close (`HostBuffers::mark_out_of_step`); a pump never resumed or completed SHALL mark nothing. A pump nested in a live pump's answer over the same buffers SHALL run as usual. A request on a stream out of step (`HostBuffers::out_of_step`) SHALL be answered by the pump itself, unseen by the host, with the request's refusal (`Request::refuse`) carrying `Refused::OutOfStep`, and a peek on it SHALL be lent no byte; requests on other streams, opens and closes SHALL go through. A request SHALL name the streams it touches (`Request::handles`), the one it closes (`Request::closes`) and its refusal, none by default; `vocab!` and `app!` SHALL delegate to them, groups included. A run SHALL track at most `RUN_STREAMS` (8) open streams without allocating: a request on one more SHALL be refused with `Refused::TooManyStreams` until the run closes one.
+
+A request closing a stream SHALL make the pump forget that stream's buffer and mark (`HostBuffers::remove`) as it hands the request out, whatever the host answers. Buffers keeping one buffer and one mark for every stream (`ReadBuffer`, `ReadBufferNone`) SHALL forget them at the close of any stream: a host with several streams lends per-stream buffers (`ReadBuffers`). A host minting again the number of a stream it dropped on its own SHALL remove it first. A future leaked instead of dropped (`mem::forget`) never drops its pump, so it marks nothing.
 
 #### Scenario: A command timed out by the host
 - GIVEN an async host lending its buffer to each run, and a command whose reply has not come
 - WHEN the host drops the future of that run, then the reply comes, then it runs another command on that stream
-- THEN the second command fails with `NetOutOfStep` before anything is written or read, and the reply stays on the wire
+- THEN the second command is refused with `Refused::OutOfStep` before anything is written or read, and the reply stays on the wire
 
 #### Scenario: A run dropped on one stream of two
 - GIVEN a run reading on stream 1 while stream 2 is open
@@ -61,27 +63,27 @@ A pump dropped once resumed and before its coroutine completed (an async host's 
 - THEN that stream is out of step
 
 #### Scenario: A stream closed
-- GIVEN a stream out of step
-- WHEN the session closes it, its buffer removed
-- THEN its mark is gone and a run on a stream of that number runs
+- GIVEN a stream out of step, holding unread bytes
+- WHEN a session asks its close and the host fails it
+- THEN the stream's bytes and mark are gone, and a run on a stream of that number reaches the host
 
 #### Scenario: Too many streams in one run
 - GIVEN a run that already touched `RUN_STREAMS` open streams
 - WHEN it asks a request on one more
-- THEN the request is refused with `NetTooManyStreams`, until the run closes a stream
+- THEN the request is refused with `Refused::TooManyStreams`, until the run closes a stream
 
 ### Requirement: A coroutine peeks at bytes it already holds
 
-`Io::peek` SHALL lend the unread bytes of a stream without reading any, and the request SHALL never reach the host: the pump answers it from its buffers. `Io::read_until` SHALL look at the unread bytes first, in the same request: the pump SHALL lend them when there are some or the stream ended, and SHALL otherwise hand the read to the host at once, spending no resume on an empty buffer.
+`Io::peek` SHALL lend the unread bytes of a stream without reading any, and the request SHALL never reach the host: the pump answers it from its buffers. A peek-or-read (`driver::PeekOrRead`, over a `Lend` request) SHALL look at the unread bytes first, in the same request: the pump SHALL lend them when there are some or the stream ended, and SHALL otherwise hand the request's read (`Lend::ask`) to the host at once, spending no resume on an empty buffer.
 
 #### Scenario: A reply already buffered
 - GIVEN a read that brought two replies, the first consumed
-- WHEN the next coroutine reads its reply with `read_until`
+- WHEN the next coroutine reads its reply through a peek-or-read
 - THEN it completes on the buffered bytes and the host receives no read
 
 #### Scenario: Nothing buffered
 - GIVEN a stream whose every read byte was consumed
-- WHEN a coroutine reads its reply with `read_until`
+- WHEN a coroutine reads its reply through a peek-or-read
 - THEN the host receives the read at the first resume, the coroutine polled once for it
 
 ### Requirement: A view advances as it consumes
@@ -92,25 +94,6 @@ A pump dropped once resumed and before its coroutine completed (an async host's 
 - GIVEN a view holding two whole messages and the start of a third
 - WHEN the closure consumes the first message, then the second
 - THEN `data` starts at the second message, then at the third, and the host keeps the third for the next read
-
-### Requirement: No unread byte crosses a TLS upgrade
-
-`Io::tls_upgrade` and `Io::tls_accept` SHALL refuse the handshake with `NetError::Failed`, its source `TlsUpgradeUnread`, while the stream holds any unread byte, and the host SHALL NOT see it. Through a layer, each level SHALL check its own buffer.
-
-#### Scenario: Plaintext past the reply to STARTTLS
-- GIVEN a read bringing the reply to STARTTLS and bytes past it
-- WHEN the coroutine consumes the reply and asks the upgrade
-- THEN it gets the refusal and the host receives no upgrade
-
-#### Scenario: Plaintext pipelined past STARTTLS
-- GIVEN a server reading STARTTLS and a command pipelined after it in one read
-- WHEN the server consumes STARTTLS and accepts TLS
-- THEN it gets the refusal and the host receives no accept
-
-#### Scenario: Plaintext left below a layer
-- GIVEN a layer whose buffer holds the reply only, the bytes past it waiting below
-- WHEN the inner coroutine, seeing no unread byte, asks the upgrade or the accept
-- THEN the layer refuses it and the host receives no handshake
 
 ### Requirement: A layer's buffer lives as long as its stream
 
@@ -137,24 +120,17 @@ A buffer grown past its initial capacity SHALL shrink back to it, keeping its un
 
 ### Requirement: A wait on unread bytes is answered by the pump
 
-A wait whose handles hold unread bytes SHALL be answered by the pump at once, from the first such handle in the wait's order, and SHALL never reach the host. The end of a stream and an empty datagram hold no byte: their wait SHALL reach the host. Through a layer, bytes left below SHALL end the forwarded wait there, unseen by the host.
+A request SHALL name the handles whose unread bytes answer it (`Request::unread_handles`, none by default) and build that answer (`Request::wake`). When one of them holds unread bytes, the pump SHALL answer the request at once through `wake`, from the first such handle in the request's order, and the host SHALL never see it. The end of a stream and an empty message hold no byte: their request SHALL reach the host. The pump and the driver SHALL answer it however it was asked, `Io::r#yield` included, naming no request kind; `vocab!` and `app!` SHALL delegate to the hooks, at no cost for requests keeping the defaults.
 
-A request SHALL name the handles whose unread bytes answer it (`Request::unread_handles`, none by default) and build that answer (`Request::wake`), so the pump and the driver answer it however it was asked, `Io::r#yield` included, naming no request kind. `vocab!` SHALL delegate to them, at no cost for requests keeping the defaults.
+#### Scenario: Two messages in one answer
+- GIVEN a stream whose answer brought two messages, the coroutine consuming the first
+- WHEN it asks again a request naming that stream in its `unread_handles`
+- THEN the pump answers it through `wake` with the second message, and the host receives nothing
 
-#### Scenario: Two messages in one wake
-- GIVEN a wake on a stream bringing two messages, the coroutine consuming the first
-- WHEN it waits again
-- THEN the pump answers the wait with the second message, without a clock, and the host receives no wait
-
-#### Scenario: Bytes left below a layer
-- GIVEN a layer whose buffer holds 4 bytes, and a wake below bringing 10
-- WHEN the inner coroutine consumes each wake whole and waits again
-- THEN it sees the 10 bytes in three wakes, and the host receives one wait
-
-#### Scenario: A wait asked as a plain request
-- GIVEN a stream holding unread bytes, and a coroutine asking a wait on it with `Io::r#yield`
+#### Scenario: A request asked as a plain request
+- GIVEN a stream holding unread bytes, and a coroutine asking with `Io::r#yield` a request naming it in its `unread_handles`
 - WHEN the pump resumes it
-- THEN the coroutine gets the bytes from `NetWait::wake`, and the host receives no wait
+- THEN the coroutine gets the bytes from the request's `wake`, and the host receives nothing
 
 ### Requirement: A vocabulary that never reads needs no buffer
 
@@ -173,4 +149,4 @@ A request SHALL name the handles whose unread bytes answer it (`Request::unread_
 #### Scenario: A read asked by mistake
 - GIVEN a vocabulary with a read request, its pump over `ReadBufferNone`
 - WHEN the host asks free space for the read
-- THEN it gets `ReadBufferFull(0)`, and the coroutine it fails the read to gets `NetError::BufferFull`
+- THEN it gets `ReadBufferFull(0)`, and the coroutine it fails the read to gets its request's error for a full buffer (io-net's `NetError::BufferFull`)

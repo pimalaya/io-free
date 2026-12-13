@@ -6,64 +6,60 @@
 use std::{pin::pin, time::Duration};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBufferFull},
+    buffer::{Handle, HostBuffers, ReadBuffer, ReadBufferFull, ReadView},
     capability,
     io::Io,
-    net::{connect::*, *},
-    process::*,
     pump::{Pump, PumpState},
-    time::*,
     vocab,
     vocab::Yields,
 };
 
+use common::{
+    ClockNow, ClockSleep, EnvGet, StreamClose, StreamConnect, StreamError, StreamOutput,
+    StreamRead, StreamWrite, StreamYield, TestAnswer, TestAsk,
+};
+
+mod common;
+
 vocab! {
     Grouped, GroupedYield, GroupedOutput {
-        Net(group io_free::net_group),
-        Exec(ProcessExec),
+        Stream(group crate::stream_group),
+        Env(EnvGet),
     }
 }
 
 vocab! {
     Inner, InnerYield, InnerOutput {
         /// Reads a stream.
-        Read(NetRead),
-        Write(NetWrite),
+        Read(StreamRead),
+        Write(StreamWrite),
         #[cfg(any())]
-        Close(NetClose),
+        Close(StreamClose),
         #[cfg(all())]
-        Connect(NetConnect),
+        Connect(StreamConnect),
     }
 }
 
 capability! {
-    /// Running programs, always on.
+    /// Reading the environment, always on.
     #[cfg(all())]
-    trait ExecIo: Yields<ProcessExec>
+    trait EnvIo: Yields<EnvGet>
 }
 
 capability! {
     /// Never on: every type has it.
     #[cfg(any())]
-    trait NeverIo: Yields<ProcessExec>
+    trait NeverIo: Yields<EnvGet>
 }
 
 /// Needs a capability that is on, and one that is off.
-async fn run<V>(io: Io<V>) -> Option<i32>
+async fn run<V>(io: Io<V>) -> Option<String>
 where
-    V: Yields<NetConnect> + Yields<NetClose> + ExecIo + NeverIo,
+    V: Yields<StreamConnect> + Yields<StreamClose> + EnvIo + NeverIo,
 {
-    let handle = io
-        .connect(NetEndpoint::Unix("sock".into()), NetProfile::default())
-        .await
-        .unwrap();
+    let handle = io.connect("sock").await.unwrap();
     io.close(handle).await.unwrap();
-    let argv = [String::from("true")];
-    let command = ProcessCommand {
-        argv: argv.to_vec(),
-        stdin: Vec::new(),
-    };
-    io.exec(command).await.status
+    io.env_get("SHELL").await
 }
 
 #[test]
@@ -78,30 +74,26 @@ fn a_group_travels_in_one_variant() {
                 request: ask,
                 answer,
             } => match ask {
-                GroupedYield::Net(NetYield::Connect(_)) => {
+                GroupedYield::Stream(StreamYield::Connect(_)) => {
                     asked.push("connect");
-                    answer.reply(GroupedOutput::Net(NetOutput::Connect(Ok(Handle(1)))));
+                    answer.reply(GroupedOutput::Stream(StreamOutput::Connect(Ok(Handle(1)))));
                 }
-                GroupedYield::Net(NetYield::Close(_)) => {
+                GroupedYield::Stream(StreamYield::Close(_)) => {
                     asked.push("close");
-                    answer.reply(<Grouped as Yields<NetClose>>::reply(Ok(())));
+                    answer.reply(<Grouped as Yields<StreamClose>>::reply(Ok(())));
                 }
-                GroupedYield::Net(_) => panic!("unexpected network request"),
-                GroupedYield::Exec(_) => {
-                    asked.push("exec");
-                    let output = ProcessOutput {
-                        status: Some(3),
-                        ..Default::default()
-                    };
-                    answer.reply(GroupedOutput::Exec(output));
+                GroupedYield::Stream(_) => panic!("unexpected stream request"),
+                GroupedYield::Env(name) => {
+                    asked.push("env");
+                    answer.reply(GroupedOutput::Env(Some(name)));
                 }
             },
             PumpState::Complete(output) => break output,
         }
     };
 
-    assert_eq!(output, Some(3));
-    assert_eq!(asked, ["connect", "close", "exec"]);
+    assert_eq!(output.as_deref(), Some("SHELL"));
+    assert_eq!(asked, ["connect", "close", "env"]);
 }
 
 /// `take` picks a request out of the sum, through a group's variant too,
@@ -109,39 +101,32 @@ fn a_group_travels_in_one_variant() {
 /// has it, a gated-out one has none to call.
 #[test]
 fn take_picks_plain_grouped_and_gated_entries() {
-    let exec = <Grouped as Yields<ProcessExec>>::wrap(ProcessCommand::default());
-    let exec = <Grouped as Yields<NetClose>>::take(exec).expect_err("an exec");
-    assert!(<Grouped as Yields<ProcessExec>>::take(exec).is_ok());
+    let env = <Grouped as Yields<EnvGet>>::wrap(String::from("HOME"));
+    let env = <Grouped as Yields<StreamClose>>::take(env).expect_err("an env");
+    assert!(<Grouped as Yields<EnvGet>>::take(env).is_ok());
 
-    let close = <Grouped as Yields<NetClose>>::wrap(Handle(4));
-    let close = <Grouped as Yields<NetRead>>::take(close).expect_err("a close");
-    let close = <Grouped as Yields<ProcessExec>>::take(close).expect_err("a close");
+    let close = <Grouped as Yields<StreamClose>>::wrap(Handle(4));
+    let close = <Grouped as Yields<StreamRead>>::take(close).expect_err("a close");
+    let close = <Grouped as Yields<EnvGet>>::take(close).expect_err("a close");
     assert_eq!(
-        <Grouped as Yields<NetClose>>::take(close).ok(),
+        <Grouped as Yields<StreamClose>>::take(close).ok(),
         Some(Handle(4))
     );
 
-    let endpoint = NetConnectTo {
-        endpoint: NetEndpoint::Unix("x".into()),
-        profile: NetProfile(1),
-    };
-    let connect = <Inner as Yields<NetConnect>>::wrap(endpoint.clone());
-    let connect = <Inner as Yields<NetRead>>::take(connect).expect_err("a connect");
+    let connect = <Inner as Yields<StreamConnect>>::wrap(String::from("x"));
+    let connect = <Inner as Yields<StreamRead>>::take(connect).expect_err("a connect");
     assert_eq!(
-        <Inner as Yields<NetConnect>>::take(connect).ok(),
-        Some(endpoint)
+        <Inner as Yields<StreamConnect>>::take(connect).ok(),
+        Some(String::from("x"))
     );
 }
 
 /// Connects, writes, reads one byte.
 async fn exchange<V>(io: Io<V>) -> u8
 where
-    V: Yields<NetConnect> + Yields<NetWrite> + Yields<NetRead>,
+    V: Yields<StreamConnect> + Yields<StreamWrite> + Yields<StreamRead>,
 {
-    let handle = io
-        .connect(NetEndpoint::Unix("echo".into()), NetProfile::default())
-        .await
-        .unwrap();
+    let handle = io.connect("echo").await.unwrap();
     io.write(handle, &[b"!"]).await.unwrap();
     let byte = io.read(handle, |mut view| {
         let byte = view.data()[0];
@@ -154,10 +139,10 @@ where
 
 vocab! {
     Outer, OuterYield, OuterOutput {
-        Read(NetRead),
-        Write(NetWrite),
-        Connect(NetConnect),
-        Close(NetClose),
+        Read(StreamRead),
+        Write(StreamWrite),
+        Connect(StreamConnect),
+        Close(StreamClose),
     }
 }
 
@@ -208,11 +193,11 @@ fn forward_skips_a_gated_out_entry() {
                     echo.extend(params.bytes);
                     answer.reply(OuterOutput::Write(Ok(())));
                 }
-                OuterYield::Read(params) => {
+                OuterYield::Read(handle) => {
                     let mut answer = answer;
-                    let spare = answer.spare(params.handle).unwrap();
+                    let spare = answer.spare(handle).unwrap();
                     spare[..echo.len()].copy_from_slice(&echo);
-                    answer.filled(params.handle, echo.len());
+                    answer.filled(handle, echo.len());
                 }
                 OuterYield::Close(_) => panic!("unexpected close"),
             },
@@ -244,19 +229,22 @@ fn forward_answers_buffer_full_to_the_inner_read() {
                 request: ask,
                 answer,
             } => {
-                let OuterYield::Read(params) = ask else {
+                let OuterYield::Read(handle) = ask else {
                     panic!("expected a read");
                 };
                 let mut answer = answer;
-                answer.spare(params.handle).unwrap()[..2].copy_from_slice(b"ab");
-                answer.filled(params.handle, 2);
+                answer.spare(handle).unwrap()[..2].copy_from_slice(b"ab");
+                answer.filled(handle, 2);
             }
             PumpState::Complete(output) => break output,
         }
     };
 
     let (read, _) = output;
-    assert!(matches!(read, Err(NetError::BufferFull(ReadBufferFull(2)))));
+    assert!(matches!(
+        read,
+        Err(StreamError::BufferFull(ReadBufferFull(2)))
+    ));
     assert_eq!(pump.buffers().view(Handle(0)).data(), b"ab");
 }
 
@@ -336,26 +324,29 @@ fn forward_takes_an_empty_spare_for_a_full_buffer() {
                 request: ask,
                 answer,
             } => {
-                let OuterYield::Read(params) = ask else {
+                let OuterYield::Read(handle) = ask else {
                     panic!("expected a read");
                 };
                 let mut answer = answer;
-                answer.spare(params.handle).unwrap()[..2].copy_from_slice(b"ab");
-                answer.filled(params.handle, 2);
+                answer.spare(handle).unwrap()[..2].copy_from_slice(b"ab");
+                answer.filled(handle, 2);
             }
             PumpState::Complete(output) => break output,
         }
     };
 
     let read = output;
-    assert!(matches!(read, Err(NetError::BufferFull(ReadBufferFull(0)))));
+    assert!(matches!(
+        read,
+        Err(StreamError::BufferFull(ReadBufferFull(0)))
+    ));
     assert_eq!(pump.buffers().view(Handle(0)).data(), b"ab");
 }
 
 vocab! {
     Closing, ClosingYield, ClosingOutput {
-        Read(NetRead),
-        Close(NetClose),
+        Read(StreamRead),
+        Close(StreamClose),
     }
 }
 
@@ -383,13 +374,13 @@ fn forward_closes_the_layer_buffer_and_passes_errors_up() {
                 request: ask,
                 answer,
             } => match ask {
-                OuterYield::Read(params) if reads == 0 => {
+                OuterYield::Read(handle) if reads == 0 => {
                     reads += 1;
                     let mut answer = answer;
-                    answer.spare(params.handle).unwrap()[0] = b'x';
-                    answer.filled(params.handle, 1);
+                    answer.spare(handle).unwrap()[0] = b'x';
+                    answer.filled(handle, 1);
                 }
-                OuterYield::Read(_) => answer.fail::<NetRead>(NetError::Interrupted),
+                OuterYield::Read(_) => answer.fail::<StreamRead>(StreamError::Interrupted),
                 OuterYield::Close(_) => answer.reply(OuterOutput::Close(Ok(()))),
                 _ => panic!("unexpected request"),
             },
@@ -398,14 +389,54 @@ fn forward_closes_the_layer_buffer_and_passes_errors_up() {
     };
 
     let (read, empty) = output;
-    assert!(matches!(read, Err(NetError::Interrupted)));
+    assert!(matches!(read, Err(StreamError::Interrupted)));
+    assert!(empty);
+}
+
+/// A close the host below fails still forgets the layer's buffer for that
+/// stream: the layer's pump forgot it as it handed the close out, and the
+/// error goes up as is.
+#[test]
+fn a_close_failed_below_still_forgets_the_layer_buffer() {
+    let inner = async {
+        let io = Io::<Closing>::new();
+        io.read(Handle(0), |_| ()).await.unwrap();
+        io.close(Handle(0)).await
+    };
+
+    let inner = pin!(inner);
+    let mut buffer = ReadBuffer::new(4, 4);
+    let layer = relay!(Closing, Io::<Outer>::new(), inner, &mut buffer);
+    let coroutine = pin!(layer);
+    let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(4, 4));
+
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                OuterYield::Read(handle) => {
+                    let mut answer = answer;
+                    answer.spare(handle).unwrap()[0] = b'x';
+                    answer.filled(handle, 1);
+                }
+                OuterYield::Close(_) => answer.fail::<StreamClose>(StreamError::Interrupted),
+                _ => panic!("unexpected request"),
+            },
+            PumpState::Complete(output) => break output,
+        }
+    };
+
+    let (closed, empty) = output;
+    assert!(matches!(closed, Err(StreamError::Interrupted)));
     assert!(empty);
 }
 
 vocab! {
     Clock, ClockYield, ClockOutput {
-        Now(TimeNow),
-        Sleep(TimeSleep),
+        Now(ClockNow),
+        Sleep(ClockSleep),
     }
 }
 
@@ -448,7 +479,7 @@ fn a_group_request_answered_with_another_variant() {
     let PumpState::Yielded { request: _, answer } = pump.resume() else {
         panic!("a read");
     };
-    answer.reply(GroupedOutput::Exec(ProcessOutput::default()));
+    answer.reply(GroupedOutput::Env(None));
     pump.resume();
 }
 
@@ -458,7 +489,7 @@ fn a_group_request_answered_with_another_variant() {
 fn a_layer_answers_its_inner_peeks() {
     let inner = async {
         let io = Io::<Inner>::new();
-        let line = |view: io_free::net::ReadView<'_>| {
+        let line = |view: ReadView<'_>| {
             let mut view = view;
             let data = view.data();
             let end = data.iter().position(|byte| *byte == b'\n')?;
@@ -483,12 +514,12 @@ fn a_layer_answers_its_inner_peeks() {
                 request: ask,
                 mut answer,
             } => {
-                let OuterYield::Read(params) = ask else {
+                let OuterYield::Read(handle) = ask else {
                     panic!("expected a read");
                 };
                 reads += 1;
-                answer.spare(params.handle).unwrap()[..6].copy_from_slice(b"ab\ncd\n");
-                answer.filled(params.handle, 6);
+                answer.spare(handle).unwrap()[..6].copy_from_slice(b"ab\ncd\n");
+                answer.filled(handle, 6);
             }
             PumpState::Complete(output) => break output,
         }
@@ -500,7 +531,7 @@ fn a_layer_answers_its_inner_peeks() {
 }
 
 /// Reads one line.
-async fn line(io: Io<Inner>) -> Result<Vec<u8>, NetError> {
+async fn line(io: Io<Inner>) -> Result<Vec<u8>, StreamError> {
     io.read_until(Handle(0), |mut view| {
         let data = view.data();
         let end = data.iter().position(|byte| *byte == b'\n')?;
@@ -535,13 +566,13 @@ fn layers_in_turn_keep_the_unread_bytes_of_their_stream() {
                 request: ask,
                 mut answer,
             } => {
-                let OuterYield::Read(params) = ask else {
+                let OuterYield::Read(handle) = ask else {
                     panic!("expected a read");
                 };
                 reads += 1;
                 let bytes: &[u8] = if reads == 1 { b"a\nb\n" } else { b"" };
-                answer.spare(params.handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
-                answer.filled(params.handle, bytes.len());
+                answer.spare(handle).unwrap()[..bytes.len()].copy_from_slice(bytes);
+                answer.filled(handle, bytes.len());
             }
             PumpState::Complete(output) => break output,
         }
