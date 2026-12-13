@@ -1,0 +1,233 @@
+---
+cairn: delta
+change: the-core-knows-no-request
+---
+
+What leaves io-free for the specs of the domain crates (io-net, io-fs, io-time, io-env, io-process, io-random, io-notify):
+
+- every requirement of requests.md (the file is deleted at land time), "No unread byte crosses a TLS upgrade" (buffers.md) and "No request but a write allocates" (driver.md), listed under REMOVED;
+- from requirements the core keeps, each MODIFIED below: the write chunks of "Requests own their data, replies borrow", the slot list and the shared handle table of "A request names its slot", the network group of "Groups and capabilities", the forwarded read and wait of "Layers forward what they leave alone", the forwarded wait of "A wait on unread bytes is answered by the pump" and `Io::read_until` of "A coroutine peeks at bytes it already holds".
+
+"A stream is closed on the App" goes: the pump forgetting a closed stream replaces it (see "A run dropped mid-command is told"), and so does the forwarded close.
+
+The core's behaviour stays. Four requirements name a moved item in passing only and are reworded at land time, no rule changed: "One vocabulary per application" (io-free's groups), "A vocabulary that never reads needs no buffer" and "The application sizes the read buffers" (`NetError::BufferFull`, the net error over `ReadBufferFull`), "A module may serve through a coroutine" (its proxy example, on test requests).
+
+## ADDED Requirements
+
+### Requirement: The core names no request
+
+io-free SHALL define no request: every request, with its errors, its `Io` methods and its slot, SHALL live in the crate defining it, one crate per domain for the system's (io-net, io-fs, ...). The core SHALL offer the hooks such a crate plugs into: `Fallible` (a request's failed reply, which `Answer::fail` answers), `Lend` (a request answered by lending a handle's unread bytes, which `Answer::lend` answers and `PeekOrRead` falls back on), `Request::refuse` with `Refused`, `Viewed` with `Answer::viewed` (bytes answered with the peer of a message and the host's clock), `HostBuffers::drain` and `forward::copy`.
+
+Bytes answered through `Answer::viewed` with a peer SHALL be a message: what the coroutine leaves unconsumed SHALL be dropped once it returns, so the next answer starts on the next message. Bytes answered with no peer SHALL stay unread for the next request, as a read's.
+
+#### Scenario: A message half read
+- GIVEN a host answering a request through `Answer::viewed` with a 4-byte message from a peer, the coroutine consuming 2 bytes
+- WHEN a 2-byte message comes next
+- THEN the coroutine sees those 2 bytes only, and the buffer holds nothing once it returns
+
+#### Scenario: A request crate of a third party
+- GIVEN a crate defining a read request (`Lend`), a clock request, their slots, their group macro and their `Io` methods as an extension trait
+- WHEN an application runs on `app!` a coroutine reading a line through a peek-or-read, then asking the clock
+- THEN the pump answers what the buffer holds, the host answers the rest, and the coroutine is `Send` under `RunAsync`
+
+#### Scenario: The line held
+- GIVEN io-free's sources
+- WHEN its CI runs its guard
+- THEN no type of io-free implements `Request`
+
+### Requirement: The driver and the pump allocate nothing
+
+Driving a request through the driver and the pump SHALL allocate nothing once the host's buffers exist, whatever the request, a peek, a lent read, a viewed answer and a refusal included: what a request carries is its own crate's allocation. A layer SHALL allocate nothing of its own as it forwards, `forward::copy` copying into the layer's buffer.
+
+#### Scenario: A thousand exchanges
+- GIVEN a coroutine asking a test read, a peek and a test clock a thousand times each, directly or through a layer
+- WHEN its host answers each request
+- THEN nothing is allocated once the buffers exist
+
+## MODIFIED Requirements
+
+### Requirement: Requests own their data, replies borrow
+
+A request SHALL own its data and outlive nothing of the coroutine, so the host MAY keep it as long as it likes. A reply MAY borrow the host's buffers and SHALL NOT outlive the closure seeing it.
+
+#### Scenario: A request abandoned within its poll
+- GIVEN a coroutine polling a request that carries a buffer once, then dropping or leaking it within the same poll
+- WHEN the host receives the request
+- THEN it reads the bytes the coroutine put in it, never freed memory
+
+### Requirement: A run dropped mid-command is told
+
+A pump dropped once resumed and before its coroutine completed (an async host's timeout or `select`, a blocking host returning early, a panic unwinding through it) SHALL mark out of step every open stream its run touched and did not close (`HostBuffers::mark_out_of_step`); a pump never resumed or completed SHALL mark nothing. A pump nested in a live pump's answer over the same buffers SHALL run as usual. A request on a stream out of step (`HostBuffers::out_of_step`) SHALL be answered by the pump itself, unseen by the host, with the request's refusal (`Request::refuse`) carrying `Refused::OutOfStep`, and a peek on it SHALL be lent no byte; requests on other streams, opens and closes SHALL go through. A request SHALL name the streams it touches (`Request::handles`), the one it closes (`Request::closes`) and its refusal, none by default; `vocab!` and `app!` SHALL delegate to them, groups included. A run SHALL track at most `RUN_STREAMS` (8) open streams without allocating: a request on one more SHALL be refused with `Refused::TooManyStreams` until the run closes one.
+
+A request closing a stream SHALL make the pump forget that stream's buffer and mark (`HostBuffers::remove`) as it hands the request out, whatever the host answers. A host minting again the number of a stream it dropped on its own SHALL remove it first. A future leaked instead of dropped (`mem::forget`) never drops its pump, so it marks nothing.
+
+#### Scenario: A command timed out by the host
+- GIVEN an async host lending its buffer to each run, and a command whose reply has not come
+- WHEN the host drops the future of that run, then the reply comes, then it runs another command on that stream
+- THEN the second command is refused with `Refused::OutOfStep` before anything is written or read, and the reply stays on the wire
+
+#### Scenario: A run dropped on one stream of two
+- GIVEN a run reading on stream 1 while stream 2 is open
+- WHEN it is dropped mid-reply
+- THEN requests on stream 1 are refused, and a run on stream 2 or on a new connection goes through
+
+#### Scenario: A run completed
+- GIVEN an async host lending its buffer to each run
+- WHEN a run is pending for a while, then completes
+- THEN its streams stay in step and the next run runs
+
+#### Scenario: A pump nested in an answer
+- GIVEN a host answering a request with a pump of its own over the same buffers, lent through the answer
+- WHEN the nested pump runs while the outer one waits for its answer
+- THEN the nested pump's requests reach the host, and no stream is marked once both complete
+
+#### Scenario: A host panicking mid-run
+- GIVEN a host whose pump handed out a request on a stream
+- WHEN the host panics and the pump is dropped while unwinding
+- THEN that stream is out of step
+
+#### Scenario: A stream closed
+- GIVEN a stream out of step, holding unread bytes
+- WHEN a session asks its close and the host fails it
+- THEN the stream's bytes and mark are gone, and a run on a stream of that number reaches the host
+
+#### Scenario: Too many streams in one run
+- GIVEN a run that already touched `RUN_STREAMS` open streams
+- WHEN it asks a request on one more
+- THEN the request is refused with `Refused::TooManyStreams`, until the run closes a stream
+
+### Requirement: Groups and capabilities
+
+An entry written `Name(group path)` SHALL embed a whole group of requests in one variant, so a host shared by every application can answer it. The group's macro MAY live in any crate: `vocab!` SHALL hand it its own path, so the group's crate re-exports nothing of io-free. An entry MAY carry attributes, `#[cfg]` included: with every entry gated out, the vocabulary SHALL be empty, and so SHALL the host's match. `capability!` SHALL declare a trait whose bounds depend on a cfg, every type having it when the cfg is off.
+
+#### Scenario: A group of another crate
+- GIVEN a crate defining a group of two requests and its macro
+- WHEN an application's vocabulary embeds it
+- THEN a coroutine asking either request reaches the host as the group's own sum, in one variant
+
+### Requirement: An application declares its catalogue with app!
+
+`app!` SHALL take one line per module, `field: path;`, each path naming a Rust module that exports `Module<'a>` and `Slot`, and SHALL generate `App<'a>` holding the modules (`App::modules`, an `AppModules`) and the read buffers, the vocabulary `AppVocab` with its sums `AppYield` and `AppOutput<'o>`, `App::new` and the implementation of `Run`. `app_async!` SHALL generate the same items from the same lines, implementing `RunAsync` instead: an application picks its runtime by the macro's name.
+
+The catalogue SHALL be flat: a request yielded by any coroutine run on the `App`, a module's own coroutine included, SHALL reach the module of its slot. A request no module serves SHALL fail to compile where a coroutine asking it is run, and so SHALL two modules in one slot. An application SHALL declare one catalogue per Rust module, the generated names being fixed. A catalogue whose modules all borrow nothing SHALL still compile.
+
+#### Scenario: A library coroutine run on the catalogue
+- GIVEN an `App` whose catalogue holds a net module and an environment module
+- WHEN the application runs a library's session on it
+- THEN each network request reaches the net module, with no match written by the application
+
+#### Scenario: A module overridden
+- GIVEN two catalogues differing only by their environment module
+- WHEN the same connect runs on each
+- THEN each environment module answers in its slot, and the net module of each decides its route from that answer
+
+### Requirement: A request names its slot
+
+Each request SHALL name the slot of the catalogue serving it through `Route`, implemented by the crate defining the request; io-free SHALL define no slot. A request served alone MAY be its own slot. A request SHALL be the vocabulary of itself alone (`Vocab` and `Yields<Q>` for every `Q: Request`), so a module serving one request names it as its vocabulary.
+
+#### Scenario: An application's own request
+- GIVEN an application defining a request routed to itself as its slot
+- WHEN a module serving it is named in the catalogue
+- THEN a coroutine asking it reaches that module, with no `vocab!` written
+
+### Requirement: Layers forward what they leave alone
+
+For a vocabulary without groups, `vocab!` SHALL generate a `forward` method on the request sum, asking the request one level down and handing the reply, error included, to the layer's own pump, and SHALL implement `Relay` so that a layer forwarding everything is written once for any vocabulary. `forward` SHALL take the answer of any vocabulary yielding its entries, so a group's sum forwards from a vocabulary embedding it. It SHALL hold entries gated by `#[cfg]`, and stay uncallable, not broken, when a request lacks `Forward`. A `Forward` SHALL be free to ask several requests below before answering once. `forward` SHALL NOT fail.
+
+`forward::copy` SHALL move the bytes a view below holds into the layer's buffer for a stream, as many as the buffer grows to hold, leaving the rest unread below; copying an empty view SHALL record the end of the stream, and the copy SHALL fail with `ReadBufferFull` only when not a byte fits. A layer's buffer for a stream SHALL be forgotten when the layer's pump hands out its close (see "A run dropped mid-command is told"), so a forwarded close does nothing of its own.
+
+#### Scenario: A layer over a session
+- GIVEN a layer running a coroutine in its own pump over a vocabulary with a gated entry
+- WHEN it forwards every request
+- THEN the coroutine completes as if driven directly
+
+#### Scenario: A copy into a full buffer
+- GIVEN a layer whose buffer for a stream reached its limit, and a view below holding bytes
+- WHEN a forward copies the view
+- THEN the copy fails with `ReadBufferFull`, and the bytes below stay unread
+
+#### Scenario: A copy larger than the buffer is yet
+- GIVEN a view below holding more bytes than the layer's buffer holds yet, under its limit
+- WHEN a forward copies the view
+- THEN the layer's buffer grows and takes them all, and nothing stays below
+
+#### Scenario: A stream closed through a layer
+- GIVEN a layer whose buffer holds unread bytes for a stream
+- WHEN the inner coroutine closes that stream
+- THEN the layer's buffer for it is gone, whatever the host below answers
+
+### Requirement: A wait on unread bytes is answered by the pump
+
+A request SHALL name the handles whose unread bytes answer it (`Request::unread_handles`, none by default) and build that answer (`Request::wake`). When one of them holds unread bytes, the pump SHALL answer the request at once through `wake`, from the first such handle in the request's order, and the host SHALL never see it. The end of a stream and an empty message hold no byte: their request SHALL reach the host. The pump and the driver SHALL answer it however it was asked, `Io::r#yield` included, naming no request kind; `vocab!` and `app!` SHALL delegate to the hooks, at no cost for requests keeping the defaults.
+
+#### Scenario: Two messages in one answer
+- GIVEN a stream whose answer brought two messages, the coroutine consuming the first
+- WHEN it asks again a request naming that stream in its `unread_handles`
+- THEN the pump answers it through `wake` with the second message, and the host receives nothing
+
+#### Scenario: A request asked as a plain request
+- GIVEN a stream holding unread bytes, and a coroutine asking with `Io::r#yield` a request naming it in its `unread_handles`
+- WHEN the pump resumes it
+- THEN the coroutine gets the bytes from the request's `wake`, and the host receives nothing
+
+### Requirement: A coroutine peeks at bytes it already holds
+
+`Io::peek` SHALL lend the unread bytes of a stream without reading any, and the request SHALL never reach the host: the pump answers it from its buffers. A peek-or-read (`driver::PeekOrRead`, over a `Lend` request) SHALL look at the unread bytes first, in the same request: the pump SHALL lend them when there are some or the stream ended, and SHALL otherwise hand the request's read (`Lend::ask`) to the host at once, spending no resume on an empty buffer.
+
+#### Scenario: A reply already buffered
+- GIVEN a read that brought two replies, the first consumed
+- WHEN the next coroutine reads its reply through a peek-or-read
+- THEN it completes on the buffered bytes and the host receives no read
+
+#### Scenario: Nothing buffered
+- GIVEN a stream whose every read byte was consumed
+- WHEN a coroutine reads its reply through a peek-or-read
+- THEN the host receives the read at the first resume, the coroutine polled once for it
+
+## REMOVED Requirements
+
+### Requirement: A stream is closed on the App
+
+### Requirement: No request but a write allocates
+
+### Requirement: No unread byte crosses a TLS upgrade
+
+### Requirement: Requests live in the module of their group
+
+### Requirement: A request names what it asks
+
+### Requirement: Network requests fail without ending the coroutine
+
+### Requirement: A zero read timeout reads only what is there
+
+### Requirement: Time is asked of the host
+
+### Requirement: Random bytes are asked of the host
+
+### Requirement: An interruption stops the coroutine
+
+### Requirement: A TLS session names its target and its protocols
+
+### Requirement: A server accepts TLS with its own settings
+
+### Requirement: Datagrams keep their boundaries
+
+### Requirement: A wait is asked again after every wake
+
+### Requirement: A notification is not an interruption
+
+### Requirement: A connection names its network profile
+
+### Requirement: Filesystem requests name one path each
+
+### Requirement: Filesystem requests fail without ending the coroutine
+
+### Requirement: The error enums may grow
+
+### Requirement: A file is written whole or at a range
+
+### Requirement: The environment is asked of the host
+
+### Requirement: Notifications are asked of the host
+
+### Requirement: A connection is opened as configured, a stream as asked
