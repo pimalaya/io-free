@@ -148,7 +148,7 @@ pub struct Yielding<V: Vocab, Q: Request, F> {
 impl<V: Vocab, Q: Request, F> Yielding<V, Q, F> {
     /// Prepares the request `ask`, its reply handed to `then`: what a
     /// request crate's methods on [`Io`](crate::io::Io) return (io-net's
-    /// `NetAsk`), as [`Io::r#yield`](crate::io::Io::r#yield) does.
+    /// `NetAsk`), as `Io::r#yield` does.
     pub fn new(ask: Q::Params, then: F) -> Self {
         Self {
             ask: Some(ask),
