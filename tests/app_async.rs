@@ -2,8 +2,9 @@
 //!
 //! A catalogue declared with `app_async!` over hand-written asynchronous
 //! modules, run by a minimal executor: a connect fronted by a decision
-//! coroutine boxed once per run, a run future that is `Send`, and a run
-//! dropped mid-read whose stream a run of its close brings back in step.
+//! coroutine boxed once per run, a run future that is `Send`, a run
+//! dropped mid-read whose stream a run of its close brings back in step,
+//! and lines following their `#[cfg]`.
 
 use std::{
     collections::VecDeque,
@@ -169,6 +170,16 @@ mod tokio_like {
     }
 }
 
+/// The asynchronous catalogue with its lines following their `#[cfg]`.
+mod gated {
+    io_free::app_async! {
+        #[cfg(any())]
+        stream: crate::unbuilt;
+        #[cfg(all())]
+        env: crate::env_async;
+    }
+}
+
 use tokio_like::App;
 
 /// Polls `future` to its end with a waker that does nothing: every module
@@ -223,6 +234,14 @@ fn an_async_catalogue_runs_a_fronted_connect() {
         app.modules.stream.seen,
         ["open /run/target", "read 1", "close 1"]
     );
+}
+
+/// The line on answers; the line off, naming no module, is not built.
+#[test]
+fn an_async_catalogue_line_follows_its_cfg() {
+    let mut app = gated::App::new(&());
+    let target = block_on(send(app.run(|io| io.env_get("TARGET"))));
+    assert_eq!(target, Some(String::from("/run/target")));
 }
 
 /// A run dropped while its read waits marks the stream: the next is

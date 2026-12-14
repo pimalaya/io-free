@@ -166,25 +166,68 @@ pub trait Slot<S>: Vocab {
 /// `App::new(&config)` and `Run` for `App`. A stream is closed by running
 /// its close, `app.run(|io| io.close(handle))`: the pump forgets its buffer.
 ///
+/// A line may start with one `#[cfg(..)]`, so that one catalogue follows
+/// the application's features: gated out, the line adds no variant, field,
+/// slot or bound, and its path is never read. A field still names one line:
+/// a module picked by feature is a Rust module re-exporting the right
+/// `Module` and `Slot` under cfgs of its own. A gated line's path is read
+/// from a child module glob-importing the invoking one: a `crate::` path, an
+/// extern crate or a name of the invoking module resolves there, a `self::`
+/// or `super::` path or a module local to a function body does not.
+///
 /// ```rust,ignore
 /// io_free::app! {
+///     #[cfg(feature = "imap")]
 ///     net: io_net_std;
 ///     env: io_env_std;
+///     #[cfg(any(feature = "imap", feature = "smtp"))]
+///     random: io_random_std;
 /// }
 /// ```
 #[macro_export]
 macro_rules! app {
-    ($($f:ident : $($p:ident)::+ ;)+) => {
-        $crate::app!(@catalogue $($f: $($p)::+;)+);
-        $crate::app!(@blocking $($f: $($p)::+;)+);
+    ($($(#[cfg($c:meta)])? $f:ident : $($p:ident)::+ ;)+) => {
+        $crate::app!(@catalogue $($(#[cfg($c)])? $f: $($p)::+;)+);
+        $crate::app!(@blocking $($(#[cfg($c)])? $f: $($p)::+;)+);
     };
-    (@catalogue $($f:ident : $($p:ident)::+ ;)+) => {
+    (@view [] $f:ident $a:lifetime $($p:ident)::+) => {
+        <$($p)::+::Module<$a> as $crate::app::Module<$a>>::View
+    };
+    (@view [$c:meta] $f:ident $a:lifetime $($p:ident)::+) => {
+        __app_views::$f::View<$a>
+    };
+    (@view_module [] $f:ident $($p:ident)::+) => {};
+    (@view_module [$c:meta] $f:ident $($p:ident)::+) => {
+        pub mod $f {
+            #[allow(unused_imports)]
+            use super::super::*;
+
+            #[cfg($c)]
+            pub type View<'a> = <$($p)::+::Module<'a> as $crate::app::Module<'a>>::View;
+
+            #[cfg(not($c))]
+            pub type View<'a> = ();
+        }
+    };
+    (@catalogue $($(#[cfg($c:meta)])? $f:ident : $($p:ident)::+ ;)+) => {
         $(
+            $(#[cfg($c)])?
             const _: () = {
                 #[allow(unused_imports)]
                 use $($p)::+::{Module as _, Slot as _};
             };
         )+
+
+        /// The view of each gated line, `()` when gated out.
+        ///
+        /// A `where` predicate takes no `#[cfg]`: `App::new` bounds this
+        /// alias instead, which always exists.
+        #[doc(hidden)]
+        mod __app_views {
+            $(
+                $crate::app!(@view_module [$($c)?] $f $($p)::+);
+            )+
+        }
 
         /// The application's vocabulary.
         pub struct AppVocab;
@@ -193,6 +236,7 @@ macro_rules! app {
         #[allow(non_camel_case_types, missing_docs)]
         pub enum AppYield {
             $(
+                $(#[cfg($c)])?
                 $f(
                     <$crate::app::VocabOf<'static, $($p)::+::Module<'static>>
                         as $crate::vocab::Vocab>::Yield,
@@ -204,6 +248,7 @@ macro_rules! app {
         #[allow(non_camel_case_types, missing_docs)]
         pub enum AppOutput<'o> {
             $(
+                $(#[cfg($c)])?
                 $f(
                     <$crate::app::VocabOf<'static, $($p)::+::Module<'static>>
                         as $crate::vocab::Vocab>::Output<'o>,
@@ -218,9 +263,10 @@ macro_rules! app {
             type Output<'o> = AppOutput<'o>;
 
             fn unread_handles(ask: &AppYield) -> &[$crate::buffer::Handle] {
-                match ask {
+                match *ask {
                     $(
-                        AppYield::$f(ask) => <
+                        $(#[cfg($c)])?
+                        AppYield::$f(ref ask) => <
                             $crate::app::VocabOf<'static, $($p)::+::Module<'static>>
                                 as $crate::vocab::Vocab
                         >::unread_handles(ask),
@@ -229,9 +275,10 @@ macro_rules! app {
             }
 
             fn handles(ask: &AppYield) -> &[$crate::buffer::Handle] {
-                match ask {
+                match *ask {
                     $(
-                        AppYield::$f(ask) => <
+                        $(#[cfg($c)])?
+                        AppYield::$f(ref ask) => <
                             $crate::app::VocabOf<'static, $($p)::+::Module<'static>>
                                 as $crate::vocab::Vocab
                         >::handles(ask),
@@ -240,9 +287,10 @@ macro_rules! app {
             }
 
             fn closes(ask: &AppYield) -> ::core::option::Option<$crate::buffer::Handle> {
-                match ask {
+                match *ask {
                     $(
-                        AppYield::$f(ask) => <
+                        $(#[cfg($c)])?
+                        AppYield::$f(ref ask) => <
                             $crate::app::VocabOf<'static, $($p)::+::Module<'static>>
                                 as $crate::vocab::Vocab
                         >::closes(ask),
@@ -250,13 +298,15 @@ macro_rules! app {
                 }
             }
 
+            #[allow(unused_variables)]
             fn refuse(
                 ask: &AppYield,
                 why: $crate::pump::Refused,
             ) -> ::core::option::Option<AppOutput<'static>> {
-                match ask {
+                match *ask {
                     $(
-                        AppYield::$f(ask) => <
+                        $(#[cfg($c)])?
+                        AppYield::$f(ref ask) => <
                             $crate::app::VocabOf<'static, $($p)::+::Module<'static>>
                                 as $crate::vocab::Vocab
                         >::refuse(ask, why).map(AppOutput::$f),
@@ -266,6 +316,7 @@ macro_rules! app {
         }
 
         $(
+            $(#[cfg($c)])?
             impl $crate::app::Slot<$($p)::+::Slot> for AppVocab {
                 type Vocab = $crate::app::VocabOf<'static, $($p)::+::Module<'static>>;
 
@@ -352,6 +403,7 @@ macro_rules! app {
         /// The modules of the catalogue, one field per line.
         pub struct AppModules<'a> {
             $(
+                $(#[cfg($c)])?
                 #[allow(missing_docs)]
                 pub $f: $($p)::+::Module<'a>,
             )+
@@ -372,18 +424,20 @@ macro_rules! app {
             ///
             /// A module owning its view borrows nothing of `config`: an
             /// `App` of such modules outlives it.
+            #[allow(unused_variables)]
             pub fn new<'c, C>(config: &'c C) -> Self
             where
                 C: ?Sized,
                 $(
-                    <$($p)::+::Module<'a> as $crate::app::Module<'a>>::View:
+                    $crate::app!(@view [$($c)?] $f 'a $($p)::+):
                         $crate::app::FromConfig<'c, C>,
                 )+
             {
                 Self {
                     modules: AppModules {
                         $(
-                            $f: <$($p)::+::Module<'a> as $crate::app::Module<'a>>::new(
+                            $(#[cfg($c)])?
+                            $f:<$($p)::+::Module<'a> as $crate::app::Module<'a>>::new(
                                 $crate::app::FromConfig::from_config(config),
                             ),
                         )+
@@ -397,8 +451,9 @@ macro_rules! app {
             }
         }
     };
-    (@blocking $($f:ident : $($p:ident)::+ ;)+) => {
+    (@blocking $($(#[cfg($c:meta)])? $f:ident : $($p:ident)::+ ;)+) => {
         impl<'a> AppModules<'a> {
+            #[allow(unused_variables)]
             fn dispatch(
                 &mut self,
                 ask: AppYield,
@@ -406,6 +461,7 @@ macro_rules! app {
             ) {
                 match ask {
                     $(
+                        $(#[cfg($c)])?
                         AppYield::$f(ask) => {
                             let front = <
                                 $($p)::+::Module<'a> as $crate::app::Serve<
@@ -433,6 +489,7 @@ macro_rules! app {
                 }
             }
 
+            #[allow(dead_code)]
             fn nested(
                 &mut self,
                 coroutine: ::core::pin::Pin<
@@ -474,7 +531,7 @@ macro_rules! app {
             }
         }
     };
-    (@async $($f:ident : $($p:ident)::+ ;)+) => {
+    (@async $($(#[cfg($c:meta)])? $f:ident : $($p:ident)::+ ;)+) => {
         impl<'a> App<'a> {
             async fn pump<T>(
                 &mut self,
@@ -497,6 +554,7 @@ macro_rules! app {
         }
 
         impl<'a> AppModules<'a> {
+            #[allow(unused_variables)]
             async fn dispatch(
                 &mut self,
                 ask: AppYield,
@@ -504,6 +562,7 @@ macro_rules! app {
             ) {
                 match ask {
                     $(
+                        $(#[cfg($c)])?
                         AppYield::$f(ask) => {
                             let front = <
                                 $($p)::+::Module<'a> as $crate::app::ServeAsync<
@@ -535,6 +594,7 @@ macro_rules! app {
                 }
             }
 
+            #[allow(dead_code, unused_assignments)]
             fn nested<'b, C>(
                 &'b mut self,
                 coroutine: C,
@@ -592,7 +652,8 @@ macro_rules! app {
 }
 
 /// Declares an application's flat catalogue as [`app!`](crate::app!) does,
-/// run asynchronously ([`RunAsync`](crate::run::RunAsync)).
+/// `#[cfg]` lines included, run asynchronously
+/// ([`RunAsync`](crate::run::RunAsync)).
 ///
 /// Every module implements [`ServeAsync`],
 /// and each front run is boxed once: the nested dispatch is a recursive
@@ -606,8 +667,8 @@ macro_rules! app {
 /// ```
 #[macro_export]
 macro_rules! app_async {
-    ($($f:ident : $($p:ident)::+ ;)+) => {
-        $crate::app!(@catalogue $($f: $($p)::+;)+);
-        $crate::app!(@async $($f: $($p)::+;)+);
+    ($($(#[cfg($c:meta)])? $f:ident : $($p:ident)::+ ;)+) => {
+        $crate::app!(@catalogue $($(#[cfg($c)])? $f: $($p)::+;)+);
+        $crate::app!(@async $($(#[cfg($c)])? $f: $($p)::+;)+);
     };
 }

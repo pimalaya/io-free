@@ -107,6 +107,8 @@ The crate SHALL document a layer as taking its inner coroutine pinned by its cal
 
 The catalogue SHALL be flat: a request yielded by any coroutine run on the `App`, a module's own coroutine included, SHALL reach the module of its slot. A request no module serves SHALL fail to compile where a coroutine asking it is run, and so SHALL two modules in one slot. An application SHALL declare one catalogue per Rust module, the generated names being fixed. A catalogue whose modules all borrow nothing SHALL still compile.
 
+A line MAY start with one `#[cfg(..)]`, so that one catalogue follows the application's features. A line gated out SHALL add no variant, field, slot or `App::new` bound, and its path SHALL never be read, so it may name a crate the build leaves out; a catalogue with one line left, or none, SHALL compile without warnings. A field SHALL name one line: a module picked by feature is a Rust module re-exporting the right `Module` and `Slot` under cfgs of its own. A gated line's path SHALL resolve from a child module glob-importing the invoking one (a `crate::` path, an extern crate, a name of the invoking module); lines without a cfg SHALL resolve as written in the invoking module.
+
 #### Scenario: A library coroutine run on the catalogue
 - GIVEN an `App` whose catalogue holds a net module and an environment module
 - WHEN the application runs a library's session on it
@@ -116,6 +118,11 @@ The catalogue SHALL be flat: a request yielded by any coroutine run on the `App`
 - GIVEN two catalogues differing only by their environment module
 - WHEN the same connect runs on each
 - THEN each environment module answers in its slot, and the net module of each decides its route from that answer
+
+#### Scenario: A catalogue line following a feature
+- GIVEN one catalogue whose net line is gated by the network feature
+- WHEN the application builds without it
+- THEN the `App` holds no net module, its vocabulary no net variant or slot, `App::new` asks no net view, and the net module's crate need not be built
 
 ### Requirement: A request names its slot
 

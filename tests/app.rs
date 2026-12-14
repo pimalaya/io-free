@@ -5,16 +5,19 @@
 //! answering connects through a decision coroutine nested on the same
 //! catalogue, an override, a module borrowing a sink, a catalogue
 //! borrowing nothing, a stream closed out of its out-of-step mark by a run
-//! of its close, and one module owning every stream of its slot.
+//! of its close, one module owning every stream of its slot, and lines
+//! following their `#[cfg]`.
 
 use std::{
     cell::RefCell,
     collections::VecDeque,
+    marker::PhantomData,
     panic::{self, AssertUnwindSafe},
     sync::Arc,
 };
 
 use io_free::{
+    app::Slot,
     buffer::{Handle, HostBuffers, ReadBuffers},
     io::Io,
     run::Run,
@@ -22,8 +25,8 @@ use io_free::{
 };
 
 use common::{
-    EnvGet, NotifySend, StreamConnect, StreamError, StreamIo, StreamOpen, StreamRead, TestAsk,
-    Unavailable, Watch, Woken,
+    EnvGet, EnvSlot, NotifySend, StreamConnect, StreamError, StreamIo, StreamOpen, StreamRead,
+    TestAsk, Unavailable, Watch, Woken,
 };
 use io_free::pump::Refused;
 
@@ -493,6 +496,66 @@ mod mixed {
     }
 }
 
+/// One catalogue whose lines follow their `#[cfg]`: the environment always
+/// on, named through this module's import, the notifications always off,
+/// their path naming no module, as a feature's crate left out of a build.
+mod gated {
+    use crate::env_map;
+
+    io_free::app! {
+        #[cfg(all())]
+        env: env_map;
+        #[cfg(any())]
+        notify: crate::unbuilt;
+    }
+
+    /// Takes apart what the catalogue generated with exhaustive patterns: a
+    /// field or a variant of the line gated out breaks them.
+    pub fn left(modules: AppModules<'_>, ask: AppYield, output: AppOutput<'_>) -> usize {
+        let AppModules {
+            env: _,
+            lifetime: _,
+        } = modules;
+
+        let ask = match ask {
+            AppYield::env(name) => name.len(),
+        };
+
+        let output = match output {
+            AppOutput::env(value) => value.map_or(0, |value| value.len()),
+        };
+
+        ask + output
+    }
+}
+
+/// A catalogue whose every line is gated out.
+mod gated_out {
+    io_free::app! {
+        #[cfg(any())]
+        env: crate::unbuilt;
+    }
+}
+
+/// Whether the vocabulary `V` holds a module in slot `S`: the inherent
+/// `holds` when it does, [`NoSlot`]'s otherwise.
+struct SlotProbe<V, S>(PhantomData<(V, S)>);
+
+impl<V: Slot<S>, S> SlotProbe<V, S> {
+    fn holds(&self) -> bool {
+        true
+    }
+}
+
+/// The answer of [`SlotProbe`] for a vocabulary missing the slot.
+trait NoSlot {
+    fn holds(&self) -> bool {
+        false
+    }
+}
+
+impl<V, S> NoSlot for SlotProbe<V, S> {}
+
 /// A configuration sharing its environment view, lending its sink.
 struct SharedConfig<'s> {
     env: Arc<env_map::EnvView>,
@@ -788,6 +851,33 @@ fn one_module_owns_every_stream_of_its_slot() {
         app.modules.stream.seen,
         ["connect 1", "connect 2", "wait 2", "close 2", "close 1"],
     );
+}
+
+/// The line on is a module like any other; the line off adds no field, no
+/// variant and no slot, and the `App` builds without its view.
+#[test]
+fn a_catalogue_line_follows_its_cfg() {
+    let config = config(Vec::new(), true, None);
+    let mut app = gated::App::new(&config);
+
+    let value = app.run(|io| io.env_get("PROXY"));
+    assert_eq!(value, Some(String::from("proxy.test")));
+
+    let ask = gated::AppYield::env(String::from("PROXY"));
+    let output = gated::AppOutput::env(None);
+    assert_eq!(gated::left(app.modules, ask, output), 5);
+
+    assert!(SlotProbe::<gated::AppVocab, EnvSlot>(PhantomData).holds());
+    assert!(!SlotProbe::<gated::AppVocab, NotifySend>(PhantomData).holds());
+    assert!(SlotProbe::<proxied::AppVocab, NotifySend>(PhantomData).holds());
+}
+
+/// A catalogue gated out whole builds from anything and runs a coroutine
+/// asking nothing.
+#[test]
+fn a_catalogue_gated_out_whole_runs_what_asks_nothing() {
+    let mut app = gated_out::App::new(&());
+    assert_eq!(app.run(|_| async { 7 }), 7);
 }
 
 io_free::vocab! {
