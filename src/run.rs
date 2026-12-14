@@ -2,7 +2,8 @@
 //!
 //! What runs coroutines to completion over a catalogue: [`Run`] blocking,
 //! [`RunAsync`] as a future. The `App` of [`app!`](crate::app!) and
-//! [`app_async!`](crate::app_async!) implements one of them.
+//! [`app_async!`](crate::app_async!) implements one of them, and so does
+//! its `AppWithBuffers`, the modules over read buffers a session keeps.
 //!
 //! A protocol library extends both with its commands through
 //! [`run_traits!`](crate::run_traits!), instead of shipping a client: each

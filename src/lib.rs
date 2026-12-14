@@ -61,6 +61,11 @@
 //! runners ([`run_traits!`]), never as a client building its own host. The
 //! application sizes the read buffers ([`app::READ_LIMIT`] by default).
 //!
+//! An application holds one `App` for as long as its sessions. A module
+//! borrowing a resource for one call (a binding's transport lent for one
+//! native call) forces an `App` per call: the session keeps the read
+//! buffers, and runs each call's `App` over them (`App::with_buffers`).
+//!
 //! ## Requests own, replies borrow
 //!
 //! A request owns its data, so the host may keep it. A reply borrows the

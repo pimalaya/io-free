@@ -163,8 +163,29 @@ pub trait Slot<S>: Vocab {
 /// Each path names a Rust module exporting `Module<'a>` and `Slot`.
 /// Generates `App<'a>` (the modules and the read buffers), `AppModules`,
 /// the vocabulary `AppVocab` with its sums `AppYield` and `AppOutput`,
-/// `App::new(&config)` and `Run` for `App`. A stream is closed by running
-/// its close, `app.run(|io| io.close(handle))`: the pump forgets its buffer.
+/// `App::new(&config)`, `App::with_buffers` and its `AppWithBuffers`, and
+/// `Run` for both. A stream is closed by running its close,
+/// `app.run(|io| io.close(handle))`: the pump forgets its buffer.
+///
+/// An application holds one `App` for as long as its sessions, by default:
+/// its modules own their views, and its buffers keep each stream's unread
+/// bytes and out-of-step mark from one run to the next. A module borrowing
+/// a resource for one call only forces an `App` per call while the streams
+/// outlive it, as in a binding leaving the I/O to the host language, whose
+/// transport is lent for one native call. The session then keeps the read
+/// buffers and runs each call's `App` over them (`App::with_buffers`):
+/// nothing moves, so a run cut off (a panic, a dropped future) marks the
+/// session's buffers, the `App`'s own untouched. Commands typed on
+/// `AppWithBuffers` keep the `App`'s own buffers out of their reach.
+///
+/// ```rust,ignore
+/// let mut buffers = ReadBuffers::new(READ_CAPACITY, READ_LIMIT);
+///
+/// for transport in calls {
+///     let mut app = App::new(&transport);
+///     app.with_buffers(&mut buffers).imap_noop(handle)?;
+/// }
+/// ```
 ///
 /// A line may start with one `#[cfg(..)]`, so that one catalogue follows
 /// the application's features: gated out, the line adds no variant, field,
@@ -449,6 +470,28 @@ macro_rules! app {
                     ),
                 }
             }
+
+            /// The modules over `buffers` in place of the `App`'s own, for a
+            /// session whose streams outlive the `App`: what a run leaves in
+            /// them stays with the session, a run cut off included.
+            pub fn with_buffers<'r>(
+                &'r mut self,
+                buffers: &'r mut $crate::buffer::ReadBuffers,
+            ) -> AppWithBuffers<'r, 'a> {
+                AppWithBuffers {
+                    modules: &mut self.modules,
+                    buffers,
+                }
+            }
+        }
+
+        /// The modules of an `App` over read buffers its caller keeps
+        /// (`App::with_buffers`), the `App`'s own out of reach.
+        pub struct AppWithBuffers<'r, 'a> {
+            /// The `App`'s modules.
+            pub modules: &'r mut AppModules<'a>,
+            /// The caller's read buffers, one per stream.
+            pub buffers: &'r mut $crate::buffer::ReadBuffers,
         }
     };
     (@blocking $($(#[cfg($c:meta)])? $f:ident : $($p:ident)::+ ;)+) => {
@@ -497,12 +540,25 @@ macro_rules! app {
                 >,
                 buffers: &mut $crate::buffer::ReadBuffers,
             ) -> AppOutput<'static> {
-                let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, buffers);
+                let modules = self;
+                $crate::run::Run::pump(&mut AppWithBuffers { modules, buffers }, coroutine)
+            }
+        }
+
+        impl<'a> $crate::run::Run for AppWithBuffers<'_, 'a> {
+            type Vocab = AppVocab;
+
+            fn pump<T>(
+                &mut self,
+                coroutine: ::core::pin::Pin<&mut (dyn ::core::future::Future<Output = T> + '_)>,
+            ) -> T {
+                let Self { modules, buffers } = self;
+                let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, &mut **buffers);
 
                 loop {
                     match pump.resume() {
                         $crate::pump::PumpState::Yielded { request, answer } => {
-                            self.dispatch(request, answer);
+                            modules.dispatch(request, answer);
                         }
                         $crate::pump::PumpState::Complete(output) => break output,
                     }
@@ -518,21 +574,12 @@ macro_rules! app {
                 coroutine: ::core::pin::Pin<&mut (dyn ::core::future::Future<Output = T> + '_)>,
             ) -> T {
                 let Self { modules, buffers } = self;
-                let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, buffers);
-
-                loop {
-                    match pump.resume() {
-                        $crate::pump::PumpState::Yielded { request, answer } => {
-                            modules.dispatch(request, answer);
-                        }
-                        $crate::pump::PumpState::Complete(output) => break output,
-                    }
-                }
+                $crate::run::Run::pump(&mut AppWithBuffers { modules, buffers }, coroutine)
             }
         }
     };
     (@async $($(#[cfg($c:meta)])? $f:ident : $($p:ident)::+ ;)+) => {
-        impl<'a> App<'a> {
+        impl<'a> AppWithBuffers<'_, 'a> {
             async fn pump<T>(
                 &mut self,
                 coroutine: ::core::pin::Pin<
@@ -540,7 +587,7 @@ macro_rules! app {
                 >,
             ) -> T {
                 let Self { modules, buffers } = self;
-                let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, buffers);
+                let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, &mut **buffers);
 
                 loop {
                     let (request, answer) = match pump.resume() {
@@ -594,7 +641,7 @@ macro_rules! app {
                 }
             }
 
-            #[allow(dead_code, unused_assignments)]
+            #[allow(dead_code)]
             fn nested<'b, C>(
                 &'b mut self,
                 coroutine: C,
@@ -613,23 +660,13 @@ macro_rules! app {
             {
                 $crate::app::Boxed::pin(async move {
                     let coroutine = ::core::pin::pin!(coroutine);
-                    let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, buffers);
-
-                    loop {
-                        let (request, answer) = match pump.resume() {
-                            $crate::pump::PumpState::Yielded { request, answer } => {
-                                (request, answer)
-                            }
-                            $crate::pump::PumpState::Complete(output) => break output,
-                        };
-
-                        self.dispatch(request, answer).await;
-                    }
+                    let modules = self;
+                    AppWithBuffers { modules, buffers }.pump(coroutine).await
                 })
             }
         }
 
-        impl<'a> $crate::run::RunAsync for App<'a> {
+        impl<'a> $crate::run::RunAsync for AppWithBuffers<'_, 'a> {
             type Vocab = AppVocab;
 
             fn run<F, Fut>(
@@ -648,12 +685,34 @@ macro_rules! app {
                 }
             }
         }
+
+        impl<'a> $crate::run::RunAsync for App<'a> {
+            type Vocab = AppVocab;
+
+            fn run<F, Fut>(
+                &mut self,
+                f: F,
+            ) -> impl ::core::future::Future<Output = Fut::Output> + ::core::marker::Send
+            where
+                F: FnOnce($crate::io::Io<AppVocab>) -> Fut,
+                Fut: ::core::future::Future + ::core::marker::Send,
+            {
+                let coroutine = f($crate::io::Io::new());
+
+                async move {
+                    let coroutine = ::core::pin::pin!(coroutine);
+                    let Self { modules, buffers } = self;
+                    AppWithBuffers { modules, buffers }.pump(coroutine).await
+                }
+            }
+        }
     };
 }
 
 /// Declares an application's flat catalogue as [`app!`](crate::app!) does,
 /// `#[cfg]` lines included, run asynchronously
-/// ([`RunAsync`](crate::run::RunAsync)).
+/// ([`RunAsync`](crate::run::RunAsync)), `App` and `AppWithBuffers` alike:
+/// a run dropped mid-command marks the buffers it ran over.
 ///
 /// Every module implements [`ServeAsync`],
 /// and each front run is boxed once: the nested dispatch is a recursive

@@ -1,0 +1,256 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -510,6 +510,43 @@
+             }
+         }
+ 
++        /// PROTOTYPE: the modules over read buffers kept out of the `App`.
++        pub struct AppOn<'r, 'a> {
++            pub modules: &'r mut AppModules<'a>,
++            pub buffers: &'r mut $crate::buffer::ReadBuffers,
++        }
++
++        impl<'a> App<'a> {
++            /// PROTOTYPE: runs over `buffers` in place of the App's own.
++            pub fn on<'r>(
++                &'r mut self,
++                buffers: &'r mut $crate::buffer::ReadBuffers,
++            ) -> AppOn<'r, 'a> {
++                AppOn { modules: &mut self.modules, buffers }
++            }
++        }
++
++        impl<'a> $crate::run::Run for AppOn<'_, 'a> {
++            type Vocab = AppVocab;
++
++            fn pump<T>(
++                &mut self,
++                coroutine: ::core::pin::Pin<&mut (dyn ::core::future::Future<Output = T> + '_)>,
++            ) -> T {
++                let AppOn { modules, buffers } = self;
++                let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, &mut **buffers);
++
++                loop {
++                    match pump.resume() {
++                        $crate::pump::PumpState::Yielded { request, answer } => {
++                            modules.dispatch(request, answer);
++                        }
++                        $crate::pump::PumpState::Complete(output) => break output,
++                    }
++                }
++            }
++        }
++
+         impl<'a> $crate::run::Run for App<'a> {
+             type Vocab = AppVocab;
+ 
+@@ -552,6 +589,52 @@
+                 }
+             }
+         }
++
++        /// PROTOTYPE: the modules over read buffers kept out of the App.
++        pub struct AppOn<'r, 'a> {
++            pub modules: &'r mut AppModules<'a>,
++            pub buffers: &'r mut $crate::buffer::ReadBuffers,
++        }
++
++        impl<'a> App<'a> {
++            /// PROTOTYPE: runs over `buffers` in place of the App's own.
++            pub fn on<'r>(
++                &'r mut self,
++                buffers: &'r mut $crate::buffer::ReadBuffers,
++            ) -> AppOn<'r, 'a> {
++                AppOn { modules: &mut self.modules, buffers }
++            }
++        }
++
++        impl<'a> $crate::run::RunAsync for AppOn<'_, 'a> {
++            type Vocab = AppVocab;
++
++            fn run<F, Fut>(
++                &mut self,
++                f: F,
++            ) -> impl ::core::future::Future<Output = Fut::Output> + ::core::marker::Send
++            where
++                F: FnOnce($crate::io::Io<AppVocab>) -> Fut,
++                Fut: ::core::future::Future + ::core::marker::Send,
++            {
++                let coroutine = f($crate::io::Io::new());
++
++                async move {
++                    let coroutine = ::core::pin::pin!(coroutine);
++                    let AppOn { modules, buffers } = self;
++                    let mut pump = $crate::pump::Pump::<AppVocab, _, _>::new(coroutine, &mut **buffers);
++
++                    loop {
++                        let (request, answer) = match pump.resume() {
++                            $crate::pump::PumpState::Yielded { request, answer } => (request, answer),
++                            $crate::pump::PumpState::Complete(output) => break output,
++                        };
++
++                        modules.dispatch(request, answer).await;
++                    }
++                }
++            }
++        }
+ 
+         impl<'a> AppModules<'a> {
+             #[allow(unused_variables)]
+--- a/tests/app.rs
++++ b/tests/app.rs
+@@ -924,3 +924,121 @@
+     assert_eq!(app.modules.stream.host.seen, ["open /run/x"]);
+     assert_eq!(*sink.borrow(), ["Open: Handle(1)"]);
+ }
++
++// ---------------------------------------------------------------------
++// PROTOTYPES: a session keeping its read buffers across Apps.
++
++/// The session's buffers, sized as a session sizes them.
++fn session_buffers() -> ReadBuffers {
++    ReadBuffers::new(64, 1024)
++}
++
++/// Today's pattern: the session moves its buffers into the App and back,
++/// leaving a placeholder; a panic skips the move back.
++#[test]
++fn proto_a_moved_in_buffer_loses_its_mark_on_a_panic() {
++    let config = config(Vec::new(), false, None);
++    let mut session = session_buffers();
++    let mut app = direct::App::new(&config);
++    let handle = app.run(connect).unwrap();
++
++    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
++        app.buffers = std::mem::replace(&mut session, ReadBuffers::new(0, 0));
++        let out = app.run(|io| line(io, handle));
++        session = std::mem::replace(&mut app.buffers, ReadBuffers::new(0, 0));
++        out
++    }));
++    assert!(unwound.is_err());
++
++    // The mark stayed with the App, the session holds the placeholder.
++    assert!(app.buffers.out_of_step(handle));
++    assert!(!session.out_of_step(handle));
++    app.modules.stream.host.reads = VecDeque::from([b"* LATE REPLY\n".as_slice()]);
++    let mut next = direct::App::new(&config);
++    next.modules.stream.host.reads = VecDeque::from([b"* LATE REPLY\n".as_slice()]);
++    next.buffers = std::mem::replace(&mut session, ReadBuffers::new(0, 0));
++    let err = next.run(|io| line(io, handle)).unwrap_err();
++    assert!(matches!(err, StreamError::BufferFull(_)), "{err:?}");
++}
++
++/// Option B: a guard swaps the session's buffers in and back on drop, so
++/// an unwind hands them back with the pump's mark.
++#[test]
++fn proto_a_guarded_swap_keeps_the_mark() {
++    struct Lent<'g, 'a> {
++        app: &'g mut direct::App<'a>,
++        outer: &'g mut ReadBuffers,
++    }
++    impl Drop for Lent<'_, '_> {
++        fn drop(&mut self) {
++            std::mem::swap(&mut self.app.buffers, self.outer);
++        }
++    }
++    fn lend<'a, T>(
++        app: &mut direct::App<'a>,
++        outer: &mut ReadBuffers,
++        f: impl FnOnce(&mut direct::App<'a>) -> T,
++    ) -> T {
++        std::mem::swap(&mut app.buffers, outer);
++        let guard = Lent { app, outer };
++        f(guard.app)
++    }
++
++    let config = config(Vec::new(), false, None);
++    let mut session = session_buffers();
++    let mut app = direct::App::new(&config);
++    let handle = lend(&mut app, &mut session, |app| app.run(connect)).unwrap();
++
++    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
++        lend(&mut app, &mut session, |app| app.run(|io| line(io, handle)))
++    }));
++    assert!(unwound.is_err());
++    assert!(session.out_of_step(handle));
++
++    let err = lend(&mut app, &mut session, |app| app.run(|io| line(io, handle))).unwrap_err();
++    assert!(matches!(err, StreamError::Refused(Refused::OutOfStep)), "{err:?}");
++}
++
++/// Option M: the App runs over the session's buffers, borrowed: nothing
++/// moves, so nothing is lost on a panic.
++#[test]
++fn proto_a_run_over_borrowed_buffers_keeps_the_mark() {
++    let config = config(Vec::new(), false, None);
++    let mut session = session_buffers();
++    let mut app = direct::App::new(&config);
++    let handle = app.on(&mut session).run(connect).unwrap();
++
++    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
++        app.on(&mut session).run(|io| line(io, handle))
++    }));
++    assert!(unwound.is_err());
++    assert!(session.out_of_step(handle));
++    assert!(!app.buffers.out_of_step(handle), "the App's own are untouched");
++
++    let err = app.on(&mut session).run(|io| line(io, handle)).unwrap_err();
++    assert!(matches!(err, StreamError::Refused(Refused::OutOfStep)), "{err:?}");
++
++    app.on(&mut session).run(|io| io.close(handle)).unwrap();
++    assert!(!session.out_of_step(handle));
++}
++
++/// Option M: a fresh App per call over the same session buffers, as a
++/// binding whose host lives one call; bytes read past a reply wait in the
++/// session for the next call's App.
++#[test]
++fn proto_unread_bytes_cross_apps_through_borrowed_buffers() {
++    let config = config(vec![b"* ONE\n* TWO\n"], false, None);
++    let mut session = session_buffers();
++
++    let mut first = direct::App::new(&config);
++    let handle = first.on(&mut session).run(connect).unwrap();
++    let one = first.on(&mut session).run(|io| line(io, handle)).unwrap();
++    drop(first);
++
++    let mut second = direct::App::new(&config);
++    second.modules.stream.host.reads = VecDeque::new();
++    let two = second.on(&mut session).run(|io| line(io, handle)).unwrap();
++
++    assert_eq!((one.as_str(), two.as_str()), ("* ONE", "* TWO"));
++    assert!(second.modules.stream.host.seen.is_empty(), "read from the session's buffer");
++}
+--- a/tests/run_traits.rs
++++ b/tests/run_traits.rs
+@@ -199,3 +199,30 @@
+     assert_eq!(by_hand.unwrap(), "again");
+     assert_eq!(app.modules.stream.opened, [handle.0, 2]);
+ }
++
++/// PROTOTYPE: a library's extension trait reaches the runner over
++/// borrowed buffers through its blanket implementation.
++#[test]
++fn proto_a_library_command_runs_over_borrowed_buffers() {
++    use io_free::buffer::ReadBuffers;
++
++    let mut session = ReadBuffers::new(64, 1024);
++    let mut app = blocking::App::new(&());
++    let handle = app.on(&mut session).echo_open(String::from("/run/echo")).unwrap();
++    let heard = app.on(&mut session).echo_say(handle, String::from("hello")).unwrap();
++
++    assert_eq!(heard, "hello");
++}
++
++/// PROTOTYPE: the same over an asynchronous catalogue.
++#[test]
++fn proto_a_library_command_runs_async_over_borrowed_buffers() {
++    use io_free::buffer::ReadBuffers;
++
++    let mut session = ReadBuffers::new(64, 1024);
++    let mut app = futures::App::new(&());
++    let handle = block_on(app.on(&mut session).echo_open(String::from("/run/echo"))).unwrap();
++    let heard = block_on(app.on(&mut session).echo_say(handle, String::from("hello"))).unwrap();
++
++    assert_eq!(heard, "hello");
++}

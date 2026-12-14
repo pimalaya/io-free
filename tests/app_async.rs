@@ -4,7 +4,8 @@
 //! modules, run by a minimal executor: a connect fronted by a decision
 //! coroutine boxed once per run, a run future that is `Send`, a run
 //! dropped mid-read whose stream a run of its close brings back in step,
-//! and lines following their `#[cfg]`.
+//! lines following their `#[cfg]`, and a run dropped over read buffers a
+//! session keeps.
 
 use std::{
     collections::VecDeque,
@@ -13,7 +14,13 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use io_free::{buffer::Handle, io::Io, pump::Refused, run::RunAsync, vocab::Yields};
+use io_free::{
+    buffer::{Handle, HostBuffers, ReadBuffers},
+    io::Io,
+    pump::Refused,
+    run::RunAsync,
+    vocab::Yields,
+};
 
 use common::{StreamConnect, StreamError, StreamRead, TestAsk};
 
@@ -270,4 +277,30 @@ fn a_dropped_run_marks_its_stream_until_closed() {
         app.modules.stream.seen,
         ["open /run/target", "close 1", "read 1"],
     );
+}
+
+/// A run over a session's buffers dropped while its read waits marks them,
+/// the `App`'s own untouched: the session's next `App` is refused unseen
+/// by its host, the mark living with the buffers.
+#[test]
+fn a_dropped_run_over_borrowed_buffers_marks_them() {
+    let mut session = ReadBuffers::new(64, 1024);
+    let mut app = App::new(&());
+    let handle = block_on(app.with_buffers(&mut session).run(connect)).unwrap();
+
+    {
+        let mut runner = app.with_buffers(&mut session);
+        let mut run = pin!(runner.run(|io| line(io, handle)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+    }
+    assert!(session.out_of_step(handle));
+    assert!(!app.buffers.out_of_step(handle));
+
+    let mut next = App::new(&());
+    let mut runner = next.with_buffers(&mut session);
+    let err = block_on(send(runner.run(|io| line(io, handle)))).unwrap_err();
+
+    assert!(matches!(err, StreamError::Refused(Refused::OutOfStep)));
+    assert!(next.modules.stream.seen.is_empty());
 }

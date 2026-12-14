@@ -5,13 +5,15 @@
 //! answering connects through a decision coroutine nested on the same
 //! catalogue, an override, a module borrowing a sink, a catalogue
 //! borrowing nothing, a stream closed out of its out-of-step mark by a run
-//! of its close, one module owning every stream of its slot, and lines
-//! following their `#[cfg]`.
+//! of its close, one module owning every stream of its slot, lines
+//! following their `#[cfg]`, and read buffers a session keeps across the
+//! `App` of each call.
 
 use std::{
     cell::RefCell,
     collections::VecDeque,
     marker::PhantomData,
+    mem,
     panic::{self, AssertUnwindSafe},
     sync::Arc,
 };
@@ -820,6 +822,87 @@ fn an_application_sizes_the_read_buffers() {
 
     let err = app.run(hello).unwrap_err();
     assert!(matches!(err, StreamError::BufferFull(_)));
+}
+
+/// Read buffers a session keeps across the `App` of each call.
+fn session_buffers() -> ReadBuffers {
+    ReadBuffers::new(64, 1024)
+}
+
+/// What `App::with_buffers` guards against: a session moving its buffers
+/// into the `App` and back, a placeholder left in their place, loses the
+/// out-of-step mark when a panic skips the move back. The next run fails
+/// on the placeholder's zero capacity; a placeholder able to read would
+/// read the late reply as its own.
+#[test]
+fn buffers_moved_into_the_app_lose_their_mark_on_a_panic() {
+    let config = config(Vec::new(), false, None);
+    let mut session = session_buffers();
+    let mut app = direct::App::new(&config);
+    let handle = app.run(connect).unwrap();
+
+    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
+        app.buffers = mem::replace(&mut session, ReadBuffers::new(0, 0));
+        let read = app.run(|io| line(io, handle));
+        session = mem::replace(&mut app.buffers, ReadBuffers::new(0, 0));
+        read
+    }));
+    assert!(unwound.is_err());
+    assert!(app.buffers.out_of_step(handle));
+    assert!(!session.out_of_step(handle));
+
+    let mut next = direct::App::new(&config);
+    next.modules.stream.host.reads = VecDeque::from([b"* LATE REPLY\n".as_slice()]);
+    next.buffers = mem::replace(&mut session, ReadBuffers::new(0, 0));
+    let err = next.run(|io| line(io, handle)).unwrap_err();
+    assert!(matches!(err, StreamError::BufferFull(_)), "{err:?}");
+}
+
+/// A run over a session's buffers panicking mid-read marks them, the
+/// `App`'s own untouched: nothing moves, so nothing is left behind. The
+/// next run is refused until a run of the close clears the mark.
+#[test]
+fn a_run_over_borrowed_buffers_keeps_its_mark_on_a_panic() {
+    let config = config(Vec::new(), false, None);
+    let mut session = session_buffers();
+    let mut app = direct::App::new(&config);
+    let handle = app.with_buffers(&mut session).run(connect).unwrap();
+
+    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
+        app.with_buffers(&mut session).run(|io| line(io, handle))
+    }));
+    assert!(unwound.is_err());
+    assert!(session.out_of_step(handle));
+    assert!(!app.buffers.out_of_step(handle));
+
+    let err = app.with_buffers(&mut session).run(|io| line(io, handle));
+    assert!(matches!(err, Err(StreamError::Refused(Refused::OutOfStep))));
+
+    let closed = app.with_buffers(&mut session).run(|io| io.close(handle));
+    assert!(closed.is_ok());
+    assert!(!session.out_of_step(handle));
+}
+
+/// A fresh `App` per call over one session's buffers, as a binding whose
+/// transport lives one call: the bytes read past a reply wait in the
+/// session for the next call's `App`, which asks its host nothing.
+#[test]
+fn unread_bytes_cross_apps_through_borrowed_buffers() {
+    let config = config(vec![b"* ONE\n* TWO\n"], false, None);
+    let mut session = session_buffers();
+
+    let mut first = direct::App::new(&config);
+    let handle = first.with_buffers(&mut session).run(connect).unwrap();
+    let one = first.with_buffers(&mut session).run(|io| line(io, handle));
+    drop(first);
+
+    let mut second = direct::App::new(&config);
+    second.modules.stream.host.reads = VecDeque::new();
+    let two = second.with_buffers(&mut session).run(|io| line(io, handle));
+
+    assert_eq!(one.unwrap(), "* ONE");
+    assert_eq!(two.unwrap(), "* TWO");
+    assert!(second.modules.stream.host.seen.is_empty());
 }
 
 /// Every request of the slot reaches its one module: streams numbered from

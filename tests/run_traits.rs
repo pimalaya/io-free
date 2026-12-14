@@ -2,7 +2,7 @@
 //!
 //! A small line protocol extending `Run` and `RunAsync` through
 //! `run_traits!`, its commands called on a blocking and an asynchronous
-//! catalogue sharing one module.
+//! catalogue sharing one module, and over read buffers a session keeps.
 
 use std::{
     future::Future,
@@ -10,7 +10,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use io_free::{io::Io, run::Run};
+use io_free::{buffer::ReadBuffers, io::Io, run::Run};
 
 use common::TestAsk;
 
@@ -198,4 +198,35 @@ fn a_command_runs_as_the_runner_would_run_it() {
 
     assert_eq!(by_hand.unwrap(), "again");
     assert_eq!(app.modules.stream.opened, [handle.0, 2]);
+}
+
+/// A library's command reaches the modules over a session's buffers
+/// through its blanket implementation, as on the `App` itself.
+#[test]
+fn a_library_command_runs_over_borrowed_buffers() {
+    let mut session = ReadBuffers::new(64, 1024);
+    let mut app = blocking::App::new(&());
+
+    let path = String::from("/run/echo");
+    let handle = app.with_buffers(&mut session).echo_open(path).unwrap();
+    let line = String::from("hello");
+    let heard = app.with_buffers(&mut session).echo_say(handle, line);
+
+    assert_eq!(heard.unwrap(), "hello");
+    assert_eq!(app.modules.stream.opened, [1]);
+}
+
+/// The same over an asynchronous catalogue.
+#[test]
+fn a_library_command_runs_async_over_borrowed_buffers() {
+    let mut session = ReadBuffers::new(64, 1024);
+    let mut app = futures::App::new(&());
+
+    let path = String::from("/run/echo");
+    let handle = block_on(app.with_buffers(&mut session).echo_open(path)).unwrap();
+    let line = String::from("hello");
+    let heard = block_on(app.with_buffers(&mut session).echo_say(handle, line));
+
+    assert_eq!(heard.unwrap(), "hello");
+    assert_eq!(app.modules.stream.opened, [1]);
 }
