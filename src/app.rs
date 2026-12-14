@@ -197,7 +197,9 @@ pub trait Slot<S>: Vocab {
 /// or `super::` path or a module local to a function body does not.
 ///
 /// ```rust,ignore
-/// io_free::app! {
+/// use io_free::app;
+///
+/// app! {
 ///     #[cfg(feature = "imap")]
 ///     net: io_net_std;
 ///     env: io_env_std;
@@ -719,7 +721,9 @@ macro_rules! app {
 /// future.
 ///
 /// ```rust,ignore
-/// io_free::app_async! {
+/// use io_free::app_async;
+///
+/// app_async! {
 ///     net: io_net_tokio;
 ///     env: io_env_std;
 /// }
@@ -730,4 +734,27 @@ macro_rules! app_async {
         $crate::app!(@catalogue $($(#[cfg($c)])? $f: $($p)::+;)+);
         $crate::app!(@async $($(#[cfg($c)])? $f: $($p)::+;)+);
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::run::Run;
+
+    /// A catalogue whose every line is gated out, its `with_buffers` left
+    /// unused.
+    #[allow(dead_code)]
+    mod gated_out {
+        app! {
+            #[cfg(any())]
+            env: crate::unbuilt;
+        }
+    }
+
+    /// A catalogue gated out whole builds from anything and runs a
+    /// coroutine asking nothing.
+    #[test]
+    fn a_catalogue_gated_out_whole_runs_what_asks_nothing() {
+        let mut app = gated_out::App::new(&());
+        assert_eq!(app.run(|_| async { 7 }), 7);
+    }
 }

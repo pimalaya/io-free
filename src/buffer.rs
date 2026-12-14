@@ -417,15 +417,65 @@ mod tests {
     }
 
     #[test]
-    fn consumed_bytes_make_room_without_growing() {
+    fn consumed_bytes_are_compacted_before_growing() {
         let mut buffer = ReadBuffer::new(4, 4);
-        assert_eq!(fill(&mut buffer), Ok(4));
+        buffer.spare(H).unwrap().copy_from_slice(b"abcd");
+        buffer.filled(H, 4);
 
-        buffer.view(H).consume(3);
+        buffer.view(H).consume(2);
         buffer.consume(H);
 
-        assert_eq!(fill(&mut buffer), Ok(3));
-        assert_eq!(buffer.view(H).data().len(), 4);
+        let spare = buffer.spare(H).unwrap();
+        assert_eq!(spare.len(), 2);
+        spare.copy_from_slice(b"ef");
+        buffer.filled(H, 2);
+
+        assert_eq!(buffer.view(H).data(), b"cdef");
+        assert_eq!(buffer.spare(H), Err(ReadBufferFull(4)));
+    }
+
+    #[test]
+    fn consuming_past_the_end_saturates() {
+        let mut buffer = ReadBuffer::new(4, 4);
+        buffer.spare(H).unwrap()[..2].copy_from_slice(b"ab");
+        buffer.filled(H, 2);
+
+        let mut view = buffer.view(H);
+        view.consume(1);
+        view.consume(usize::MAX);
+        buffer.consume(H);
+
+        assert!(buffer.view(H).data().is_empty());
+    }
+
+    /// A view shows what is left to consume, so one closure takes messages
+    /// one after the other without an offset of its own.
+    #[test]
+    fn consuming_advances_the_view() {
+        let mut buffer = ReadBuffer::new(8, 8);
+        buffer.spare(H).unwrap()[..6].copy_from_slice(b"a\nbc\nd");
+        buffer.filled(H, 6);
+
+        let mut view = buffer.view(H);
+        view.consume(2);
+        assert_eq!(view.data(), b"bc\nd");
+        view.consume(3);
+        assert_eq!(view.data(), b"d");
+        buffer.consume(H);
+
+        assert_eq!(buffer.view(H).data(), b"d");
+    }
+
+    #[test]
+    fn a_removed_stream_starts_over() {
+        let mut buffer = ReadBuffer::new(4, 4);
+        buffer.spare(H).unwrap().copy_from_slice(b"abcd");
+        buffer.filled(H, 4);
+
+        buffer.remove(H);
+        assert!(buffer.is_empty());
+        assert!(!buffer.view(H).eof());
+        assert_eq!(buffer.spare(H).unwrap().len(), 4);
     }
 
     #[test]

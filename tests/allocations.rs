@@ -576,7 +576,9 @@ mod stamp {
 }
 
 mod catalogue {
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         time: crate::clock;
         stamp: crate::stamp;
     }

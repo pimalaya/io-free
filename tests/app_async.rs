@@ -171,18 +171,10 @@ mod env_async {
 }
 
 mod tokio_like {
-    io_free::app_async! {
-        stream: crate::stream_async;
-        env: crate::env_async;
-    }
-}
+    use io_free::app_async;
 
-/// The asynchronous catalogue with its lines following their `#[cfg]`.
-mod gated {
-    io_free::app_async! {
-        #[cfg(any())]
-        stream: crate::unbuilt;
-        #[cfg(all())]
+    app_async! {
+        stream: crate::stream_async;
         env: crate::env_async;
     }
 }
@@ -241,14 +233,6 @@ fn an_async_catalogue_runs_a_fronted_connect() {
         app.modules.stream.seen,
         ["open /run/target", "read 1", "close 1"]
     );
-}
-
-/// The line on answers; the line off, naming no module, is not built.
-#[test]
-fn an_async_catalogue_line_follows_its_cfg() {
-    let mut app = gated::App::new(&());
-    let target = block_on(send(app.run(|io| io.env_get("TARGET"))));
-    assert_eq!(target, Some(String::from("/run/target")));
 }
 
 /// A run dropped while its read waits marks the stream: the next is

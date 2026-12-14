@@ -543,3 +543,110 @@ macro_rules! capability {
         impl<V> $name for V {}
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use crate::{
+        buffer::Handle,
+        vocab::{Request, Yields},
+    };
+
+    /// Opens a stream.
+    pub enum Connect {}
+
+    impl Request for Connect {
+        type Params = String;
+        type Output<'a> = ();
+    }
+
+    /// Reads a stream.
+    pub enum Read {}
+
+    impl Request for Read {
+        type Params = Handle;
+        type Output<'a> = ();
+    }
+
+    /// Closes a stream.
+    pub enum Close {}
+
+    impl Request for Close {
+        type Params = Handle;
+        type Output<'a> = ();
+    }
+
+    /// Reads an environment variable.
+    pub enum EnvGet {}
+
+    impl Request for EnvGet {
+        type Params = String;
+        type Output<'a> = Option<String>;
+    }
+
+    vocab! {
+        Stream, StreamYield, StreamOutput {
+            Connect(Connect),
+            Read(Read),
+            Close(Close),
+        }
+    }
+
+    /// The stream group, embedded as `Stream(group ...)`.
+    macro_rules! stream_group {
+        (@yield) => { crate::vocab::tests::StreamYield };
+        (@output $a:lifetime) => { crate::vocab::tests::StreamOutput<$a> };
+        (@embed $io:tt, $($args:tt)*) => {
+            $io::vocab!(@embed crate::vocab::tests::Stream, [
+                crate::vocab::tests::Connect,
+                crate::vocab::tests::Read,
+                crate::vocab::tests::Close,
+            ], $($args)*);
+        };
+    }
+
+    use stream_group;
+
+    vocab! {
+        Grouped, GroupedYield, GroupedOutput {
+            Stream(group crate::vocab::tests::stream_group),
+            Env(EnvGet),
+        }
+    }
+
+    vocab! {
+        Gated, GatedYield, GatedOutput {
+            Read(Read),
+            #[cfg(any())]
+            Close(Close),
+            #[cfg(all())]
+            Connect(Connect),
+        }
+    }
+
+    /// `take` picks a request out of the sum, through a group's variant
+    /// too, and gives the sum back whole for any other request; a gated-in
+    /// entry has it, a gated-out one has none to call.
+    #[test]
+    fn take_picks_plain_grouped_and_gated_entries() {
+        let env = <Grouped as Yields<EnvGet>>::wrap(String::from("HOME"));
+        let env = <Grouped as Yields<Close>>::take(env).expect_err("an env");
+        assert!(<Grouped as Yields<EnvGet>>::take(env).is_ok());
+
+        let close = <Grouped as Yields<Close>>::wrap(Handle(4));
+        let close = <Grouped as Yields<Read>>::take(close).expect_err("a close");
+        let close = <Grouped as Yields<EnvGet>>::take(close).expect_err("a close");
+        assert_eq!(
+            <Grouped as Yields<Close>>::take(close).ok(),
+            Some(Handle(4))
+        );
+
+        let connect = <Gated as Yields<Connect>>::wrap(String::from("x"));
+        let connect = <Gated as Yields<Read>>::take(connect).expect_err("a connect");
+        assert_eq!(
+            <Gated as Yields<Connect>>::take(connect).ok(),
+            Some(String::from("x"))
+        );
+    }
+}

@@ -62,7 +62,9 @@ pub trait RunAsync {
 /// between bars. A command moves its arguments into its coroutine.
 ///
 /// ```rust,ignore
-/// io_free::run_traits! {
+/// use io_free::run_traits;
+///
+/// run_traits! {
 ///     /// The IMAP commands, run blocking.
 ///     pub trait ImapRun;
 ///     /// The IMAP commands, run as futures.

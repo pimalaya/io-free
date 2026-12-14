@@ -96,31 +96,6 @@ fn a_group_travels_in_one_variant() {
     assert_eq!(asked, ["connect", "close", "env"]);
 }
 
-/// `take` picks a request out of the sum, through a group's variant too,
-/// and gives the sum back whole for any other request; a gated-in entry
-/// has it, a gated-out one has none to call.
-#[test]
-fn take_picks_plain_grouped_and_gated_entries() {
-    let env = <Grouped as Yields<EnvGet>>::wrap(String::from("HOME"));
-    let env = <Grouped as Yields<StreamClose>>::take(env).expect_err("an env");
-    assert!(<Grouped as Yields<EnvGet>>::take(env).is_ok());
-
-    let close = <Grouped as Yields<StreamClose>>::wrap(Handle(4));
-    let close = <Grouped as Yields<StreamRead>>::take(close).expect_err("a close");
-    let close = <Grouped as Yields<EnvGet>>::take(close).expect_err("a close");
-    assert_eq!(
-        <Grouped as Yields<StreamClose>>::take(close).ok(),
-        Some(Handle(4))
-    );
-
-    let connect = <Inner as Yields<StreamConnect>>::wrap(String::from("x"));
-    let connect = <Inner as Yields<StreamRead>>::take(connect).expect_err("a connect");
-    assert_eq!(
-        <Inner as Yields<StreamConnect>>::take(connect).ok(),
-        Some(String::from("x"))
-    );
-}
-
 /// Connects, writes, reads one byte.
 async fn exchange<V>(io: Io<V>) -> u8
 where

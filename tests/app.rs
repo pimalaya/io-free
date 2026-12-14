@@ -1,36 +1,28 @@
 //! # Application catalogue
 //!
-//! Catalogues declared with `app!` running coroutines blocking: a library
-//! coroutine reaching its modules with no match written, a stream module
-//! answering connects through a decision coroutine nested on the same
-//! catalogue, an override, a module borrowing a sink, a catalogue
-//! borrowing nothing, a stream closed out of its out-of-step mark by a run
-//! of its close, one module owning every stream of its slot, lines
-//! following their `#[cfg]`, and read buffers a session keeps across the
-//! `App` of each call.
+//! Catalogues declared with `app!` running coroutines blocking, for what
+//! no host crate shows with its real module: a stream module answering
+//! connects through a decision coroutine nested on the same catalogue and
+//! reading the environment module, an override by module type, modules
+//! borrowing a sink, one module owning every stream of its slot, a wait
+//! included, lines following their `#[cfg]` down to the slots, and a
+//! layer forwarding notifications into the catalogue.
 
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    marker::PhantomData,
-    mem,
-    panic::{self, AssertUnwindSafe},
-    sync::Arc,
-};
+use std::{cell::RefCell, marker::PhantomData, sync::Arc};
 
 use io_free::{
     app::Slot,
-    buffer::{Handle, HostBuffers, ReadBuffers},
+    buffer::{Handle, ReadBuffers},
     io::Io,
     run::Run,
+    vocab,
     vocab::Yields,
 };
 
 use common::{
     EnvGet, EnvSlot, NotifySend, StreamConnect, StreamError, StreamIo, StreamOpen, StreamRead,
-    TestAsk, Unavailable, Watch, Woken,
+    TestAsk, Watch, Woken,
 };
-use io_free::pump::Refused;
 
 mod common;
 
@@ -415,29 +407,29 @@ mod stream_table {
 }
 
 mod whole {
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         stream: crate::stream_table;
     }
 }
 
 mod direct {
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         stream: crate::stream_proxy;
         env: crate::env_none;
     }
 }
 
 mod proxied {
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         stream: crate::stream_proxy;
         env: crate::env_map;
         notify: crate::notify_sink;
-    }
-}
-
-mod bare {
-    io_free::app! {
-        env: crate::env_none;
     }
 }
 
@@ -485,14 +477,10 @@ mod env_shared {
     pub type Slot = EnvSlot;
 }
 
-mod shared {
-    io_free::app! {
-        env: crate::env_shared;
-    }
-}
-
 mod mixed {
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         env: crate::env_shared;
         notify: crate::notify_sink;
     }
@@ -504,7 +492,9 @@ mod mixed {
 mod gated {
     use crate::env_map;
 
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         #[cfg(all())]
         env: env_map;
         #[cfg(any())]
@@ -528,14 +518,6 @@ mod gated {
         };
 
         ask + output
-    }
-}
-
-/// A catalogue whose every line is gated out.
-mod gated_out {
-    io_free::app! {
-        #[cfg(any())]
-        env: crate::unbuilt;
     }
 }
 
@@ -651,20 +633,6 @@ async fn line<V: Yields<StreamRead>>(io: Io<V>, handle: Handle) -> Result<String
     .await
 }
 
-#[test]
-fn a_library_coroutine_runs_on_the_catalogue() {
-    let config = config(vec![b"* HELLO\n"], false, None);
-    let mut app = direct::App::new(&config);
-
-    let greeting = app.run(hello).unwrap();
-
-    assert_eq!(greeting, "* HELLO");
-    assert_eq!(
-        app.modules.stream.host.seen,
-        ["open example.org:143", "read 1", "write 1 HI", "close 1"],
-    );
-}
-
 /// The front's own requests reach the catalogue: the environment module
 /// answers its `EnvGet`, the plain host its `StreamOpen` and the tunnel's
 /// bytes. The greeting came in the proxy's read and reaches the session
@@ -726,45 +694,6 @@ fn a_module_borrows_its_sink() {
     assert_eq!(*sink.borrow(), ["Mail: 2 new", "Mail: 2 new"]);
 }
 
-#[test]
-fn a_failed_request_and_the_coroutine_goes_on() {
-    let config = config(Vec::new(), false, None);
-    let mut app = proxied::App::new(&config);
-
-    let (notified, after) = app.run(|io| async move {
-        let notified = io.notify("Mail").await;
-        let after = io.env_get("PROXY").await;
-        (notified, after)
-    });
-
-    assert_eq!(notified, Err(Unavailable));
-    assert_eq!(after, None);
-}
-
-/// Every module borrows nothing: the catalogue still takes the
-/// configuration's lifetime, and any configuration builds it.
-#[test]
-fn a_catalogue_borrowing_nothing_builds_from_any_configuration() {
-    let mut app = bare::App::new(&());
-    let value = app.run(|io| io.env_get("HOME"));
-    assert_eq!(value, None);
-}
-
-/// A module sharing its view borrows nothing of the configuration: an
-/// `App<'static>` is built from one dropped right after.
-#[test]
-fn an_app_owning_its_views_outlives_its_configuration() {
-    let mut app: shared::App<'static> = {
-        let config = shared_config(None);
-        shared::App::new(&config)
-    };
-
-    assert_eq!(Arc::strong_count(&app.modules.env.view), 1);
-
-    let value = app.run(|io| io.env_get("PROXY"));
-    assert_eq!(value, Some(String::from("proxy.test")));
-}
-
 /// A shared view and a borrowed one sit in one catalogue, each module
 /// built from its own.
 #[test]
@@ -782,127 +711,6 @@ fn a_shared_view_and_a_borrowed_one_build_one_app() {
     .unwrap();
 
     assert_eq!(*sink.borrow(), ["Proxy: proxy.test"]);
-}
-
-/// A host panicking mid-read drops the run: the stream is out of step,
-/// refused unseen by the host, until a run of its close clears it, its
-/// buffer forgotten by the pump whatever the host does.
-#[test]
-fn closing_a_stream_clears_its_out_of_step_mark() {
-    let config = config(Vec::new(), false, None);
-    let mut app = direct::App::new(&config);
-    let handle = app.run(connect).unwrap();
-
-    let unwound = panic::catch_unwind(AssertUnwindSafe(|| app.run(|io| line(io, handle))));
-    assert!(unwound.is_err());
-    assert!(app.buffers.out_of_step(handle));
-
-    let err = app.run(|io| line(io, handle)).unwrap_err();
-    assert!(matches!(err, StreamError::Refused(Refused::OutOfStep)));
-
-    app.run(|io| io.close(handle)).unwrap();
-    assert!(!app.buffers.out_of_step(handle));
-
-    app.modules.stream.host.reads = VecDeque::from([b"* BACK\n".as_slice()]);
-    let greeting = app.run(|io| line(io, handle)).unwrap();
-
-    assert_eq!(greeting, "* BACK");
-    assert_eq!(
-        app.modules.stream.host.seen,
-        ["open example.org:143", "read 1", "close 1", "read 1"],
-    );
-}
-
-/// Replacing the buffers before the first run sizes every stream's.
-#[test]
-fn an_application_sizes_the_read_buffers() {
-    let config = config(vec![b"* HELLO, A LONG GREETING\n"], false, None);
-    let mut app = direct::App::new(&config);
-    app.buffers = ReadBuffers::new(4, 8);
-
-    let err = app.run(hello).unwrap_err();
-    assert!(matches!(err, StreamError::BufferFull(_)));
-}
-
-/// Read buffers a session keeps across the `App` of each call.
-fn session_buffers() -> ReadBuffers {
-    ReadBuffers::new(64, 1024)
-}
-
-/// What `App::with_buffers` guards against: a session moving its buffers
-/// into the `App` and back, a placeholder left in their place, loses the
-/// out-of-step mark when a panic skips the move back. The next run fails
-/// on the placeholder's zero capacity; a placeholder able to read would
-/// read the late reply as its own.
-#[test]
-fn buffers_moved_into_the_app_lose_their_mark_on_a_panic() {
-    let config = config(Vec::new(), false, None);
-    let mut session = session_buffers();
-    let mut app = direct::App::new(&config);
-    let handle = app.run(connect).unwrap();
-
-    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
-        app.buffers = mem::replace(&mut session, ReadBuffers::new(0, 0));
-        let read = app.run(|io| line(io, handle));
-        session = mem::replace(&mut app.buffers, ReadBuffers::new(0, 0));
-        read
-    }));
-    assert!(unwound.is_err());
-    assert!(app.buffers.out_of_step(handle));
-    assert!(!session.out_of_step(handle));
-
-    let mut next = direct::App::new(&config);
-    next.modules.stream.host.reads = VecDeque::from([b"* LATE REPLY\n".as_slice()]);
-    next.buffers = mem::replace(&mut session, ReadBuffers::new(0, 0));
-    let err = next.run(|io| line(io, handle)).unwrap_err();
-    assert!(matches!(err, StreamError::BufferFull(_)), "{err:?}");
-}
-
-/// A run over a session's buffers panicking mid-read marks them, the
-/// `App`'s own untouched: nothing moves, so nothing is left behind. The
-/// next run is refused until a run of the close clears the mark.
-#[test]
-fn a_run_over_borrowed_buffers_keeps_its_mark_on_a_panic() {
-    let config = config(Vec::new(), false, None);
-    let mut session = session_buffers();
-    let mut app = direct::App::new(&config);
-    let handle = app.with_buffers(&mut session).run(connect).unwrap();
-
-    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
-        app.with_buffers(&mut session).run(|io| line(io, handle))
-    }));
-    assert!(unwound.is_err());
-    assert!(session.out_of_step(handle));
-    assert!(!app.buffers.out_of_step(handle));
-
-    let err = app.with_buffers(&mut session).run(|io| line(io, handle));
-    assert!(matches!(err, Err(StreamError::Refused(Refused::OutOfStep))));
-
-    let closed = app.with_buffers(&mut session).run(|io| io.close(handle));
-    assert!(closed.is_ok());
-    assert!(!session.out_of_step(handle));
-}
-
-/// A fresh `App` per call over one session's buffers, as a binding whose
-/// transport lives one call: the bytes read past a reply wait in the
-/// session for the next call's `App`, which asks its host nothing.
-#[test]
-fn unread_bytes_cross_apps_through_borrowed_buffers() {
-    let config = config(vec![b"* ONE\n* TWO\n"], false, None);
-    let mut session = session_buffers();
-
-    let mut first = direct::App::new(&config);
-    let handle = first.with_buffers(&mut session).run(connect).unwrap();
-    let one = first.with_buffers(&mut session).run(|io| line(io, handle));
-    drop(first);
-
-    let mut second = direct::App::new(&config);
-    second.modules.stream.host.reads = VecDeque::new();
-    let two = second.with_buffers(&mut session).run(|io| line(io, handle));
-
-    assert_eq!(one.unwrap(), "* ONE");
-    assert_eq!(two.unwrap(), "* TWO");
-    assert!(second.modules.stream.host.seen.is_empty());
 }
 
 /// Every request of the slot reaches its one module: streams numbered from
@@ -955,15 +763,7 @@ fn a_catalogue_line_follows_its_cfg() {
     assert!(SlotProbe::<proxied::AppVocab, NotifySend>(PhantomData).holds());
 }
 
-/// A catalogue gated out whole builds from anything and runs a coroutine
-/// asking nothing.
-#[test]
-fn a_catalogue_gated_out_whole_runs_what_asks_nothing() {
-    let mut app = gated_out::App::new(&());
-    assert_eq!(app.run(|_| async { 7 }), 7);
-}
-
-io_free::vocab! {
+vocab! {
     Inner, InnerYield, InnerOutput {
         Open(StreamOpen),
         Env(EnvGet),

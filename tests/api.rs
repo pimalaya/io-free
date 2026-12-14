@@ -248,69 +248,6 @@ fn buffers_per_stream_are_lent_and_forgotten_at_the_close() {
 }
 
 #[test]
-fn consumed_bytes_are_compacted_before_growing() {
-    let mut buffer = ReadBuffer::new(4, 4);
-    let spare = buffer.spare(Handle(0)).unwrap();
-    spare.copy_from_slice(b"abcd");
-    buffer.filled(Handle(0), 4);
-
-    buffer.view(Handle(0)).consume(2);
-    buffer.consume(Handle(0));
-
-    let spare = buffer.spare(Handle(0)).unwrap();
-    assert_eq!(spare.len(), 2);
-    spare.copy_from_slice(b"ef");
-    buffer.filled(Handle(0), 2);
-
-    assert_eq!(buffer.view(Handle(0)).data(), b"cdef");
-    assert_eq!(buffer.spare(Handle(0)), Err(ReadBufferFull(4)));
-}
-
-#[test]
-fn consuming_past_the_end_saturates() {
-    let mut buffer = ReadBuffer::new(4, 4);
-    buffer.spare(Handle(0)).unwrap()[..2].copy_from_slice(b"ab");
-    buffer.filled(Handle(0), 2);
-
-    let mut view = buffer.view(Handle(0));
-    view.consume(1);
-    view.consume(usize::MAX);
-    buffer.consume(Handle(0));
-
-    assert!(buffer.view(Handle(0)).data().is_empty());
-}
-
-/// A view shows what is left to consume, so one closure takes messages one
-/// after the other without an offset of its own.
-#[test]
-fn consuming_advances_the_view() {
-    let mut buffer = ReadBuffer::new(8, 8);
-    buffer.spare(Handle(0)).unwrap()[..6].copy_from_slice(b"a\nbc\nd");
-    buffer.filled(Handle(0), 6);
-
-    let mut view = buffer.view(Handle(0));
-    view.consume(2);
-    assert_eq!(view.data(), b"bc\nd");
-    view.consume(3);
-    assert_eq!(view.data(), b"d");
-    buffer.consume(Handle(0));
-
-    assert_eq!(buffer.view(Handle(0)).data(), b"d");
-}
-
-#[test]
-fn a_removed_stream_starts_over() {
-    let mut buffer = ReadBuffer::new(4, 4);
-    buffer.spare(Handle(0)).unwrap().copy_from_slice(b"abcd");
-    buffer.filled(Handle(0), 4);
-
-    buffer.remove(Handle(0));
-    assert!(buffer.is_empty());
-    assert!(!buffer.view(Handle(0)).eof());
-    assert_eq!(buffer.spare(Handle(0)).unwrap().len(), 4);
-}
-
-#[test]
 fn the_pump_lends_its_buffers_and_answers_directly() {
     let coroutine = async {
         let io = Io::<App>::new();
