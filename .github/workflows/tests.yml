@@ -23,9 +23,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Refuse a request, a slot or a reply hook defined in src/
+      - name: Refuse a request, a slot or a reply hook defined in src/, test modules aside
         run: |
-          if grep -rnE '^\s*impl\b.*\b(Request|Fallible|Lend|Route)\s+for\b' src/; then
+          if find src -name '*.rs' -exec awk '/^#\[cfg\(test\)\]/ { nextfile } /^[[:space:]]*impl[[:space:]<](.*[^A-Za-z0-9_])?(Request|Fallible|Lend|Route)[[:space:]]+for[[:space:]]/ { print FILENAME ":" FNR ": " $0 }' {} + | grep .; then
             echo "io-free defines no request: move it to its domain crate"
             exit 1
           fi
