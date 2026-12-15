@@ -33,8 +33,9 @@ Carried over from the same session (not this change):
 - [ ] The merge to master (family-migration tasks, step 2) waits for this change
 
 Night run of 2026-12-14 (owner: "go to the end of the plan; at the exit everything committed, pushed and pinned on the latest commits in every app: himalaya, cardamum, calendula, ortie, carillon, neverest, android; review in the morning"):
-- [ ] Tier 1 (io-free, small io-* crates and std hosts, io-net, io-socks, io-fs-std, io-net-std), tier 2 (io-http, io-maildir, io-mbox, io-vdir, io-oauth), tier 3 (io-jmap, io-managesieve, io-msgraph, io-pim-discovery, io-webdav), tier 4 (io-imap, io-smtp, Google crates) executed by agents in parallel, uncommitted; brief in the session scratchpad execute-brief.md
-- [ ] Per tier: review the diff stat, commit signed per repository (`test: ...` conventional message, no trailer), push to the work branch (master for io-free, the small crates, io-net, io-socks, io-net-std, io-fs-std, io-pim; coroutine-v2 for the others; ortie's local master pushes to origin coroutine-v2; io-maildir has no upstream set, push to origin coroutine-v2), watch CI
-- [ ] Applications after the libraries (inventories of calendula, carillon, android, ortie, io-pim, config pending), then ortie's small uncommitted changes and rust-version
-- [ ] Sweep the "D covers" lists across repositories
-- [ ] Final relock cascade of the libraries then the seven apps on the pushed heads (session scratchpad cascade.sh), pushes spaced so the live suites are not throttled, CI green
+- [x] Tier 1 (io-free, small io-* crates and std hosts, io-net, io-socks, io-fs-std, io-net-std), tier 2 (io-http, io-maildir, io-mbox, io-vdir, io-oauth), tier 3 (io-jmap, io-managesieve, io-msgraph, io-pim-discovery, io-webdav), tier 4 (io-imap, io-smtp, Google crates) executed by agents in parallel, uncommitted; brief in the session scratchpad execute-brief.md
+- [x] Per tier: review the diff stat, commit signed per repository (`test: ...` conventional message, no trailer), push to the work branch (master for io-free, the small crates, io-net, io-socks, io-net-std, io-fs-std, io-pim; coroutine-v2 for the others; ortie's local master pushes to origin coroutine-v2; io-maildir has no upstream set, push to origin coroutine-v2), watch CI
+- [x] Applications after the libraries (inventories of calendula, carillon, android, ortie, io-pim, config pending), then ortie's small uncommitted changes and rust-version
+- [x] Sweep the "D covers" lists across repositories
+- [x] Final relock cascade of the seven apps on the pushed heads (the libraries keep their own locks, some on older family revisions such as io-net and io-socks on io-free 0492a3a) (session scratchpad cascade.sh), pushes spaced so the live suites are not throttled, CI green
+- [ ] Owner review: the night report is cairn/log/2026-12-14-family-two-level-tests-night.md; each repository keeps its change active with its owner rows
